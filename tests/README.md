@@ -2,9 +2,8 @@
 
 ## 文件组织
 
-- **一个被测模块对应一个 `test_<module>.py`**:测试文件与被测源码模块一一对应,
-  不按"覆盖率工具关注点"拆分文件。历史遗留的 `test_<module>_coverage.py`
-  分裂已于 Phase 7(M5)合并消除。
+- 新增用例优先放在对应模块的现有测试文件里。查找历史用例时，也要检查
+  `test_<module>_coverage.py` 和按行为命名的契约测试。
 - **分组用 `pytest` class 或注释分段**(`# --- 区段名 ---` / `# ===== 标题 =====`),
   不用文件后缀。
 - **fixture 放 `conftest.py`**:跨文件共享的 fixture(如 `ofd_sample`、`pdf_sample`)
@@ -15,9 +14,9 @@
 ## 运行
 
 ```bash
-uv run pytest -q                # 全量(基线 1463)
+uv run pytest -q                # 运行全量测试
 uv run pytest tests/test_X.py   # 单文件
-uv run pytest --co -q           # 仅收集,核对用例数
+uv run python scripts/check_test_count.py  # 收集用例并核对仓库基线
 ```
 
 ## 边界用例约定(Phase A-C 加固)
