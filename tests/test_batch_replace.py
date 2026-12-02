@@ -54,6 +54,19 @@ def test_text_replace_file(tmp_path):
     assert f.read_text(encoding="utf-8") == "hi world"
 
 
+def test_text_replace_preserves_mixed_line_endings(tmp_path):
+    path = tmp_path / "mixed.txt"
+    original = b"first\r\nold\nlast\r"
+    path.write_bytes(original)
+
+    count = TextHandler().replace_file(
+        path, [{"type": "simple_replace", "params": {"find": "old", "replace": "new"}}]
+    )
+
+    assert count == 1
+    assert path.read_bytes() == original.replace(b"old", b"new")
+
+
 def test_text_normalize_strips_zero_width():
     assert TextHandler.normalize_text("a\u200bb") == "ab"
 
