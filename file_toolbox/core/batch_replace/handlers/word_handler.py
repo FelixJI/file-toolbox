@@ -3,6 +3,7 @@
 import contextlib
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,10 @@ from file_toolbox.common.office_session import (
     dispose_office_app,
     init_office_app,
     open_office_document,
+)
+from file_toolbox.core.batch_replace.handlers.legacy_upgrade import (
+    legacy_upgrade_target,
+    upgrade_legacy_file,
 )
 from file_toolbox.core.office_capability import record_office_session_success
 
@@ -178,6 +183,10 @@ class WordHandler(LoggableMixin):
                                 f"Office 调用返回后超过 {FILE_OPERATION_TIMEOUT}s 协作时限，停止后续操作"
                             )
 
+                    upgrade_target = None
+                    if upgrade_format and file_path.suffix.lower() == ".doc":
+                        upgrade_target = legacy_upgrade_target(file_path, ".docx")
+
                     # 先读取内容检查匹配数
 
                     doc = open_office_document(word_app, "Documents", file_path, ReadOnly=True)
@@ -223,21 +232,23 @@ class WordHandler(LoggableMixin):
 
                     # 保存文档
 
-                    is_old_format = file_path.suffix.lower() == ".doc"
+                    if upgrade_target is not None:
 
-                    if upgrade_format and is_old_format:
-                        new_path = file_path.with_suffix(".docx")
+                        def close_document() -> None:
+                            nonlocal doc
+                            assert doc is not None
+                            doc.Close(False)
+                            doc = None
 
-                        doc.SaveAs2(str(new_path.absolute()), FileFormat=16)
+                        upgrade_legacy_file(
+                            file_path,
+                            upgrade_target,
+                            partial(doc.SaveAs2, FileFormat=16),
+                            close_document,
+                            check_timeout,
+                        )
                         result["success_count"] += 1
                         result["total_replacements"] += file_replacements
-
-                        doc.Close()
-
-                        doc = None
-
-                        with contextlib.suppress(Exception):
-                            file_path.unlink()
 
                     else:
                         doc.Save()
@@ -248,7 +259,7 @@ class WordHandler(LoggableMixin):
 
                         doc = None
 
-                    check_timeout()
+                        check_timeout()
 
                 except (TimeoutError, InterruptedError) as error:
                     result["errors"].append(f"{file_path.name}: {error}")

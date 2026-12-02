@@ -4,6 +4,7 @@ import contextlib
 import re
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,10 @@ from file_toolbox.common.office_session import (
     dispose_office_app,
     init_office_app,
     open_office_document,
+)
+from file_toolbox.core.batch_replace.handlers.legacy_upgrade import (
+    legacy_upgrade_target,
+    upgrade_legacy_file,
 )
 from file_toolbox.core.office_capability import record_office_session_success
 
@@ -189,6 +194,10 @@ class ExcelHandler(LoggableMixin):
                                 f"Office 调用返回后超过 {FILE_OPERATION_TIMEOUT}s 协作时限，停止后续操作"
                             )
 
+                    upgrade_target = None
+                    if upgrade_format and file_path.suffix.lower() == ".xls":
+                        upgrade_target = legacy_upgrade_target(file_path, ".xlsx")
+
                     # 先读取内容检查匹配数
 
                     wb = open_office_document(excel_app, "Workbooks", file_path, ReadOnly=True)
@@ -256,21 +265,23 @@ class ExcelHandler(LoggableMixin):
 
                     # 保存工作簿
 
-                    is_old_format = file_path.suffix.lower() == ".xls"
+                    if upgrade_target is not None:
 
-                    if upgrade_format and is_old_format:
-                        new_path = file_path.with_suffix(".xlsx")
+                        def close_document() -> None:
+                            nonlocal wb
+                            assert wb is not None
+                            wb.Close(False)
+                            wb = None
 
-                        wb.SaveAs(str(new_path.absolute()), FileFormat=51)
+                        upgrade_legacy_file(
+                            file_path,
+                            upgrade_target,
+                            partial(wb.SaveAs, FileFormat=51),
+                            close_document,
+                            check_timeout,
+                        )
                         result["success_count"] += 1
                         result["total_replacements"] += file_replacements
-
-                        wb.Close()
-
-                        wb = None
-
-                        with contextlib.suppress(Exception):
-                            file_path.unlink()
 
                     else:
                         wb.Save()
@@ -281,7 +292,7 @@ class ExcelHandler(LoggableMixin):
 
                         wb = None
 
-                    check_timeout()
+                        check_timeout()
 
                 except (TimeoutError, InterruptedError) as error:
                     result["errors"].append(f"{file_path.name}: {error}")
