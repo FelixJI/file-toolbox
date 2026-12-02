@@ -391,94 +391,90 @@ def test_read_file_content_md(tmp_path):
     assert content == "helloworld"
 
 
-def test_create_backup_returns_path(tmp_path, monkeypatch):
-    """_create_backup 复制文件到备份目录并返回路径。"""
-    f = _write_text(tmp_path / "src.txt", "data")
+@pytest.fixture
+def backup_service(tmp_path, monkeypatch):
+    from datetime import datetime
+    from unittest.mock import Mock
+
     backup_dir = tmp_path / "backups"
     backup_dir.mkdir()
-    svc = ContentReplaceService()
-    monkeypatch.setattr(svc, "_backup_dir", backup_dir)
-    backup_path = svc._create_backup(f)
-    assert backup_path.exists()
+    service = ContentReplaceService()
+    monkeypatch.setattr(service, "_backup_dir", backup_dir)
+    monkeypatch.setattr(
+        "file_toolbox.core.batch_replace.service.datetime",
+        Mock(now=lambda: datetime(2026, 7, 30, 12)),
+    )
+    return service, backup_dir
+
+
+def test_create_backup_returns_path(tmp_path, backup_service):
+    source = _write_text(tmp_path / "src.txt", "data")
+    service, backup_dir = backup_service
+    backup_path = service._create_backup(source)
     assert backup_path.parent == backup_dir
     assert backup_path.read_text(encoding="utf-8") == "data"
 
 
-def test_create_backup_same_stem_same_second_no_collision(tmp_path, monkeypatch):
-    """同名 stem 在同一秒备份不应互相覆盖(B4 回归:备份数据丢失)。
+def test_backup_keeps_competing_file_at_copy_time(tmp_path, backup_service, monkeypatch):
+    import shutil
 
-    回归:旧实现时间戳精度仅到秒(%Y%m%d_%H%M%S),两个同名 report.txt 在同一秒备份
-    生成相同 backup_name,shutil.copy2 静默覆盖第一个 → 第一个备份数据丢失。
-    固定 datetime.now 返回同一时刻模拟同秒,断言两个备份路径不同且内容各自保留。
-    """
-    from datetime import datetime
+    source = _write_text(tmp_path / "report.txt", "original")
+    service, backup_dir = backup_service
+    target = backup_dir / "report_20260730_120000.txt"
+    copy = shutil.copy2
 
-    sub1 = tmp_path / "d1"
-    sub2 = tmp_path / "d2"
-    sub1.mkdir()
-    sub2.mkdir()
-    f1 = _write_text(sub1 / "report.txt", "first")
-    f2 = _write_text(sub2 / "report.txt", "second")
-    backup_dir = tmp_path / "backups"
-    backup_dir.mkdir()
-    svc = ContentReplaceService()
-    monkeypatch.setattr(svc, "_backup_dir", backup_dir)
-    # 冻结时间到同一秒,强制触发冲突(service 调 datetime.now())
-    frozen = datetime(2026, 7, 30, 12, 0, 0)
+    def competing_copy(src, dst):
+        target.write_bytes(b"other backup")
+        return copy(src, dst)
 
-    class _FrozenDateTime:
-        @staticmethod
-        def now(*a, **k):
-            return frozen
-
-    monkeypatch.setattr("file_toolbox.core.batch_replace.service.datetime", _FrozenDateTime)
-
-    bp1 = svc._create_backup(f1)
-    bp2 = svc._create_backup(f2)
-
-    assert bp1 != bp2  # 不应覆盖
-    assert bp1.exists() and bp2.exists()
-    assert bp1.read_text(encoding="utf-8") == "first"  # 第一个备份内容保留
-    assert bp2.read_text(encoding="utf-8") == "second"
+    monkeypatch.setattr(shutil, "copy2", competing_copy)
+    actual = service._create_backup(source)
+    assert target.read_bytes() == b"other backup"
+    assert actual.read_bytes() == b"original"
+    assert actual == target.with_stem(target.stem + "_1")
 
 
-def test_create_backup_collision_advances_counter(tmp_path, monkeypatch):
-    """时间戳名 + _1 候选均已存在时,counter 自增到 _2(覆盖 service.py 第 539 行)。
+def test_failed_backup_discards_incomplete_copy(tmp_path, backup_service, monkeypatch):
+    import shutil
 
-    _create_backup 的 while 循环:第一层碰撞(时间戳名已存在)进 if,counter=1 找 _1 候选;
-    若 _1 也已存在则跳过 break,执行 counter += 1 找 _2。test_create_backup_same_stem_
-    same_second_no_collision 只覆盖了第一层碰撞(_1 命中即 break),从未制造"第二层碰撞"。
-    本用例预置时间戳名 + _1 候选两个文件,第三次备份应落到 _2,证明 counter 自增路径。
-    """
-    from datetime import datetime
+    source = _write_text(tmp_path / "report.txt", "original")
+    service, backup_dir = backup_service
 
-    backup_dir = tmp_path / "backups"
-    backup_dir.mkdir()
-    # 预置:时间戳名 + _1 候选都已存在(模拟同一秒内的两次先前备份)
-    (backup_dir / "report_20260730_120000.txt").write_text("first", encoding="utf-8")
-    (backup_dir / "report_20260730_120000_1.txt").write_text("second", encoding="utf-8")
+    def interrupted_copy(src, dst):
+        Path(dst).write_bytes(b"incomplete")
+        raise OSError("copy interrupted")
 
-    f = _write_text(tmp_path / "report.txt", "third")
-    svc = ContentReplaceService()
-    monkeypatch.setattr(svc, "_backup_dir", backup_dir)
+    monkeypatch.setattr(shutil, "copy2", interrupted_copy)
+    with pytest.raises(OSError, match="copy interrupted"):
+        service._create_backup(source)
+    assert list(backup_dir.iterdir()) == []
 
-    frozen = datetime(2026, 7, 30, 12, 0, 0)
 
-    class _FrozenDateTime:
-        @staticmethod
-        def now(*a, **k):
-            return frozen
+def test_create_backup_same_stem_same_second_no_collision(tmp_path, backup_service):
+    service, _ = backup_service
+    first_dir = tmp_path / "first"
+    second_dir = tmp_path / "second"
+    first_dir.mkdir()
+    second_dir.mkdir()
+    first = service._create_backup(_write_text(first_dir / "report.txt", "first"))
+    second = service._create_backup(_write_text(second_dir / "report.txt", "second"))
 
-    monkeypatch.setattr("file_toolbox.core.batch_replace.service.datetime", _FrozenDateTime)
+    assert first != second
+    assert first.read_text(encoding="utf-8") == "first"
+    assert second.read_text(encoding="utf-8") == "second"
 
-    bp = svc._create_backup(f)
 
-    # 命中 _2(证明 counter 从 1 自增到 2,第 539 行已执行)
-    assert bp.name == "report_20260730_120000_2.txt"
-    assert bp.read_text(encoding="utf-8") == "third"
-    # 原有两个备份未被覆盖
-    assert (backup_dir / "report_20260730_120000.txt").read_text(encoding="utf-8") == "first"
-    assert (backup_dir / "report_20260730_120000_1.txt").read_text(encoding="utf-8") == "second"
+def test_create_backup_collision_advances_counter(tmp_path, backup_service):
+    service, backup_dir = backup_service
+    first = _write_text(backup_dir / "report_20260730_120000.txt", "first")
+    second = _write_text(backup_dir / "report_20260730_120000_1.txt", "second")
+    source = _write_text(tmp_path / "report.txt", "third")
+
+    backup = service._create_backup(source)
+    assert backup.name == "report_20260730_120000_2.txt"
+    assert backup.read_text(encoding="utf-8") == "third"
+    assert first.read_text(encoding="utf-8") == "first"
+    assert second.read_text(encoding="utf-8") == "second"
 
 
 def test_preview_replace_cancel_check(tmp_path):
