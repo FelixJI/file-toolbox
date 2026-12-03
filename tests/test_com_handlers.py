@@ -16,6 +16,7 @@ Documents/Workbooks.Count = 0 假件——dispose_office_app 只 Quit 空集合�
 专属应用,不再无条件 Quit。
 """
 
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -372,3 +373,199 @@ def test_excel_batch_replace_coinit_failure_records_error(excel_handler, monkeyp
     assert result["success_count"] == 0
     assert result["errors"], "COM 初始化失败必须记入 errors 而不是静默"
     assert any("no com" in e for e in result["errors"])
+
+
+@pytest.fixture(params=["word", "excel"])
+def legacy_upgrade(request, monkeypatch):
+    """Use real batch entry points and stand in for the Office document adapter."""
+    if request.param == "word":
+        handler = WordHandler()
+        app = _fake_owned_app("Documents")
+        open_document = app.Documents.Open
+        document = open_document.return_value
+        document.Content.Text = "old"
+        document.Content.End = 3
+        document.Content.Find.Execute.return_value = True
+        document.StoryRanges.return_value = None
+        suffixes = (".doc", ".docx")
+        save_as = document.SaveAs2
+    else:
+        handler = ExcelHandler()
+        app = _fake_owned_app("Workbooks")
+        open_document = app.Workbooks.Open
+        document = open_document.return_value
+        sheet = MagicMock()
+        sheet.UsedRange.Value = "old"
+        sheet.UsedRange.Find.return_value = MagicMock(Address="A1")
+        sheet.UsedRange.FindNext.return_value = None
+        document.Worksheets = [sheet]
+        suffixes = (".xls", ".xlsx")
+        save_as = document.SaveAs
+    _stub_com_modules(monkeypatch, dispatch_returns=app)
+    return handler, document, save_as, suffixes, open_document
+
+
+UPGRADE_OPERATIONS = [{"type": "simple_replace", "params": {"find": "old", "replace": "new"}}]
+
+
+def test_legacy_upgrade_preserves_existing_destination_and_continues(tmp_path, legacy_upgrade):
+    handler, _, save_as, (legacy_suffix, modern_suffix), open_document = legacy_upgrade
+    source = tmp_path / f"report{legacy_suffix}"
+    target = tmp_path / f"report{modern_suffix}"
+    other = tmp_path / f"other{legacy_suffix}"
+    source.write_bytes(b"old report")
+    target.write_bytes(b"existing modern report")
+    other.write_bytes(b"old other")
+
+    def save(path, *, FileFormat):
+        staged = Path(path)
+        assert staged.parent == target.parent and staged.suffix == target.suffix
+        staged.write_bytes(b"converted")
+
+    save_as.side_effect = save
+    result = handler.batch_replace(
+        [source, other],
+        UPGRADE_OPERATIONS,
+        upgrade_format=True,
+    )
+
+    assert {Path(call.args[0]) for call in open_document.call_args_list} == {other}
+    assert target.read_bytes() == b"existing modern report"
+    assert source.read_bytes() == b"old report"
+    assert result["success_count"] == result["total_replacements"] == 1
+    assert len(result["errors"]) == 1 and target.name in result["errors"][0]
+    assert other.with_suffix(modern_suffix).read_bytes() == b"converted"
+    assert not other.exists()
+
+
+def test_legacy_upgrade_leaves_destination_created_during_save(tmp_path, legacy_upgrade):
+    handler, _, save_as, (legacy_suffix, modern_suffix), _ = legacy_upgrade
+    source = tmp_path / f"report{legacy_suffix}"
+    target = tmp_path / f"report{modern_suffix}"
+    source.write_bytes(b"old report")
+
+    def save(path, *, FileFormat):
+        target.write_bytes(b"new file from another process")
+        Path(path).write_bytes(b"converted")
+
+    save_as.side_effect = save
+    result = handler.batch_replace(
+        [source],
+        UPGRADE_OPERATIONS,
+        upgrade_format=True,
+    )
+
+    assert target.read_bytes() == b"new file from another process"
+    assert source.read_bytes() == b"old report"
+    assert result["success_count"] == result["total_replacements"] == 0
+    assert len(result["errors"]) == 1 and target.name in result["errors"][0]
+    assert set(tmp_path.iterdir()) == {source, target}
+
+
+@pytest.mark.parametrize("close_outcome", ["error", "cancel"])
+def test_legacy_upgrade_preserves_source_when_close_fails_or_cancels(
+    tmp_path, legacy_upgrade, close_outcome
+):
+    handler, document, save_as, (legacy_suffix, modern_suffix), _ = legacy_upgrade
+    source = tmp_path / f"report{legacy_suffix}"
+    target = tmp_path / f"report{modern_suffix}"
+    source.write_bytes(b"old report")
+    saved = False
+    cancelled = False
+    published_when_closing = []
+
+    def save(path, *, FileFormat):
+        nonlocal saved
+        Path(path).write_bytes(b"converted")
+        saved = True
+
+    def close(*args):
+        nonlocal cancelled
+        if not saved:
+            return
+        published_when_closing.append(target.exists())
+        if close_outcome == "error":
+            raise RuntimeError("close denied")
+        cancelled = True
+
+    save_as.side_effect = save
+    document.Close.side_effect = close
+    result = handler.batch_replace(
+        [source],
+        UPGRADE_OPERATIONS,
+        upgrade_format=True,
+        cancel_check=lambda: cancelled,
+    )
+
+    assert published_when_closing and not any(published_when_closing)
+    assert source.read_bytes() == b"old report"
+    assert set(tmp_path.iterdir()) == {source}
+    assert result["success_count"] == result["total_replacements"] == 0
+    assert len(result["errors"]) == 1
+    assert ("close denied" if close_outcome == "error" else "已请求取消") in result["errors"][0]
+
+
+def test_legacy_upgrade_reports_retained_source_on_delete_failure(
+    tmp_path, legacy_upgrade, monkeypatch
+):
+    handler, _, save_as, (legacy_suffix, modern_suffix), _ = legacy_upgrade
+    source = tmp_path / f"report{legacy_suffix}"
+    target = tmp_path / f"report{modern_suffix}"
+    source.write_bytes(b"old report")
+    unlink = Path.unlink
+
+    def delete(path, missing_ok=False):
+        if path == source:
+            raise PermissionError("delete denied")
+        unlink(path, missing_ok=missing_ok)
+
+    def save(path, *, FileFormat):
+        staged = Path(path)
+        assert staged.parent == target.parent and staged.suffix == target.suffix
+        staged.write_bytes(b"converted")
+
+    monkeypatch.setattr(Path, "unlink", delete)
+    save_as.side_effect = save
+    result = handler.batch_replace(
+        [source],
+        UPGRADE_OPERATIONS,
+        upgrade_format=True,
+    )
+
+    assert source.read_bytes() == b"old report"
+    assert target.read_bytes() == b"converted"
+    assert set(tmp_path.iterdir()) == {source, target}
+    assert result["success_count"] == result["total_replacements"] == 0
+    assert len(result["errors"]) == 1
+    assert all(
+        piece in result["errors"][0] for piece in (str(source), str(target), "delete denied")
+    )
+
+
+def test_legacy_upgrade_reports_save_and_close_errors(tmp_path, legacy_upgrade):
+    handler, document, save_as, (legacy_suffix, modern_suffix), _ = legacy_upgrade
+    source = tmp_path / f"report{legacy_suffix}"
+    target = tmp_path / f"report{modern_suffix}"
+    source.write_bytes(b"old report")
+    save_started = False
+
+    def save(path, *, FileFormat):
+        nonlocal save_started
+        Path(path).write_bytes(b"partial conversion")
+        save_started = True
+        raise RuntimeError("save denied")
+
+    def close(*args):
+        if save_started:
+            raise RuntimeError("close denied")
+
+    save_as.side_effect = save
+    document.Close.side_effect = close
+    result = handler.batch_replace([source], UPGRADE_OPERATIONS, upgrade_format=True)
+
+    assert source.read_bytes() == b"old report"
+    assert not target.exists()
+    assert set(tmp_path.iterdir()) == {source}
+    assert result["success_count"] == result["total_replacements"] == 0
+    assert len(result["errors"]) == 1
+    assert all(piece in result["errors"][0] for piece in ("save denied", "close denied"))

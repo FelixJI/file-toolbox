@@ -8,6 +8,20 @@ from typing import IO
 from file_toolbox.core.rename_execution import rename_no_replace
 
 
+def commit_numbered_output(staging: Path, output: Path) -> Path:
+    """排他移动已完成的暂存文件，目标被占用时依次尝试编号名称。"""
+    candidate = output
+    counter = 0
+    while True:
+        try:
+            rename_no_replace(staging, candidate)
+        except FileExistsError:
+            counter += 1
+            candidate = output.with_name(f"{output.stem}_{counter}{output.suffix}")
+        else:
+            return candidate
+
+
 def write_numbered_output(output: Path, write: Callable[[IO[bytes]], object]) -> Path:
     """只返回已提交路径;冲突不覆盖,失败只清理本次独占创建的暂存文件。
 
@@ -22,16 +36,7 @@ def write_numbered_output(output: Path, write: Callable[[IO[bytes]], object]) ->
         ) as stream:
             staging = Path(stream.name)
             write(stream.file)
-        candidate = output
-        counter = 0
-        while True:
-            try:
-                rename_no_replace(staging, candidate)
-            except FileExistsError:
-                counter += 1
-                candidate = output.with_name(f"{output.stem}_{counter}{output.suffix}")
-            else:
-                return candidate
+        return commit_numbered_output(staging, output)
     except Exception as error:
         try:
             if staging is not None:
