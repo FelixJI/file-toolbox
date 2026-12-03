@@ -131,7 +131,7 @@ def test_merge_hidden_sheets(make_xlsx, tmp_path):
     assert load_workbook(r2.output).sheetnames == ["a-可见", "a-隐藏表"]
 
 
-def test_merge_preserves_styles_and_dimensions(tmp_path):
+def test_merge_preserves_styles_and_dimensions(tmp_path, monkeypatch):
     """字体加粗、数字格式、合并单元格、列宽、行高均复制到输出。"""
     src = tmp_path / "styled.xlsx"
     wb = Workbook()
@@ -141,33 +141,64 @@ def test_merge_preserves_styles_and_dimensions(tmp_path):
     ws["A1"].font = Font(bold=True)
     ws["B2"] = 0.25
     ws["B2"].number_format = "0.00%"
+    ws["BZ300"].font = Font(italic=True)
     ws.merge_cells("A1:C1")
     ws.column_dimensions["A"].width = 18
     ws.row_dimensions[2].height = 30
     wb.save(src)
 
-    result = ExcelMergeService().merge([src], tmp_path / "out.xlsx")
+    # 保留源表引用，检查复制稀疏表时是否把中间的空白坐标实体化。
+    source = load_workbook(src)
+    source_cell_count = len(source["S"]._cells)
+    service = ExcelMergeService()
+    monkeypatch.setattr(service, "_load_workbook", lambda path, mode: source)
+    result = service.merge([src], tmp_path / "out.xlsx")
+    assert len(source["S"]._cells) == source_cell_count
 
     m = load_workbook(result.output)["styled-S"]
     assert m["A1"].font.bold is True
     assert m["B2"].number_format == "0.00%"
+    assert m["BZ300"].value is None
+    assert m["BZ300"].font.italic is True
     assert [str(r) for r in m.merged_cells.ranges] == ["A1:C1"]
     assert m.column_dimensions["A"].width == 18
     assert m.row_dimensions[2].height == 30
 
 
-def test_merge_formulas_mode_keeps_formula(make_xlsx, tmp_path):
-    """formulas 模式保留公式原文。"""
-    a = make_xlsx("a.xlsx", {"S": [["=SUM(1,2)"]]})
-    r = ExcelMergeService().merge([a], tmp_path / "o.xlsx", MergeOptions(mode=MODE_FORMULAS))
-    assert load_workbook(r.output)["a-S"]["A1"].value == "=SUM(1,2)"
+@pytest.fixture
+def typed_cells_book(tmp_path):
+    path = tmp_path / "a.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "S"
+    sheet.append(["=SUM(1,2)", "plain", "=SUM(1,2)", "#N/A", "#N/A", "#SPILL!"])
+    sheet["C1"].data_type = sheet["D1"].data_type = "s"
+    sheet["F1"].data_type = "e"
+    book.save(path)
+    book.close()
+    return path
 
 
-def test_merge_values_mode_reads_cache(monkeypatch, make_xlsx, tmp_path):
+def test_merge_formulas_mode_keeps_formula(typed_cells_book, tmp_path):
+    """同一段文本可以是真公式、错误值或字面文本，合并后仍可区分。"""
+    r = ExcelMergeService().merge(
+        [typed_cells_book], tmp_path / "o.xlsx", MergeOptions(mode=MODE_FORMULAS)
+    )
+    m = load_workbook(r.output)["a-S"]
+    assert [(c.value, c.data_type) for c in m[1]] == [
+        ("=SUM(1,2)", "f"),
+        ("plain", "s"),
+        ("=SUM(1,2)", "s"),
+        ("#N/A", "s"),
+        ("#N/A", "e"),
+        ("#SPILL!", "e"),
+    ]
+
+
+def test_merge_values_mode_reads_cache(monkeypatch, typed_cells_book, tmp_path):
     """values 模式以 data_only=True 打开(取公式缓存值;无缓存时为空)。"""
     import openpyxl
 
-    a = make_xlsx("a.xlsx", {"S": [["=SUM(1,2)", "plain"]]})
     real = openpyxl.load_workbook
     seen: dict[str, object] = {}
 
@@ -177,13 +208,21 @@ def test_merge_values_mode_reads_cache(monkeypatch, make_xlsx, tmp_path):
 
     monkeypatch.setattr(openpyxl, "load_workbook", spy)
 
-    r = ExcelMergeService().merge([a], tmp_path / "o.xlsx", MergeOptions(mode=MODE_VALUES))
+    r = ExcelMergeService().merge(
+        [typed_cells_book], tmp_path / "o.xlsx", MergeOptions(mode=MODE_VALUES)
+    )
 
     assert seen.get("data_only") is True
     m = load_workbook(r.output)["a-S"]
     # openpyxl 写出的公式无缓存值 → values 模式读到 None(契约:未计算公式为空)
     assert m["A1"].value is None
-    assert m["B1"].value == "plain"
+    assert [(c.value, c.data_type) for c in m[1][1:]] == [
+        ("plain", "s"),
+        ("=SUM(1,2)", "s"),
+        ("#N/A", "s"),
+        ("#N/A", "e"),
+        ("#SPILL!", "e"),
+    ]
 
 
 def test_merge_failed_source_continues(make_xlsx, tmp_path):

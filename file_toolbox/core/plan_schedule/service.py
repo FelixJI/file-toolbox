@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.loggable import LoggableMixin
+from file_toolbox.core.output_file import write_numbered_output
 from file_toolbox.core.plan_schedule.constants import (
     CELL_NAME,
     DATE_FORMATS_FULL,
@@ -46,7 +47,6 @@ from file_toolbox.core.plan_schedule.types import (
 )
 
 if TYPE_CHECKING:
-    from openpyxl import Workbook
     from openpyxl.worksheet.worksheet import Worksheet
 
 ProgressCallback = Callable[[int, int, str], None]
@@ -187,7 +187,6 @@ class PlanScheduleService(LoggableMixin):
         """写出输入清单模板(表头 + 两行虚构示例),已存在时自动加序号。"""
         from openpyxl import Workbook
 
-        target = path if path.suffix.lower() == ".xlsx" else path.with_suffix(".xlsx")
         wb = Workbook()
         ws = wb.active
         assert ws is not None  # 新建工作簿必有默认表
@@ -195,7 +194,7 @@ class PlanScheduleService(LoggableMixin):
         ws.append(["项点名称", "起始日期", "终止日期"])
         ws.append(["示例项点A", date(2026, 9, 17), date(2026, 9, 21)])
         ws.append(["示例项点B", date(2026, 9, 21), date(2026, 9, 27)])
-        output = self._save_workbook(wb, target)
+        output = write_numbered_output(self._normalize_output(path), wb.save)
         self.logger.info("已写出计划排布输入模板: %s", output)
         return output
 
@@ -240,7 +239,7 @@ class PlanScheduleService(LoggableMixin):
 
         output_path = self._normalize_output(output)
         try:
-            output_path = self._save_workbook(wb, output_path)
+            output_path = write_numbered_output(output_path, wb.save)
         except Exception as e:
             self.logger.error("排布输出写出失败: %s (%s)", output_path, e)
             return ScheduleResult(items=items, invalid=invalid, error_message=f"输出失败: {e}")
@@ -474,40 +473,11 @@ class PlanScheduleService(LoggableMixin):
         for c in range(2, 33):  # B..AF 覆盖最长 31 天
             ws.column_dimensions[get_column_letter(c)].width = day_width
 
-    def _save_workbook(self, wb: Workbook, output: Path) -> Path:
-        """在实际写入边界排他创建;同名竞争只重选序号,不覆盖其他文件。"""
-        output.parent.mkdir(parents=True, exist_ok=True)
-        while True:
-            candidate = self._resolve_output_path(output)
-            try:
-                stream = candidate.open("xb")
-            except FileExistsError:
-                continue
-            try:
-                with stream:
-                    wb.save(stream)
-            except Exception:
-                # 仅移除本次排他创建但未完成的输出,保留其他写入者的文件。
-                candidate.unlink(missing_ok=True)
-                raise
-            return candidate
-
     def _normalize_output(self, output: Path) -> Path:
         """输出统一为 .xlsx。"""
         if output.suffix.lower() != ".xlsx":
             return output.with_suffix(".xlsx")
         return output
-
-    def _resolve_output_path(self, output: Path) -> Path:
-        """输出已存在时自动加序号,绝不覆盖已有文件(与 pdf/excel_merge 一致)。"""
-        if not output.exists(follow_symlinks=False):
-            return output
-        counter = 1
-        while True:
-            candidate = output.with_name(f"{output.stem}_{counter}{output.suffix}")
-            if not candidate.exists(follow_symlinks=False):
-                return candidate
-            counter += 1
 
     def _record_history(self, result: ScheduleResult, month_count: int) -> None:
         """记录 plan_schedule 历史(若注入了 history_store 且生成成功)。"""
