@@ -1,9 +1,12 @@
 """Word/Excel 替换处理器纯逻辑方法的单元测试。
 
-仅覆盖 `_count_matches_in_text`(纯字符串/正则处理,不依赖 COM)。
+覆盖文本匹配计数和 Excel 查找/替换的调用参数，在未安装 Office 的环境也可运行。
 Task142 后构造函数无参(不再注入 PID 回调),直接构造不触发任何 COM/
 Office 依赖。
 """
+
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from file_toolbox.core.batch_replace.handlers.excel_handler import ExcelHandler
 from file_toolbox.core.batch_replace.handlers.word_handler import WordHandler
@@ -199,15 +202,20 @@ def test_word_count_multiple_operations_summed():
 # ===========================================================================
 
 
-def test_excel_count_simple_multiple_matches():
-    h = _excel()
-    assert (
-        h._count_matches_in_text(
-            "hello hello world",
-            [{"type": SIMPLE, "params": {"find": "hello"}}],
-        )
-        == 2
-    )
+def test_excel_simple_replace_uses_literal_text_in_preview_cells_and_headers():
+    operation = {"type": SIMPLE, "params": {"find": "A~*?", "replace": "done"}}
+    handler = _excel()
+    assert handler._count_matches_in_text("A~*? 和 a~*?，保留 A~xyz", [operation]) == 2
+
+    sheet = Mock()
+    sheet.UsedRange.Find.return_value = None
+    sheet.PageSetup = SimpleNamespace(LeftHeader="A~*? / A~xyz")
+    handler._execute_operation(SimpleNamespace(Worksheets=[sheet]), operation)
+
+    assert sheet.UsedRange.Find.call_args.kwargs["What"] == "A~~~*~?"
+    assert sheet.Cells.Replace.call_args.kwargs["What"] == "A~~~*~?"
+    assert sheet.Cells.Replace.call_args.kwargs["Replacement"] == "done"
+    assert sheet.PageSetup.LeftHeader == "done / A~xyz"
 
 
 def test_excel_count_case_insensitive_default():
