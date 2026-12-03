@@ -23,11 +23,15 @@ from file_toolbox.core.batch_replace.handlers.excel_handler import _legacy_layou
 from file_toolbox.core.batch_replace.service import ContentReplaceService
 
 
-def _excel_save_as(source, target, file_format):
+def _excel_save_as(source, target, file_format, fixture_printer=None):
     with ComSession():
         app = init_isolated_office_app("Excel.Application")
         try:
             with office_document(app, "Workbooks", source, ReadOnly=True) as book:
+                if fixture_printer:
+                    # 给合成输入嵌入真实设备配置。执行替换的 Excel 始终使用原默认队列。
+                    app.ActivePrinter = fixture_printer
+                    book.Worksheets(1).PageSetup.LeftMargin = 36
                 book.SaveAs(str(target), FileFormat=file_format)
             del book
         finally:
@@ -42,27 +46,6 @@ def _excel_save_as(source, target, file_format):
 @pytest.mark.parametrize("upgrade", [False, True], ids=["xls", "xlsx"])
 @pytest.mark.parametrize("ordinary_match", [False, True], ids=["body", "ordinary-header"])
 def test_legacy_replace_preserves_print_layout(tmp_path, monkeypatch, upgrade, ordinary_match):
-    if ordinary_match:
-        # 真正改写普通页眉需要可用的打印队列，仅为本测试拥有的实例设置。
-        printer = os.environ.get("FILE_TOOLBOX_EXCEL_TEST_PRINTER")
-        if not printer:
-            pytest.skip("需要提供可用的 Excel ActivePrinter，以验证普通页眉写入")
-
-        def app_with_printer(prog_id):
-            app = init_isolated_office_app(prog_id)
-            try:
-                scratch = app.Workbooks.Add()
-                try:
-                    app.ActivePrinter = printer
-                finally:
-                    scratch.Close(False)
-                return app
-            except Exception:
-                dispose_office_app(app, prog_id, raise_on_error=True)
-                raise
-
-        monkeypatch.setattr(excel_handler, "init_office_app", app_with_printer)
-
     monkeypatch.chdir(tmp_path)
     seed = tmp_path / "seed.xlsx"
     legacy = tmp_path / "report.xls"
@@ -81,18 +64,26 @@ def test_legacy_replace_preserves_print_layout(tmp_path, monkeypatch, upgrade, o
             getattr(getattr(sheet, field), side).text = f"{prefix}{field}-{side} &P/&N"
     if ordinary_match:
         sheet.oddHeader.left.text = "old ordinary header"
+        sheet.oddFooter.right.text = "old ordinary footer"
     sheet.page_setup.orientation = "landscape"
     sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
     sheet.page_margins.left = 0.5
     sheet.print_area = "A1:C60"
     book.save(seed)
     book.close()
-    _excel_save_as(seed, legacy, 56)
+    printer = os.environ.get("FILE_TOOLBOX_EXCEL_TEST_PRINTER") if ordinary_match else None
+    _excel_save_as(seed, legacy, 56, printer)
+    baseline = tmp_path / "baseline.xlsx"
+    if printer:
+        _excel_save_as(legacy, baseline, 51)
 
     service = ContentReplaceService()
-    operations = [{"type": "simple_replace", "params": {"find": "old", "replace": "new"}}]
+    replacement = "n" if upgrade else "新文本📄"
+    operations = [{"type": "simple_replace", "params": {"find": "old", "replace": replacement}}]
     if upgrade:
-        operations = [{"type": "regex_replace", "params": {"pattern": r"^old\b", "replace": "new"}}]
+        operations = [
+            {"type": "regex_replace", "params": {"pattern": r"^old\b", "replace": replacement}}
+        ]
     success, count, errors = service.execute_replace([legacy], operations, keep_new_format=upgrade)
     assert errors == []
     assert (success, count) == (1, 1)
@@ -102,6 +93,19 @@ def test_legacy_replace_preserves_print_layout(tmp_path, monkeypatch, upgrade, o
     _excel_save_as(result, inspected, 51)
     with ZipFile(inspected) as archive:
         page = ElementTree.fromstring(archive.read("xl/worksheets/sheet1.xml"))
+        if printer:
+            with ZipFile(baseline) as before:
+                cache = {
+                    p: before.read(p)
+                    for p in before.namelist()
+                    if p.startswith("xl/printerSettings/")
+                }
+            assert cache
+            assert cache == {
+                p: archive.read(p)
+                for p in archive.namelist()
+                if p.startswith("xl/printerSettings/")
+            }
     # Excel 改写普通页眉后可按 C/R/L 保存；按完整字段核对，允许原生分段调序。
     for field in fields:
         parts = []
@@ -109,7 +113,9 @@ def test_legacy_replace_preserves_print_layout(tmp_path, monkeypatch, upgrade, o
             prefix = "" if field.startswith("odd") else "old "
             expected = f"{prefix}{field}-{side} &P/&N"
             if ordinary_match and (field, side) == ("oddHeader", "left"):
-                expected = "new ordinary header"
+                expected = f"{replacement} ordinary header"
+            if ordinary_match and (field, side) == ("oddFooter", "right"):
+                expected = f"{replacement} ordinary footer"
             parts.append(code + expected)
         assert page.findtext(f"{{*}}headerFooter/{{*}}{field}") in {
             "".join(order) for order in permutations(parts)
@@ -119,7 +125,7 @@ def test_legacy_replace_preserves_print_layout(tmp_path, monkeypatch, upgrade, o
         assert reopened.active.title == "目录"
         sheet = reopened['报表 "北区"']
         assert sheet.sheet_state == "hidden"
-        assert sheet["A1"].value == "new body"
+        assert sheet["A1"].value == replacement + " body"
         assert sheet.HeaderFooter.differentFirst and sheet.HeaderFooter.differentOddEven
         assert sheet.page_setup.orientation == "landscape"
         assert str(sheet.page_setup.paperSize) == str(sheet.PAPERSIZE_A4)

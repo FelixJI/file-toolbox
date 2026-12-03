@@ -15,6 +15,11 @@ from file_toolbox.common.office_session import (
     init_office_app,
     open_office_document,
 )
+from file_toolbox.core.batch_replace.handlers.biff_print_layout import (
+    HeaderChanges,
+    ordinary_sections,
+)
+from file_toolbox.core.batch_replace.handlers.legacy_print_save import save_with_print_layout
 from file_toolbox.core.batch_replace.handlers.legacy_upgrade import (
     legacy_upgrade_target,
     upgrade_legacy_file,
@@ -24,19 +29,6 @@ from file_toolbox.core.office_capability import record_office_session_success
 # 单个文件操作超时时间（秒）
 
 FILE_OPERATION_TIMEOUT = 30
-
-
-def _ordinary_sections(layout: str) -> list[str]:
-    """Excel 的普通页眉/页脚合串。双写 & 和字体引号中的分段符都是字段内容。"""
-    sections = {"&L": "", "&C": "", "&R": ""}
-    side = "&C"
-    for match in re.finditer(r'&&|&"[^"]*"|&[LCR]|[^&]+|&', layout):
-        token = match[0]
-        if token in sections:
-            side = token
-        else:
-            sections[side] += token
-    return list(sections.values())
 
 
 def _legacy_layout_may_match(sheet: Any, pattern: re.Pattern[str]) -> bool:
@@ -49,7 +41,7 @@ def _legacy_layout_may_match(sheet: Any, pattern: re.Pattern[str]) -> bool:
             # 旧版 XLM 的错误值是整数；到达字符串长度边界时也不能证明未命中。
             if not isinstance(layout, str) or len(layout.encode("utf-16-le")) >= 255 * 2:
                 return True
-            if any(section and pattern.search(section) for section in _ordinary_sections(layout)):
+            if any(section and pattern.search(section) for section in ordinary_sections(layout)):
                 return True
     except Exception:
         # 例如 Office 策略禁用了 XLM，继续用原有的逐字段替换路径。
@@ -59,6 +51,27 @@ def _legacy_layout_may_match(sheet: Any, pattern: re.Pattern[str]) -> bool:
 
 class _HeaderFooterWriteError(RuntimeError):
     """已命中的页眉页脚未能写入，当前工作簿不能提交。"""
+
+
+def _native_header_update_needed(
+    sheet: Any,
+    legacy: bool,
+    pending: HeaderChanges | None,
+    pattern: re.Pattern[str],
+    edit: Callable[[str], str],
+) -> bool:
+    if not legacy:
+        return True
+    if pending is None:
+        return _legacy_layout_may_match(sheet, pattern)
+    try:
+        name = sheet.Name
+    except Exception as error:
+        raise _HeaderFooterWriteError("无法取得 BIFF8 工作表名称") from error
+    # 后续操作也要看到前一条替换得到的页眉。
+    if name in pending or _legacy_layout_may_match(sheet, pattern):
+        pending.setdefault(name, []).append(edit)
+    return False
 
 
 def _write_header_footer_updates(page_setup: Any, updates: dict[str, str]) -> None:
@@ -269,6 +282,8 @@ class ExcelHandler(LoggableMixin):
                                 else:
                                     text_parts.append(str(values))
 
+                    legacy = file_path.suffix.lower() == ".xls"
+                    native_biff8 = legacy and wb.FileFormat == 56
                     wb.Close(False)
 
                     wb = None
@@ -284,16 +299,19 @@ class ExcelHandler(LoggableMixin):
 
                     # 打开工作簿进行替换
 
+                    # Excel 打开 BIFF8 时暂时改变 mtime，Close(False) 才恢复原值。
+                    original = file_path.stat() if native_biff8 else None
                     wb = open_office_document(excel_app, "Workbooks", file_path)
 
                     check_timeout()
 
+                    pending: HeaderChanges | None = {} if native_biff8 else None
                     for operation in operations:
                         try:
                             check_timeout()
 
                             count = self._execute_operation(
-                                wb, operation, check_timeout, file_path.suffix.lower() == ".xls"
+                                wb, operation, check_timeout, legacy, pending
                             )
 
                             file_replacements += count
@@ -310,7 +328,7 @@ class ExcelHandler(LoggableMixin):
 
                     # 保存工作簿
 
-                    if upgrade_target is not None:
+                    if pending or upgrade_target is not None:
 
                         def close_document() -> None:
                             nonlocal wb
@@ -318,13 +336,27 @@ class ExcelHandler(LoggableMixin):
                             wb.Close(False)
                             wb = None
 
-                        upgrade_legacy_file(
-                            file_path,
-                            upgrade_target,
-                            partial(wb.SaveAs, FileFormat=51),
-                            close_document,
-                            check_timeout,
-                        )
+                        if pending:
+                            assert original is not None
+                            save_with_print_layout(
+                                excel_app,
+                                wb,
+                                file_path,
+                                upgrade_target,
+                                pending,
+                                close_document,
+                                check_timeout,
+                                original,
+                            )
+                        else:
+                            assert upgrade_target is not None
+                            upgrade_legacy_file(
+                                file_path,
+                                upgrade_target,
+                                partial(wb.SaveAs, FileFormat=51),
+                                close_document,
+                                check_timeout,
+                            )
                         result["success_count"] += 1
                         result["total_replacements"] += file_replacements
 
@@ -380,6 +412,7 @@ class ExcelHandler(LoggableMixin):
         operation: dict[str, Any],
         check_timeout: Callable[[], None] | None = None,
         legacy: bool = False,
+        pending_headers: HeaderChanges | None = None,
     ) -> int:  # pragma: no cover
         """执行单个替换操作"""
 
@@ -424,7 +457,13 @@ class ExcelHandler(LoggableMixin):
                     ReplaceFormat=False,
                 )
 
-                if not legacy or _legacy_layout_may_match(sheet, header_pattern):
+                if _native_header_update_needed(
+                    sheet,
+                    legacy,
+                    pending_headers,
+                    header_pattern,
+                    lambda value: header_pattern.sub(lambda _: replace_text, value),
+                ):
                     self._replace_headers_footers(sheet, find_text, replace_text, case_sensitive)
 
         elif op_type == ReplaceOperationType.REGEX_REPLACE.value:
@@ -469,7 +508,9 @@ class ExcelHandler(LoggableMixin):
 
                                 total_count += count
 
-                if not legacy or _legacy_layout_may_match(sheet, pattern):
+                if _native_header_update_needed(
+                    sheet, legacy, pending_headers, pattern, partial(pattern.sub, replace_text)
+                ):
                     self._replace_headers_footers_regex(sheet, pattern, replace_text)
 
         return total_count
