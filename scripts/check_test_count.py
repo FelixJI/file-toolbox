@@ -27,7 +27,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # 基线取锁定依赖和全部 extras 安装后的 pytest 收集数。
 # 超过此数即通过;低于则失败提醒「测试被删除」。
-DEFAULT_MIN = 2899
+DEFAULT_MIN = 2900
 
 
 def collect_test_count() -> int:
