@@ -65,7 +65,7 @@ def test_extract_key_tolerates_whitespace_noise():
     # 标签与值跨行 -> 原文直接命中(\s* 覆盖换行)
     assert extract_key("出库日期:\n2024-01-06", regex) == "2024-01-06"
     # 词间多空格 -> 折叠候选命中
-    regex2 = compile_pattern(r"Date\s*:\s*([0-9-]+)")
+    regex2 = compile_pattern(r"Date : ([0-9-]+)")
     assert extract_key("Date   :   2024-01-07", regex2) == "2024-01-07"
 
 
@@ -80,6 +80,8 @@ def test_natural_key_mixed_forms_never_raise():
     """不同形态的键(纯数字 vs 纯文字)比较不抛 TypeError,数字恒排在前。"""
     assert natural_key("2024-01-01") < natural_key("N/A")
     assert natural_key("N/A") > natural_key("123")
+    assert natural_key("①2") < natural_key("①10")
+    assert natural_key("１２") == natural_key("12")
 
 
 # ==================== 页序计算(纯函数) ====================
@@ -210,17 +212,23 @@ def _page_texts(path: Path) -> list[str]:
 def test_sort_writes_reordered_output(make_text_pdf, tmp_path):
     src = make_text_pdf(
         "danju.pdf",
-        ["Date: 2024-03-15", "Date: 2024-01-02", "Date: 2024-02-20"],
+        ["Key: ²10", "Key: 2024-03-15", "Key: 2024-01-02", "Key: 2024-02-20", "Key: ²2"],
     )
     before = src.read_bytes()
 
-    result = PdfSortService().sort([src], SortOptions(pattern=r"Date:\s*([0-9-]+)"))
+    result = PdfSortService().sort([src], SortOptions(pattern=r"Key:\s*(\S+)"))
 
     assert result.success
     assert result.failed == []
     out = tmp_path / "danju_排序.pdf"
     assert result.sorted_files[0].output == out
-    assert _page_texts(out) == ["Date: 2024-01-02", "Date: 2024-02-20", "Date: 2024-03-15"]
+    assert _page_texts(out) == [
+        "Key: 2024-01-02",
+        "Key: 2024-02-20",
+        "Key: 2024-03-15",
+        "Key: ²2",
+        "Key: ²10",
+    ]
     assert src.read_bytes() == before  # 源文件永不被修改
 
 
