@@ -71,6 +71,26 @@ def test_excel_detail_rows(tmp_path):
     assert row2[1] == "*交通运输设备*甲"
 
 
+def test_excel_preserves_literal_fields_across_both_sheets(tmp_path):
+    invoice = _invoice("00123", dup=True)
+    invoice.remark = "=1+1"
+    invoice.items[0].name = "#N/A"
+    out = export_excel([invoice], tmp_path / "invoice.xlsx")
+
+    workbook = load_workbook(out)
+    try:
+        for sheet, column, expected in [
+            ("发票汇总", "M", invoice.remark),
+            ("明细清单", "B", invoice.items[0].name),
+        ]:
+            cell = workbook[sheet][f"{column}2"]
+            assert (cell.value, cell.data_type) == (expected, "s")
+            assert workbook[sheet]["A2"].value == "00123"
+            assert cell.fill.fgColor.rgb.endswith("FFF2CC")
+    finally:
+        workbook.close()
+
+
 def test_excel_duplicate_marked_yellow(tmp_path):
     out = tmp_path / "out.xlsx"
     export_excel([_invoice("A", dup=True), _invoice("B", dup=False)], out)

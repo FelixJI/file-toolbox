@@ -90,6 +90,12 @@ class InvoiceService:
         written: list[Path] = []
         target = output_path
         try:
+            if fmt == "both":
+                json_path = json_path or output_path.with_suffix(".json")
+                if output_path.resolve() == json_path.resolve() or (
+                    output_path.exists() and json_path.exists() and output_path.samefile(json_path)
+                ):
+                    raise ValueError(f"Excel 和 JSON 输出指向同一文件: {output_path}, {json_path}")
             if fmt in ("excel", "both"):
                 written.append(export_excel(result.invoices, target))
             if fmt in ("json", "both"):

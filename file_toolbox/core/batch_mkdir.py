@@ -1,7 +1,7 @@
 """批量创建文件夹核心逻辑。解析 Excel 表格数据(Tab 分隔)、构建层级、处理冲突。"""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import ClassVar
@@ -47,6 +47,17 @@ class ValidationResult:
     folder_structure: list[tuple[str, ...]]  # 文件夹结构
     invalid_folders: list[tuple[int, str]]  # 无效文件夹 (行号, 名称)
     error_message: str = ""  # 错误信息
+
+
+def _create_directory(path: Path) -> bool:
+    """返回是否新建了目标目录；同名普通文件仍是创建失败。"""
+    try:
+        path.mkdir(parents=True)
+    except FileExistsError:
+        if not path.is_dir():
+            raise
+        return False
+    return True
 
 
 class FolderCreatorService(LoggableMixin):
@@ -291,33 +302,29 @@ class FolderCreatorService(LoggableMixin):
 
         try:
             for item in items:
-                if item.exists:
-                    # 文件夹已存在
-                    if strategy == ConflictStrategy.SKIP:
+                try:
+                    created = _create_directory(item.path)
+                except OSError as e:
+                    self.logger.error(f"创建文件夹失败: {item.path}, {e}")
+                    result = CreateResult(
+                        created_count=created_count,
+                        skipped_count=skipped_count,
+                        total_count=total_count,
+                        success=False,
+                        error_message=f"创建文件夹失败: {item.path}\n{e!s}",
+                    )
+                    break
+
+                if created:
+                    created_count += 1
+                    self.logger.info(f"创建文件夹: {item.path}")
+                elif strategy == ConflictStrategy.SKIP:
+                    skipped_count += 1
+                    self.logger.info(f"跳过已存在文件夹: {item.path}")
+                elif strategy == ConflictStrategy.CONFIRM and skip_callback:
+                    if skip_callback(replace(item, exists=True)):
                         skipped_count += 1
-                        self.logger.info(f"跳过已存在文件夹: {item.path}")
-                    elif strategy == ConflictStrategy.CONFIRM and skip_callback:
-                        # 逐个确认
-                        if skip_callback(item):
-                            skipped_count += 1
-                        self.logger.info(f"确认处理已存在文件夹: {item.path}")
-                    # strategy == MERGE: 不做任何操作
-                else:
-                    # 创建新文件夹
-                    try:
-                        item.path.mkdir(parents=True, exist_ok=True)
-                        created_count += 1
-                        self.logger.info(f"创建文件夹: {item.path}")
-                    except Exception as e:
-                        self.logger.error(f"创建文件夹失败: {item.path}, {e}")
-                        result = CreateResult(
-                            created_count=created_count,
-                            skipped_count=skipped_count,
-                            total_count=total_count,
-                            success=False,
-                            error_message=f"创建文件夹失败: {item.path}\n{e!s}",
-                        )
-                        break
+                    self.logger.info(f"确认处理已存在文件夹: {item.path}")
             else:
                 result = CreateResult(
                     created_count=created_count,

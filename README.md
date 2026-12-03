@@ -137,7 +137,7 @@ file_toolbox/
 ├── cli/                 # Typer 命令、参数模型与终端输出
 ├── core/                # 文件操作、计划、历史与恢复
 ├── gui/                 # PySide6 窗口、控制器与生成界面
-│   └── generated/       # 由脚本生成，不要手工编辑
+│   └── generated/       # .ui 生成布局与手写布局，分类见 scripts/regen_ui.py
 └── gui_entry.py         # GUI 入口
 tests/                   # 单元、集成与 CLI/GUI 回归测试
 scripts/
@@ -166,14 +166,15 @@ uv build
 
 ### 修改 GUI
 
-`file_toolbox/gui/generated/` 是生成目录。修改 `.ui` 或生成输入后运行：
+`scripts/regen_ui.py` 登记了 `file_toolbox/gui/generated/` 中每个布局的来源。
+修改 `UI_SOURCES` 中的页面时，编辑对应的 `.ui`，然后重新生成并校验：
 
 ```powershell
 uv run python scripts/regen_ui.py
 uv run python scripts/regen_ui.py --check
 ```
 
-不要直接修补生成文件。
+`HANDMADE` 中的布局直接编辑对应的 Python 文件，并运行 Ruff 和 mypy。
 
 ## 发布资产
 
