@@ -75,12 +75,7 @@ def invoice(
         return
 
     # 导出
-    json_path = None
-    if fmt == "both":
-        json_path = output.with_suffix(".json")
-    elif fmt == "json" and output.suffix.lower() == ".xlsx":
-        output = output.with_suffix(".json")
-    elif fmt == "excel" and output.suffix.lower() == ".json":
+    if fmt in ("excel", "both") and output.suffix.lower() == ".json":
         output = output.with_suffix(".xlsx")
 
     written, export_failed = run_reported(
@@ -88,7 +83,6 @@ def invoice(
             result,
             output,
             fmt=fmt,
-            json_path=json_path,
             dedupe_strategy=dedupe,
             file_count=len(all_files),
             invoice_count=len(result.invoices),

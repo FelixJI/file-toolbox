@@ -1,5 +1,8 @@
+import json
 from pathlib import Path
 
+import pytest
+from openpyxl import load_workbook
 from typer.testing import CliRunner
 
 from file_toolbox.cli.main import app
@@ -168,13 +171,21 @@ def test_invoice_preview_shows_failed(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_invoice_export_both_writes_excel_and_json(tmp_path):
-    f = _xml(tmp_path / "1.xml", "1")
-    out = tmp_path / "out.xlsx"
-    r = runner.invoke(app, ["invoice", str(f), "--format", "both", "--output", str(out), "--yes"])
-    assert r.exit_code == 0, r.output
-    assert out.exists()
-    assert out.with_suffix(".json").exists()
+@pytest.mark.parametrize("suffix", [".xlsx", ".json"])
+def test_invoice_export_both_writes_excel_and_json(tmp_path, suffix):
+    source = _xml(tmp_path / "1.xml", "001")
+    out = tmp_path / f"out{suffix}"
+    result = runner.invoke(
+        app, ["invoice", str(source), "--format", "both", "--output", str(out), "--yes"]
+    )
+    assert result.exit_code == 0, result.output
+    workbook = load_workbook(out.with_suffix(".xlsx"), read_only=True)
+    try:
+        assert workbook["发票汇总"]["A2"].value == "001"
+    finally:
+        workbook.close()
+    payload = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
+    assert payload["invoices"][0]["invoice_number"] == "001"
 
 
 # ---------------------------------------------------------------------------

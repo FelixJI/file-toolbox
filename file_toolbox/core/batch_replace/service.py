@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable, Iterator
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, ClassVar
 
 from file_toolbox.common.base_operation import BaseOperationService
@@ -20,6 +21,7 @@ from file_toolbox.core.batch_replace.handlers.excel_handler import ExcelHandler
 from file_toolbox.core.batch_replace.handlers.text_handler import TextHandler
 from file_toolbox.core.batch_replace.handlers.word_handler import WordHandler
 from file_toolbox.core.batch_replace.types import REPLACE_PARAM_RULES, ReplaceOperationType
+from file_toolbox.core.output_file import commit_numbered_output
 
 
 class ContentReplaceService(BaseOperationService, LoggableMixin):
@@ -486,19 +488,10 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
 
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_path = self._backup_dir / f"{file_path.stem}_{timestamp}{file_path.suffix}"
-        # 同名 stem + 同一秒(或同一备份已存在)时,追加 _1/_2/... 保证唯一,避免
-        # shutil.copy2 静默覆盖前一个备份导致备份数据丢失。
-        if backup_path.exists():
-            counter = 1
-            while True:
-                candidate = (
-                    self._backup_dir / f"{file_path.stem}_{timestamp}_{counter}{file_path.suffix}"
-                )
-                if not candidate.exists():
-                    backup_path = candidate
-                    break
-                counter += 1
-        shutil.copy2(file_path, backup_path)
+        with TemporaryDirectory(prefix=".file-toolbox-", dir=self._backup_dir) as temp_dir:
+            staged = Path(temp_dir) / "backup"
+            shutil.copy2(file_path, staged)
+            backup_path = commit_numbered_output(staged, backup_path)
         self.logger.info(f"创建备份: {file_path} -> {backup_path}")
         return backup_path
 
