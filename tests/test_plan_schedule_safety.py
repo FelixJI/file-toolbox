@@ -55,23 +55,16 @@ def test_literal_name_round_trip(tmp_path, mode, name):
 def test_racing_writer_is_not_overwritten(tmp_path, monkeypatch, template):
     svc = PlanScheduleService()
     output = tmp_path / "out.xlsx"
-    original = svc._resolve_output_path
-    raced = False
+    source = input_book(tmp_path)
+    original_save = Workbook.save
 
-    def resolve(path):
-        nonlocal raced
-        candidate = original(path)
-        if not raced:
-            raced = True
-            candidate.write_bytes(b"other writer")
-        return candidate
+    def save_while_competing_writer_claims_output(book, stream):
+        with output.open("xb") as other:
+            other.write(b"other writer")
+        original_save(book, stream)
 
-    monkeypatch.setattr(svc, "_resolve_output_path", resolve)
-    actual = (
-        svc.write_template(output)
-        if template
-        else svc.generate(input_book(tmp_path), output).output
-    )
+    monkeypatch.setattr(Workbook, "save", save_while_competing_writer_claims_output)
+    actual = svc.write_template(output) if template else svc.generate(source, output).output
     assert output.read_bytes() == b"other writer"
     assert actual == tmp_path / "out_1.xlsx"
     wb = load_workbook(actual)
@@ -127,13 +120,15 @@ def test_partial_workbook_failure_removes_only_new_output(tmp_path, monkeypatch)
 
     def fail_save(self, stream):
         stream.write(b"partial")
+        stream.flush()
+        assert not (tmp_path / "out_1.xlsx").exists()
         raise OSError("disk full")
 
     monkeypatch.setattr(Workbook, "save", fail_save)
     result = PlanScheduleService().generate(src, output)
     assert not result.success and "disk full" in result.error_message
     assert output.read_bytes() == b"existing"
-    assert not (tmp_path / "out_1.xlsx").exists()
+    assert set(tmp_path.iterdir()) == {src, output}
 
 
 def test_cli_and_gui_report_history_warning(tmp_path, monkeypatch):
