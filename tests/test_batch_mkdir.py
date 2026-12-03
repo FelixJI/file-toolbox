@@ -80,12 +80,11 @@ def test_create_folders_merge(tmp_path):
 
 def test_create_folders_skip_existing(tmp_path):
     svc = _svc()
-    items = svc.build_folder_paths(tmp_path, [("x")])
+    items = svc.build_folder_paths(tmp_path, [("x",)])
     result = svc.create_folders(items, ConflictStrategy.SKIP)
     assert result.created_count == 1
-    # 第二次,已存在
-    items2 = svc.build_folder_paths(tmp_path, [("x")])
-    result2 = svc.create_folders(items2, ConflictStrategy.SKIP)
+    # 重用预览计划，第二次执行时目录已由第一次创建。
+    result2 = svc.create_folders(items, ConflictStrategy.SKIP)
     assert result2.skipped_count == 1
     assert result2.created_count == 0
 
@@ -319,9 +318,12 @@ def test_count_existing_folders_none():
 def test_create_folders_confirm_skip_when_callback_true(tmp_path):
     """CONFIRM + skip_callback 返回 True → 跳过(skipped_count +1)。"""
     svc = _svc()
-    (tmp_path / "exists").mkdir()
     items = svc.build_folder_paths(tmp_path, [("exists",)])
-    result = svc.create_folders(items, ConflictStrategy.CONFIRM, skip_callback=lambda item: True)
+    (tmp_path / "exists").mkdir()
+    result = svc.create_folders(
+        items, ConflictStrategy.CONFIRM, skip_callback=lambda item: item.exists
+    )
+    assert not items[0].exists
     assert result.skipped_count == 1
     assert result.created_count == 0
 
@@ -365,23 +367,20 @@ def test_create_folders_mkdir_failure_returns_error(tmp_path, monkeypatch):
     assert result.created_count == 0
 
 
-def test_create_folders_partial_success_before_failure(tmp_path, monkeypatch):
-    """前 N 个成功,第 N+1 个失败 → created_count 反映已完成数。"""
+def test_create_folders_partial_success_before_failure(tmp_path):
     svc = _svc()
-    items = svc.build_folder_paths(tmp_path, [("ok",), ("bad",)])
-    call_count = {"n": 0}
-    real_mkdir = Path.mkdir
+    occupied = tmp_path / "bad"
+    occupied.write_text("keep me", encoding="utf-8")
+    items = svc.build_folder_paths(tmp_path, [("ok",), ("bad",), ("later",)])
 
-    def flaky_mkdir(self, *a, **k):
-        call_count["n"] += 1
-        if call_count["n"] == 2:
-            raise PermissionError("denied")
-        return real_mkdir(self, *a, **k)
-
-    monkeypatch.setattr(Path, "mkdir", flaky_mkdir)
     result = svc.create_folders(items, ConflictStrategy.MERGE)
-    assert result.success is False
-    assert result.created_count == 1  # 第一个成功
+
+    assert not result.success
+    assert str(occupied) in result.error_message
+    assert (result.created_count, result.skipped_count) == (1, 0)
+    assert (tmp_path / "ok").is_dir()
+    assert occupied.read_text(encoding="utf-8") == "keep me"
+    assert not (tmp_path / "later").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -423,6 +422,11 @@ def test_create_folders_merge_existing_no_op(tmp_path):
     assert result.success
     assert result.created_count == 0
     assert result.skipped_count == 0
+
+    (tmp_path / "exists").rmdir()
+    recreated = svc.create_folders(items, ConflictStrategy.MERGE)
+    assert recreated.success and recreated.created_count == 1
+    assert (tmp_path / "exists").is_dir()
 
 
 def test_create_folders_empty_items():

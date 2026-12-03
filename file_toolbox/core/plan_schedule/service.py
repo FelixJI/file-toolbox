@@ -14,12 +14,13 @@ from __future__ import annotations
 import calendar
 import math
 from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.loggable import LoggableMixin
+from file_toolbox.core.output_file import write_numbered_output
 from file_toolbox.core.plan_schedule.constants import (
     CELL_NAME,
     DATE_FORMATS_FULL,
@@ -46,14 +47,9 @@ from file_toolbox.core.plan_schedule.types import (
 )
 
 if TYPE_CHECKING:
-    from openpyxl import Workbook
     from openpyxl.worksheet.worksheet import Worksheet
 
 ProgressCallback = Callable[[int, int, str], None]
-
-# Excel 1900 日期系统的序列日期起点(openpyxl 读到的裸数字按此换算;
-# 1900-01-01 之前的序号无意义)
-_EXCEL_SERIAL_EPOCH = date(1899, 12, 30)
 
 
 class PlanScheduleService(LoggableMixin):
@@ -87,7 +83,7 @@ class PlanScheduleService(LoggableMixin):
         """
         if options is None:
             options = ScheduleOptions()
-        rows = self._read_rows(input_path)
+        rows, epoch = self._read_rows(input_path)
         located = self._locate_header(rows)
         if located is None:
             raise ValueError(
@@ -110,11 +106,11 @@ class PlanScheduleService(LoggableMixin):
             if not name.strip():
                 invalid.append(InvalidRow(row_no, "缺少项点名称"))
                 continue
-            start = self._parse_date(start_v, options.default_year)
+            start = self._parse_date(start_v, options.default_year, epoch)
             if start is None:
                 invalid.append(InvalidRow(row_no, f"起始日期无法识别:{self._display(start_v)}"))
                 continue
-            end = self._parse_date(end_v, options.default_year)
+            end = self._parse_date(end_v, options.default_year, epoch)
             if end is None:
                 invalid.append(InvalidRow(row_no, f"终止日期无法识别:{self._display(end_v)}"))
                 continue
@@ -191,7 +187,6 @@ class PlanScheduleService(LoggableMixin):
         """写出输入清单模板(表头 + 两行虚构示例),已存在时自动加序号。"""
         from openpyxl import Workbook
 
-        target = path if path.suffix.lower() == ".xlsx" else path.with_suffix(".xlsx")
         wb = Workbook()
         ws = wb.active
         assert ws is not None  # 新建工作簿必有默认表
@@ -199,7 +194,7 @@ class PlanScheduleService(LoggableMixin):
         ws.append(["项点名称", "起始日期", "终止日期"])
         ws.append(["示例项点A", date(2026, 9, 17), date(2026, 9, 21)])
         ws.append(["示例项点B", date(2026, 9, 21), date(2026, 9, 27)])
-        output = self._save_workbook(wb, target)
+        output = write_numbered_output(self._normalize_output(path), wb.save)
         self.logger.info("已写出计划排布输入模板: %s", output)
         return output
 
@@ -244,7 +239,7 @@ class PlanScheduleService(LoggableMixin):
 
         output_path = self._normalize_output(output)
         try:
-            output_path = self._save_workbook(wb, output_path)
+            output_path = write_numbered_output(output_path, wb.save)
         except Exception as e:
             self.logger.error("排布输出写出失败: %s (%s)", output_path, e)
             return ScheduleResult(items=items, invalid=invalid, error_message=f"输出失败: {e}")
@@ -261,8 +256,8 @@ class PlanScheduleService(LoggableMixin):
 
     # ==================== 内部实现:读取与解析 ====================
 
-    def _read_rows(self, path: Path) -> list[tuple[Any, ...]]:
-        """读取输入第一个工作表的全部行(仅值)。文件级问题转 ValueError。"""
+    def _read_rows(self, path: Path) -> tuple[list[tuple[Any, ...]], datetime]:
+        """读取首张工作表的值和该工作簿的日期基准。"""
         if path.suffix.lower() not in SUPPORTED_SUFFIXES:
             raise ValueError(
                 f"不支持的格式 {path.suffix or '(无后缀)'},仅支持 {'/'.join(SUPPORTED_SUFFIXES)}"
@@ -280,7 +275,8 @@ class PlanScheduleService(LoggableMixin):
         try:
             if not wb.worksheets:
                 raise ValueError("输入工作簿没有工作表")
-            return [tuple(row) for row in wb.worksheets[0].iter_rows(values_only=True)]
+            rows = list(wb.worksheets[0].iter_rows(values_only=True))
+            return rows, wb.epoch
         finally:
             wb.close()
 
@@ -332,7 +328,7 @@ class PlanScheduleService(LoggableMixin):
         """表头规范化:转字符串并去除所有空白(含全角空格)。"""
         return "" if value is None else "".join(str(value).split())
 
-    def _parse_date(self, value: Any, default_year: int | None) -> date | None:
+    def _parse_date(self, value: Any, default_year: int | None, epoch: datetime) -> date | None:
         """解析日期单元格:datetime/date、Excel 序列数或常见格式字符串。
 
         缺年份的字符串按 default_year(未指定取当前年份)补全;
@@ -350,8 +346,12 @@ class PlanScheduleService(LoggableMixin):
             serial = int(value)
             if serial <= 0:
                 return None
+            from openpyxl.utils.datetime import from_excel
+
             try:
-                return _EXCEL_SERIAL_EPOCH + timedelta(days=serial)
+                # 正整数序号对应日期；沿用 openpyxl 读取日期格式单元格的历法规则。
+                converted: datetime = from_excel(serial, epoch)
+                return converted.date()
             except OverflowError:
                 # 超出 date/timedelta 可表示范围的数值(如 20260917)按行级无效处理,
                 # 不按 YYYYMMDD 猜测,也不让整张清单中断
@@ -473,40 +473,11 @@ class PlanScheduleService(LoggableMixin):
         for c in range(2, 33):  # B..AF 覆盖最长 31 天
             ws.column_dimensions[get_column_letter(c)].width = day_width
 
-    def _save_workbook(self, wb: Workbook, output: Path) -> Path:
-        """在实际写入边界排他创建;同名竞争只重选序号,不覆盖其他文件。"""
-        output.parent.mkdir(parents=True, exist_ok=True)
-        while True:
-            candidate = self._resolve_output_path(output)
-            try:
-                stream = candidate.open("xb")
-            except FileExistsError:
-                continue
-            try:
-                with stream:
-                    wb.save(stream)
-            except Exception:
-                # 仅移除本次排他创建但未完成的输出,保留其他写入者的文件。
-                candidate.unlink(missing_ok=True)
-                raise
-            return candidate
-
     def _normalize_output(self, output: Path) -> Path:
         """输出统一为 .xlsx。"""
         if output.suffix.lower() != ".xlsx":
             return output.with_suffix(".xlsx")
         return output
-
-    def _resolve_output_path(self, output: Path) -> Path:
-        """输出已存在时自动加序号,绝不覆盖已有文件(与 pdf/excel_merge 一致)。"""
-        if not output.exists(follow_symlinks=False):
-            return output
-        counter = 1
-        while True:
-            candidate = output.with_name(f"{output.stem}_{counter}{output.suffix}")
-            if not candidate.exists(follow_symlinks=False):
-                return candidate
-            counter += 1
 
     def _record_history(self, result: ScheduleResult, month_count: int) -> None:
         """记录 plan_schedule 历史(若注入了 history_store 且生成成功)。"""
