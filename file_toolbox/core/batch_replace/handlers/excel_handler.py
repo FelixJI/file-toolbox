@@ -26,6 +26,37 @@ from file_toolbox.core.office_capability import record_office_session_success
 FILE_OPERATION_TIMEOUT = 30
 
 
+def _ordinary_sections(layout: str) -> list[str]:
+    """Excel 的普通页眉/页脚合串。双写 & 和字体引号中的分段符都是字段内容。"""
+    sections = {"&L": "", "&C": "", "&R": ""}
+    side = "&C"
+    for match in re.finditer(r'&&|&"[^"]*"|&[LCR]|[^&]+|&', layout):
+        token = match[0]
+        if token in sections:
+            side = token
+        else:
+            sections[side] += token
+    return list(sections.values())
+
+
+def _legacy_layout_may_match(sheet: Any, pattern: re.Pattern[str]) -> bool:
+    """只读查询当前表，确定普通六项均未命中时才跳过依赖打印机的 PageSetup。"""
+    try:
+        # GET.DOCUMENT 的 54/55 分别是普通页眉与页脚。显式引用也适用隐藏表。
+        ref = f"[{sheet.Parent.Name}]{sheet.Name}".replace('"', '""')
+        for item in (54, 55):
+            layout = sheet.Application.ExecuteExcel4Macro(f'GET.DOCUMENT({item},"{ref}")')
+            # 旧版 XLM 的错误值是整数；到达字符串长度边界时也不能证明未命中。
+            if not isinstance(layout, str) or len(layout.encode("utf-16-le")) >= 255 * 2:
+                return True
+            if any(section and pattern.search(section) for section in _ordinary_sections(layout)):
+                return True
+    except Exception:
+        # 例如 Office 策略禁用了 XLM，继续用原有的逐字段替换路径。
+        return True
+    return False
+
+
 class ExcelHandler(LoggableMixin):
     """Excel 文档处理器"""
 
@@ -249,7 +280,9 @@ class ExcelHandler(LoggableMixin):
                         try:
                             check_timeout()
 
-                            count = self._execute_operation(wb, operation, check_timeout)
+                            count = self._execute_operation(
+                                wb, operation, check_timeout, file_path.suffix.lower() == ".xls"
+                            )
 
                             file_replacements += count
 
@@ -334,6 +367,7 @@ class ExcelHandler(LoggableMixin):
         wb: Any,
         operation: dict[str, Any],
         check_timeout: Callable[[], None] | None = None,
+        legacy: bool = False,
     ) -> int:  # pragma: no cover
         """执行单个替换操作"""
 
@@ -357,6 +391,9 @@ class ExcelHandler(LoggableMixin):
 
             # Excel 将 ~ 用作转义符，* 和 ? 用作通配符。仅 COM 的 What 参数需要转义。
             excel_pattern = find_text.replace("~", "~~").replace("*", "~*").replace("?", "~?")
+            header_pattern = re.compile(
+                re.escape(find_text), 0 if case_sensitive else re.IGNORECASE
+            )
             for sheet in wb.Worksheets:
                 if check_timeout:
                     check_timeout()
@@ -375,7 +412,8 @@ class ExcelHandler(LoggableMixin):
                     ReplaceFormat=False,
                 )
 
-                self._replace_headers_footers(sheet, find_text, replace_text, case_sensitive)
+                if not legacy or _legacy_layout_may_match(sheet, header_pattern):
+                    self._replace_headers_footers(sheet, find_text, replace_text, case_sensitive)
 
         elif op_type == ReplaceOperationType.REGEX_REPLACE.value:
             pattern_str = params.get("pattern", "")
@@ -419,7 +457,8 @@ class ExcelHandler(LoggableMixin):
 
                                 total_count += count
 
-                self._replace_headers_footers_regex(sheet, pattern, replace_text)
+                if not legacy or _legacy_layout_may_match(sheet, pattern):
+                    self._replace_headers_footers_regex(sheet, pattern, replace_text)
 
         return total_count
 
