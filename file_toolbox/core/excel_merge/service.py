@@ -265,19 +265,22 @@ class ExcelMergeService(LoggableMixin):
     def _copy_worksheet(self, src_ws: Worksheet, dest: Workbook, title: str) -> Worksheet:
         """把源工作表的内容与样式复制为输出工作簿中的新工作表。"""
         dst = dest.create_sheet(title=title)
-        for row in src_ws.iter_rows():
-            for cell in row:
-                if cell.value is None and not cell.has_style:
-                    continue
-                dst_cell = dst.cell(row=cell.row, column=cell.column, value=cell.value)
-                if cell.has_style:
-                    # openpyxl 的样式对象属于源工作簿,需 copy 出独立副本再赋给目标
-                    dst_cell.font = copy(cell.font)
-                    dst_cell.border = copy(cell.border)
-                    dst_cell.fill = copy(cell.fill)
-                    dst_cell.number_format = cell.number_format
-                    dst_cell.protection = copy(cell.protection)
-                    dst_cell.alignment = copy(cell.alignment)
+        # 与 openpyxl 自身的 WorksheetCopy 一样遍历已分配的格子；iter_rows 会补齐整个矩形。
+        for cell in src_ws._cells.values():
+            if cell.value is None and not cell.has_style:
+                continue
+            dst_cell = dst.cell(row=cell.row, column=cell.column, value=cell.value)
+            if cell.value is not None:
+                # 赋值会重新推断类型，公式形文本与 Excel 错误值需要沿用源表类型。
+                dst_cell.data_type = cell.data_type
+            if cell.has_style:
+                # openpyxl 的样式对象属于源工作簿,需 copy 出独立副本再赋给目标
+                dst_cell.font = copy(cell.font)
+                dst_cell.border = copy(cell.border)
+                dst_cell.fill = copy(cell.fill)
+                dst_cell.number_format = cell.number_format
+                dst_cell.protection = copy(cell.protection)
+                dst_cell.alignment = copy(cell.alignment)
         for rng in src_ws.merged_cells.ranges:
             dst.merge_cells(str(rng))
         for letter, dim in src_ws.column_dimensions.items():
