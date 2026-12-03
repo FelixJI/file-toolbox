@@ -57,6 +57,18 @@ def _legacy_layout_may_match(sheet: Any, pattern: re.Pattern[str]) -> bool:
     return False
 
 
+class _HeaderFooterWriteError(RuntimeError):
+    """已命中的页眉页脚未能写入，当前工作簿不能提交。"""
+
+
+def _write_header_footer_updates(page_setup: Any, updates: dict[str, str]) -> None:
+    for field, text in updates.items():
+        try:
+            setattr(page_setup, field, text)
+        except Exception as error:
+            raise _HeaderFooterWriteError(f"写入 Excel 页眉页脚 {field} 失败: {error}") from error
+
+
 class ExcelHandler(LoggableMixin):
     """Excel 文档处理器"""
 
@@ -286,7 +298,7 @@ class ExcelHandler(LoggableMixin):
 
                             file_replacements += count
 
-                        except (TimeoutError, InterruptedError):
+                        except (TimeoutError, InterruptedError, _HeaderFooterWriteError):
                             raise
 
                         except Exception as op_error:
@@ -511,6 +523,7 @@ class ExcelHandler(LoggableMixin):
     ) -> None:  # pragma: no cover
         """替换 Excel 页眉页脚"""
 
+        updates: dict[str, str] = {}
         try:
             ps = sheet.PageSetup
 
@@ -537,19 +550,22 @@ class ExcelHandler(LoggableMixin):
                             new_value = pattern.sub(replace_text, value)
 
                         if new_value != value:
-                            setattr(ps, prop, new_value)
+                            updates[prop] = new_value
 
                 except Exception:
                     pass
 
         except Exception as e:
             self.logger.error(f"Excel页眉页脚替换失败: {e}")
+            return
+        _write_header_footer_updates(ps, updates)
 
     def _replace_headers_footers_regex(
         self, sheet: Any, pattern: re.Pattern[str], replace_text: str
     ) -> None:  # pragma: no cover
         """使用正则替换 Excel 页眉页脚"""
 
+        updates: dict[str, str] = {}
         try:
             ps = sheet.PageSetup
 
@@ -570,10 +586,12 @@ class ExcelHandler(LoggableMixin):
                         new_value, _ = pattern.subn(replace_text, value)
 
                         if new_value != value:
-                            setattr(ps, prop, new_value)
+                            updates[prop] = new_value
 
                 except Exception:
                     pass
 
         except Exception as e:
             self.logger.error(f"Excel页眉页脚正则替换失败: {e}")
+            return
+        _write_header_footer_updates(ps, updates)

@@ -408,6 +408,54 @@ def legacy_upgrade(request, monkeypatch):
 UPGRADE_OPERATIONS = [{"type": "simple_replace", "params": {"find": "old", "replace": "new"}}]
 
 
+@pytest.mark.parametrize(
+    ("operation", "upgrade", "field"),
+    [
+        (UPGRADE_OPERATIONS[0], False, "LeftHeader"),
+        (
+            {"type": "regex_replace", "params": {"pattern": "old", "replace": "new"}},
+            True,
+            "RightFooter",
+        ),
+    ],
+)
+def test_excel_discards_document_when_header_write_fails(
+    tmp_path, monkeypatch, excel_handler, operation, upgrade, field
+):
+    from unittest.mock import PropertyMock
+
+    from file_toolbox.core.batch_replace.handlers import excel_handler as module
+
+    source = tmp_path / "report.xls"
+    source.write_bytes(b"original")
+    app = _fake_owned_app("Workbooks")
+    preview, writable = MagicMock(), MagicMock()
+    preview_sheet, sheet = MagicMock(), MagicMock()
+    preview_sheet.UsedRange.Value = "old"
+    preview.Worksheets = [preview_sheet]
+    writable.Worksheets = [sheet]
+    sheet.UsedRange.Find.return_value = None
+    sheet.UsedRange.Rows.Count = sheet.UsedRange.Columns.Count = 1
+    sheet.UsedRange.Cells.return_value.Value = "old"
+    for part in ("Left", "Center", "Right"):
+        for kind in ("Header", "Footer"):
+            setattr(sheet.PageSetup, part + kind, "")
+    rejected = PropertyMock(side_effect=["old", RuntimeError("Excel 1004")])
+    monkeypatch.setattr(type(sheet.PageSetup), field, rejected, raising=False)
+    monkeypatch.setattr(module, "init_office_app", lambda _: app)
+    monkeypatch.setattr(module, "open_office_document", MagicMock(side_effect=[preview, writable]))
+
+    result = excel_handler.batch_replace([source], [operation], upgrade_format=upgrade)
+
+    assert result["success_count"] == result["total_replacements"] == 0
+    assert len(result["errors"]) == 1
+    assert all(text in result["errors"][0] for text in (source.name, field, "Excel 1004"))
+    writable.Save.assert_not_called()
+    writable.SaveAs.assert_not_called()
+    writable.Close.assert_called_once_with(False)
+    assert list(tmp_path.iterdir()) == [source] and source.read_bytes() == b"original"
+
+
 def test_legacy_upgrade_preserves_existing_destination_and_continues(tmp_path, legacy_upgrade):
     handler, _, save_as, (legacy_suffix, modern_suffix), open_document = legacy_upgrade
     source = tmp_path / f"report{legacy_suffix}"
