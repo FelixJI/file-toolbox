@@ -9,7 +9,8 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
+from openpyxl.utils.datetime import MAC_EPOCH, WINDOWS_EPOCH
 
 from file_toolbox.core.plan_schedule import (
     SHEET_NAME,
@@ -24,7 +25,6 @@ from file_toolbox.core.plan_schedule.constants import (
     NAME_MODE_DAY_WIDTH_MAX,
     WEEKEND_FILL,
 )
-from file_toolbox.core.plan_schedule.service import _EXCEL_SERIAL_EPOCH
 from file_toolbox.core.plan_schedule.types import InvalidRow, MonthPlan, PlanItem
 
 
@@ -73,18 +73,28 @@ def test_parse_string_dates_full_and_no_year(svc, make_xlsx):
     assert items[1] == PlanItem("B", date(2026, 9, 22), date(2026, 9, 28), row=3)
 
 
-def test_parse_excel_serial_numbers(svc, make_xlsx):
-    """裸数字按 Excel 1900 序列日期换算。"""
-    serial_start = (date(2026, 9, 17) - _EXCEL_SERIAL_EPOCH).days
-    serial_end = (date(2026, 9, 21) - _EXCEL_SERIAL_EPOCH).days
-    src = make_xlsx(
-        "list.xlsx",
-        {"S": [["项点名称", "起始日期", "终止日期"], ["A", serial_start, serial_end]]},
-    )
+@pytest.mark.parametrize(
+    ("epoch", "serial", "first_day"),
+    [(WINDOWS_EPOCH, 40729, date(1900, 1, 1)), (MAC_EPOCH, 39267, date(1904, 1, 2))],
+    ids=["1900", "1904"],
+)
+def test_parse_excel_serial_numbers(svc, tmp_path, epoch, serial, first_day):
+    """同一日期用裸数字和日期格式表示时，两种工作簿都应给出一致结果。"""
+    src = tmp_path / "list.xlsx"
+    book = Workbook()
+    book.epoch = epoch
+    sheet = book.active
+    sheet.append(["项点名称", "起始日期", "终止日期"])
+    sheet.append(["A", serial + 0.5, date(2011, 7, 5)])
+    sheet.append(["B", 1, first_day])
+    book.save(src)
+    book.close()
     items, invalid = svc.parse(src)
     assert invalid == []
-    assert items[0].start == date(2026, 9, 17)
-    assert items[0].end == date(2026, 9, 21)
+    assert items == [
+        PlanItem("A", date(2011, 7, 5), date(2011, 7, 5), row=2),
+        PlanItem("B", first_day, first_day, row=3),
+    ]
 
 
 def test_parse_invalid_rows_keep_going(svc, make_xlsx):
@@ -177,22 +187,14 @@ def test_parse_unreadable_file_raises(svc, tmp_path):
 
 def test_parse_date_direct_edge_branches(svc):
     """_parse_date 直接分支:None/bool/空串/未知类型/非正序号 → None。"""
-    assert svc._parse_date(None, 2026) is None
-    assert svc._parse_date(True, 2026) is None
-    assert svc._parse_date("  ", 2026) is None
-    assert svc._parse_date(object(), 2026) is None
-    assert svc._parse_date(0, 2026) is None
-    assert svc._parse_date(-1, 2026) is None
+    for value in (None, True, "  ", object(), 0, -1):
+        assert svc._parse_date(value, 2026, WINDOWS_EPOCH) is None
 
 
 def test_parse_date_out_of_range_numbers_return_none(svc):
     """超出 date/timedelta 范围或非有限的数值 → None(行级无效,不抛 OverflowError)。"""
-    assert svc._parse_date(20260917, 2026) is None  # 越界整数,不按 YYYYMMDD 解释
-    assert svc._parse_date(20260917.0, 2026) is None
-    assert svc._parse_date(10**12, 2026) is None
-    assert svc._parse_date(float("inf"), 2026) is None
-    assert svc._parse_date(float("-inf"), 2026) is None
-    assert svc._parse_date(float("nan"), 2026) is None
+    for value in (20260917, 20260917.0, 10**12, float("inf"), float("-inf"), float("nan")):
+        assert svc._parse_date(value, 2026, WINDOWS_EPOCH) is None
 
 
 def test_generate_continues_after_out_of_range_numeric_row(svc, make_xlsx, tmp_path):

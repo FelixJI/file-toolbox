@@ -14,7 +14,7 @@ from __future__ import annotations
 import calendar
 import math
 from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -51,10 +51,6 @@ if TYPE_CHECKING:
 
 ProgressCallback = Callable[[int, int, str], None]
 
-# Excel 1900 日期系统的序列日期起点(openpyxl 读到的裸数字按此换算;
-# 1900-01-01 之前的序号无意义)
-_EXCEL_SERIAL_EPOCH = date(1899, 12, 30)
-
 
 class PlanScheduleService(LoggableMixin):
     """计划排布服务:parse 解析清单、plan 排布计算、generate 生成工作簿。"""
@@ -87,7 +83,7 @@ class PlanScheduleService(LoggableMixin):
         """
         if options is None:
             options = ScheduleOptions()
-        rows = self._read_rows(input_path)
+        rows, epoch = self._read_rows(input_path)
         located = self._locate_header(rows)
         if located is None:
             raise ValueError(
@@ -110,11 +106,11 @@ class PlanScheduleService(LoggableMixin):
             if not name.strip():
                 invalid.append(InvalidRow(row_no, "缺少项点名称"))
                 continue
-            start = self._parse_date(start_v, options.default_year)
+            start = self._parse_date(start_v, options.default_year, epoch)
             if start is None:
                 invalid.append(InvalidRow(row_no, f"起始日期无法识别:{self._display(start_v)}"))
                 continue
-            end = self._parse_date(end_v, options.default_year)
+            end = self._parse_date(end_v, options.default_year, epoch)
             if end is None:
                 invalid.append(InvalidRow(row_no, f"终止日期无法识别:{self._display(end_v)}"))
                 continue
@@ -261,8 +257,8 @@ class PlanScheduleService(LoggableMixin):
 
     # ==================== 内部实现:读取与解析 ====================
 
-    def _read_rows(self, path: Path) -> list[tuple[Any, ...]]:
-        """读取输入第一个工作表的全部行(仅值)。文件级问题转 ValueError。"""
+    def _read_rows(self, path: Path) -> tuple[list[tuple[Any, ...]], datetime]:
+        """读取首张工作表的值和该工作簿的日期基准。"""
         if path.suffix.lower() not in SUPPORTED_SUFFIXES:
             raise ValueError(
                 f"不支持的格式 {path.suffix or '(无后缀)'},仅支持 {'/'.join(SUPPORTED_SUFFIXES)}"
@@ -280,7 +276,8 @@ class PlanScheduleService(LoggableMixin):
         try:
             if not wb.worksheets:
                 raise ValueError("输入工作簿没有工作表")
-            return [tuple(row) for row in wb.worksheets[0].iter_rows(values_only=True)]
+            rows = list(wb.worksheets[0].iter_rows(values_only=True))
+            return rows, wb.epoch
         finally:
             wb.close()
 
@@ -332,7 +329,7 @@ class PlanScheduleService(LoggableMixin):
         """表头规范化:转字符串并去除所有空白(含全角空格)。"""
         return "" if value is None else "".join(str(value).split())
 
-    def _parse_date(self, value: Any, default_year: int | None) -> date | None:
+    def _parse_date(self, value: Any, default_year: int | None, epoch: datetime) -> date | None:
         """解析日期单元格:datetime/date、Excel 序列数或常见格式字符串。
 
         缺年份的字符串按 default_year(未指定取当前年份)补全;
@@ -350,8 +347,12 @@ class PlanScheduleService(LoggableMixin):
             serial = int(value)
             if serial <= 0:
                 return None
+            from openpyxl.utils.datetime import from_excel
+
             try:
-                return _EXCEL_SERIAL_EPOCH + timedelta(days=serial)
+                # 正整数序号对应日期；沿用 openpyxl 读取日期格式单元格的历法规则。
+                converted: datetime = from_excel(serial, epoch)
+                return converted.date()
             except OverflowError:
                 # 超出 date/timedelta 可表示范围的数值(如 20260917)按行级无效处理,
                 # 不按 YYYYMMDD 猜测,也不让整张清单中断
