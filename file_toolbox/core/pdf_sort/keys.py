@@ -37,8 +37,8 @@ def extract_key(text: str, pattern: re.Pattern[str]) -> str | None:
     2. 空白折叠为单个空格(容忍 OCR 在词间插入的空格/换行);
     3. 去除全部空白(容忍中文被逐字拆开,如"出 库 日 期")。
     """
-    candidates = (text, _WHITESPACE_RE.sub(" ", text), _WHITESPACE_RE.sub("", text))
-    for candidate in candidates:
+    for separator in (None, " ", ""):
+        candidate = text if separator is None else _WHITESPACE_RE.sub(separator, text)
         if not candidate:
             continue
         m = pattern.search(candidate)
@@ -51,7 +51,7 @@ def extract_key(text: str, pattern: re.Pattern[str]) -> str | None:
 def natural_key(value: str) -> tuple[NaturalKeyPart, ...]:
     """数字段按数值比较的自然排序键:'NO.9' < 'NO.10','2024-1-9' < '2024-1-10'。"""
     return tuple(
-        (0, int(part)) if part.isdigit() else (1, part) for part in _DIGIT_RUN_RE.split(value)
+        (0, int(part)) if part.isdecimal() else (1, part) for part in _DIGIT_RUN_RE.split(value)
     )
 
 
