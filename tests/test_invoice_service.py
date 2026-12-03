@@ -1,5 +1,8 @@
 from pathlib import Path
 
+import pytest
+
+from file_toolbox.common.operation_errors import OperationResultError
 from file_toolbox.core.invoice.service import InvoiceService
 
 
@@ -61,6 +64,24 @@ def test_service_export_excel_and_json(tmp_path):
     svc.export(result, xlsx, fmt="both", json_path=jsn)
     assert xlsx.exists()
     assert jsn.exists()
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_export_both_rejects_same_file_before_writing(tmp_path, linked):
+    service = InvoiceService()
+    result = service.parse_files([_xml_file(tmp_path, "555")])
+    workbook = tmp_path / "existing.xlsx"
+    workbook.write_bytes(b"previous export")
+    json_path = workbook
+    if linked:
+        json_path = tmp_path / "alias.json"
+        json_path.hardlink_to(workbook)
+
+    with pytest.raises(OperationResultError) as caught:
+        service.export(result, workbook, fmt="both", json_path=json_path)
+
+    assert caught.value.result == []
+    assert workbook.read_bytes() == json_path.read_bytes() == b"previous export"
 
 
 # --- 新增可选 progress_callback / cancel_check(子项 4.1)---

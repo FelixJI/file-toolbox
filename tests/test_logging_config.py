@@ -91,6 +91,8 @@ def test_gui_entry_startup_trace_logged_when_run_as_main(monkeypatch, tmp_path):
     import file_toolbox.common.logging_config as logging_config
     import file_toolbox.gui.main_window as main_window
 
+    # 模拟 python -m 的首次加载；用例结束后 monkeypatch 恢复之前的模块。
+    monkeypatch.delitem(sys.modules, "file_toolbox.gui_entry", raising=False)
     # 隔离:main() 内延迟导入引用同一模块对象,patch 生效;真实 GUI 不启动。
     monkeypatch.setattr(logging_config, "configure_logging", lambda *, mode: tmp_path / "log")
     monkeypatch.setattr(main_window, "run_gui", lambda: None)

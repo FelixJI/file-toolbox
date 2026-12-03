@@ -9,6 +9,7 @@ from file_toolbox.core.invoice.types import Invoice
 
 try:
     from openpyxl import Workbook
+    from openpyxl.cell import Cell
     from openpyxl.styles import PatternFill
     from openpyxl.worksheet.worksheet import Worksheet
 except ImportError as e:  # pragma: no cover
@@ -71,9 +72,15 @@ def _summary_row(inv: Invoice) -> list[str]:
     ]
 
 
-def _apply_fill(ws: Worksheet, row_idx: int, ncols: int, fill: PatternFill) -> None:
-    for col in range(1, ncols + 1):
-        ws.cell(row=row_idx, column=col).fill = fill
+def _append_invoice_row(ws: Worksheet, values: list[str], is_duplicate: bool) -> None:
+    cells = []
+    for value in values:
+        cell = Cell(ws, value=value)
+        cell.data_type = "s"
+        if is_duplicate:
+            cell.fill = _DUP_FILL
+        cells.append(cell)
+    ws.append(cells)
 
 
 def export_excel(invoices: list[Invoice], output_path: Path) -> Path:
@@ -86,16 +93,15 @@ def export_excel(invoices: list[Invoice], output_path: Path) -> Path:
     ws1.title = "发票汇总"
     ws1.append(_SUMMARY_HEADERS)
     for inv in invoices:
-        ws1.append(_summary_row(inv))
-        if inv.is_duplicate:
-            _apply_fill(ws1, ws1.max_row, len(_SUMMARY_HEADERS), _DUP_FILL)
+        _append_invoice_row(ws1, _summary_row(inv), inv.is_duplicate)
 
     # Sheet2 明细清单
     ws2 = wb.create_sheet("明细清单")
     ws2.append(_DETAIL_HEADERS)
     for inv in invoices:
         for item in inv.items:
-            ws2.append(
+            _append_invoice_row(
+                ws2,
                 [
                     inv.invoice_number,
                     item.name,
@@ -106,10 +112,9 @@ def export_excel(invoices: list[Invoice], output_path: Path) -> Path:
                     item.amount,
                     item.tax_rate,
                     item.tax_amount,
-                ]
+                ],
+                inv.is_duplicate,
             )
-            if inv.is_duplicate:
-                _apply_fill(ws2, ws2.max_row, len(_DETAIL_HEADERS), _DUP_FILL)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_path)
