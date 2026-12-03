@@ -1,8 +1,10 @@
 """考勤方案存储测试。"""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -30,10 +32,30 @@ def _plan(name: str = "市场部") -> AttendancePlan:
     )
 
 
-def test_store_save_get_list_delete(tmp_path):
+def test_concurrent_store_saves_preserve_both_plans(tmp_path, monkeypatch, store_lock_probe):
     store = AttendancePlanStore(tmp_path / "plans.json")
-    store.save(_plan("B"))
-    store.save(_plan("A"))
+    second = AttendancePlanStore(store.config_path)
+    writing, resume = Event(), Event()
+    _, contender_progressed = store_lock_probe
+    original_write = store._write
+
+    def paused_write(payload):
+        writing.set()
+        assert resume.wait(10)
+        original_write(payload)
+
+    monkeypatch.setattr(store, "_write", paused_write)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(store.save, _plan("B"))
+        try:
+            assert writing.wait(10)
+            other = pool.submit(second.save, _plan("A"))
+            other.add_done_callback(lambda _: contender_progressed.set())
+            assert contender_progressed.wait(10)
+        finally:
+            resume.set()
+        first.result(timeout=10)
+        other.result(timeout=10)
 
     assert [plan.name for plan in store.list()] == ["A", "B"]
     assert store.get("A") == _plan("A")
@@ -80,24 +102,36 @@ def test_store_persists_group_output_adjustments(tmp_path):
 
 def test_store_corrupt_or_invalid_file_falls_back_empty(tmp_path):
     path = tmp_path / "plans.json"
-    path.write_text("not json", encoding="utf-8")
-    assert AttendancePlanStore(path).list() == []
-    path.write_text(json.dumps({"schema_version": 99, "plans": {}}), encoding="utf-8")
-    assert AttendancePlanStore(path).list() == []
+    store = AttendancePlanStore(path)
+    for content in (b"not json", b"\xff", b'{"schema_version":99,"plans":{}}'):
+        path.write_bytes(content)
+        assert store.list() == []
+        with pytest.raises(OSError, match="plans.json"):
+            store.save(_plan())
+        assert path.read_bytes() == content
 
 
 def test_store_skips_invalid_plan_but_keeps_valid(tmp_path):
     store = AttendancePlanStore(tmp_path / "plans.json")
     store.save(_plan())
     payload = json.loads(store.config_path.read_text(encoding="utf-8"))
-    payload["plans"]["bad"] = {"schema_version": 1}
+    unreadable = {"schema_version": 99, "future_option": [1, 2]}
+    payload["plans"]["bad"] = unreadable
     store.config_path.write_text(json.dumps(payload), encoding="utf-8")
     assert [plan.name for plan in store.list()] == ["市场部"]
+    store.save(_plan("新方案"))
+    assert store.delete("市场部")
+    assert json.loads(store.config_path.read_text(encoding="utf-8"))["plans"]["bad"] == unreadable
+    assert store.list() == [_plan("新方案")]
+    with pytest.raises(OSError, match="bad"):
+        store.save(_plan("bad"), overwrite=True)
 
 
 def test_store_write_failure_cleans_temp(tmp_path, monkeypatch):
     path = tmp_path / "plans.json"
     store = AttendancePlanStore(path)
+    unrelated = tmp_path / ".plans.json.tmp"
+    unrelated.write_bytes(b"existing")
 
     def fail_replace(source, target):
         raise OSError("locked")
@@ -105,4 +139,5 @@ def test_store_write_failure_cleans_temp(tmp_path, monkeypatch):
     monkeypatch.setattr("file_toolbox.core.attendance.plan_store.os.replace", fail_replace)
     with pytest.raises(OSError, match="保存考勤方案失败"):
         store.save(_plan())
-    assert not (tmp_path / ".plans.json.tmp").exists()
+    assert unrelated.read_bytes() == b"existing"
+    assert list(tmp_path.glob("*.tmp")) == [unrelated]
