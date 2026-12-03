@@ -337,6 +337,48 @@ def test_excel_read_content_empty_used_range(excel_handler, monkeypatch, tmp_pat
     assert excel_handler.read_content(f) == ""
 
 
+@pytest.mark.parametrize("preview", [True, False], ids=["preview", "batch-preflight"])
+def test_excel_releases_sheet_and_range_before_workbook_close(
+    excel_handler, monkeypatch, tmp_path, preview
+):
+    import weakref
+
+    from file_toolbox.core.batch_replace.handlers import excel_handler as module
+
+    children = []
+
+    class Range:
+        Value = "cell text"
+
+    class Sheet:
+        @property
+        def UsedRange(self):
+            used = Range()
+            children.append(weakref.ref(used))
+            return used
+
+    class Workbook:
+        @property
+        def Worksheets(self):
+            sheet = Sheet()
+            children.append(weakref.ref(sheet))
+            return [sheet]
+
+        def Close(self, save):
+            assert children and all(ref() is None for ref in children)
+
+    monkeypatch.setattr(module, "init_office_app", lambda _: _fake_owned_app("Workbooks"))
+    monkeypatch.setattr(module, "open_office_document", lambda *args, **kwargs: Workbook())
+    path = tmp_path / "report.xlsx"
+    if preview:
+        assert excel_handler.read_content(path) == "cell text"
+    else:
+        result = excel_handler.batch_replace(
+            [path], [{"type": "simple_replace", "params": {"find": "absent", "replace": "new"}}]
+        )
+        assert result == {"success_count": 0, "total_replacements": 0, "errors": []}
+
+
 def test_excel_read_content_none_values(excel_handler, monkeypatch, tmp_path):
     """UsedRange.Value 为 None → 跳过,返回空串。"""
     f = tmp_path / "a.xlsx"

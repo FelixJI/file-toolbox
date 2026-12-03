@@ -82,6 +82,24 @@ def _write_header_footer_updates(page_setup: Any, updates: dict[str, str]) -> No
             raise _HeaderFooterWriteError(f"写入 Excel 页眉页脚 {field} 失败: {error}") from error
 
 
+def _workbook_text(workbook: Any) -> str:
+    """只把单元格值带出读取阶段，在工作簿关闭前释放工作表和区域引用。"""
+    parts: list[str] = []
+    try:
+        for sheet in workbook.Worksheets:
+            used_range = sheet.UsedRange
+            if used_range is None:
+                continue
+            values = used_range.Value
+            for row in values if isinstance(values, tuple) else (values,):
+                cells = row if isinstance(row, tuple) else (row,)
+                parts.extend(str(value) for value in cells if value is not None)
+    finally:
+        # 读取异常的 traceback 也可能在调用方关闭工作簿后继续存活。
+        workbook = sheet = used_range = None
+    return "\n".join(parts)
+
+
 class ExcelHandler(LoggableMixin):
     """Excel 文档处理器"""
 
@@ -116,29 +134,7 @@ class ExcelHandler(LoggableMixin):
 
                 wb = open_office_document(excel_app, "Workbooks", file_path, ReadOnly=True)
 
-                text_parts = []
-
-                for sheet in wb.Worksheets:
-                    used_range = sheet.UsedRange
-
-                    if used_range is not None:
-                        values = used_range.Value
-
-                        if values is not None:
-                            if isinstance(values, tuple):
-                                for row in values:
-                                    if isinstance(row, tuple):
-                                        for cell_val in row:
-                                            if cell_val is not None:
-                                                text_parts.append(str(cell_val))
-
-                                    elif row is not None:
-                                        text_parts.append(str(row))
-
-                            else:
-                                text_parts.append(str(values))
-
-                return "\n".join(text_parts)
+                return _workbook_text(wb)
 
             except Exception as e:
                 self.logger.error(f"读取Excel文档失败: {file_path} - {e}")
@@ -260,28 +256,7 @@ class ExcelHandler(LoggableMixin):
 
                     check_timeout()
 
-                    text_parts = []
-
-                    for sheet in wb.Worksheets:
-                        used_range = sheet.UsedRange
-
-                        if used_range is not None:
-                            values = used_range.Value
-
-                            if values is not None:
-                                if isinstance(values, tuple):
-                                    for row in values:
-                                        if isinstance(row, tuple):
-                                            for cell_val in row:
-                                                if cell_val is not None:
-                                                    text_parts.append(str(cell_val))
-
-                                        elif row is not None:
-                                            text_parts.append(str(row))
-
-                                else:
-                                    text_parts.append(str(values))
-
+                    content = _workbook_text(wb)
                     legacy = file_path.suffix.lower() == ".xls"
                     native_biff8 = legacy and wb.FileFormat == 56
                     wb.Close(False)
@@ -289,8 +264,6 @@ class ExcelHandler(LoggableMixin):
                     wb = None
 
                     check_timeout()
-
-                    content = "\n".join(text_parts)
 
                     match_count = self._count_matches_in_text(content, operations)
 
