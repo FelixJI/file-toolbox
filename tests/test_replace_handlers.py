@@ -203,7 +203,8 @@ def test_word_count_multiple_operations_summed():
 
 
 def test_excel_simple_replace_uses_literal_text_in_preview_cells_and_headers():
-    operation = {"type": SIMPLE, "params": {"find": "A~*?", "replace": "done"}}
+    replacement = r"C:\data\1"
+    operation = {"type": SIMPLE, "params": {"find": "A~*?", "replace": replacement}}
     handler = _excel()
     assert handler._count_matches_in_text("A~*? 和 a~*?，保留 A~xyz", [operation]) == 2
 
@@ -214,8 +215,8 @@ def test_excel_simple_replace_uses_literal_text_in_preview_cells_and_headers():
 
     assert sheet.UsedRange.Find.call_args.kwargs["What"] == "A~~~*~?"
     assert sheet.Cells.Replace.call_args.kwargs["What"] == "A~~~*~?"
-    assert sheet.Cells.Replace.call_args.kwargs["Replacement"] == "done"
-    assert sheet.PageSetup.LeftHeader == "done / A~xyz"
+    assert sheet.Cells.Replace.call_args.kwargs["Replacement"] == replacement
+    assert sheet.PageSetup.LeftHeader == replacement + " / A~xyz"
 
 
 def test_excel_count_case_insensitive_default():

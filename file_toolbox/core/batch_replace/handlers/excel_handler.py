@@ -486,7 +486,7 @@ class ExcelHandler(LoggableMixin):
                         else:
                             pattern = re.compile(re.escape(find_text), re.IGNORECASE)
 
-                            new_value = pattern.sub(replace_text, value)
+                            new_value = pattern.sub(lambda _: replace_text, value)
 
                         if new_value != value:
                             setattr(ps, prop, new_value)
