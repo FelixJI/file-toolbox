@@ -355,16 +355,18 @@ class ExcelHandler(LoggableMixin):
             if not find_text:
                 return 0
 
+            # Excel 将 ~ 用作转义符，* 和 ? 用作通配符。仅 COM 的 What 参数需要转义。
+            excel_pattern = find_text.replace("~", "~~").replace("*", "~*").replace("?", "~?")
             for sheet in wb.Worksheets:
                 if check_timeout:
                     check_timeout()
 
-                count = self._count_excel_matches(sheet, find_text, case_sensitive)
+                count = self._count_excel_matches(sheet, excel_pattern, case_sensitive)
 
                 total_count += count
 
                 sheet.Cells.Replace(
-                    What=find_text,
+                    What=excel_pattern,
                     Replacement=replace_text,
                     LookAt=2,
                     SearchOrder=1,
@@ -428,7 +430,7 @@ class ExcelHandler(LoggableMixin):
         return count_text_matches(content, operations)
 
     def _count_excel_matches(
-        self, sheet: Any, find_text: str, match_case: bool
+        self, sheet: Any, excel_pattern: str, match_case: bool
     ) -> int:  # pragma: no cover
         """统计 Excel 工作表中的匹配数"""
         count = 0
@@ -441,7 +443,7 @@ class ExcelHandler(LoggableMixin):
 
         first_found = None
         found = used_range.Find(
-            What=find_text,
+            What=excel_pattern,
             LookIn=-4163,  # xlValues
             LookAt=2,  # xlPart
             SearchOrder=1,  # xlByRows
@@ -495,7 +497,7 @@ class ExcelHandler(LoggableMixin):
                         else:
                             pattern = re.compile(re.escape(find_text), re.IGNORECASE)
 
-                            new_value = pattern.sub(replace_text, value)
+                            new_value = pattern.sub(lambda _: replace_text, value)
 
                         if new_value != value:
                             setattr(ps, prop, new_value)
