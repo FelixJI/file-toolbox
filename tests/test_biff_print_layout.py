@@ -142,6 +142,50 @@ def test_publish_keeps_destination_name_and_original_named_stream(tmp_path):
     assert not staged.exists()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 原生复合文档存储")
+def test_native_workbook_stream_grows_and_shrinks_without_touching_sibling_stream(tmp_path):
+    import pythoncom
+    from win32com.storagecon import STGM_CREATE, STGM_READ, STGM_READWRITE, STGM_SHARE_EXCLUSIVE
+
+    from file_toolbox.common.office_session import ComSession
+
+    path = tmp_path / "layout.xls"
+    data = _workbook()
+    # 刚好处于 OLE 4096 字节分界以下，让增大和缩短分别跨越一次分界。
+    initial_size = 4090
+    padding = bytes(initial_size - len(data))
+    write_mode = STGM_READWRITE | STGM_SHARE_EXCLUSIVE | STGM_CREATE
+    read_mode = STGM_READ | STGM_SHARE_EXCLUSIVE
+    opaque = b"unrelated compound-file data"
+
+    def seed():
+        storage = pythoncom.StgCreateDocfile(str(path), write_mode)
+        for name, content in (("Workbook", data + padding), ("ExtraData", opaque)):
+            stream = storage.CreateStream(name, write_mode)
+            stream.Write(content)
+            stream.Commit(0)
+        storage.Commit(0)
+
+    def read_stream(name):
+        storage = pythoncom.StgOpenStorage(str(path), None, read_mode)
+        stream = storage.OpenStream(name, None, read_mode)
+        size = stream.Seek(0, 2)
+        stream.Seek(0, 0)
+        return stream.Read(size)
+
+    with ComSession():
+        seed()
+        for replacement in ("报表📄" * 30, "短"):
+            biff.patch_print_layout(path, {"One": [lambda _, value=replacement: value]})
+            result = read_stream("Workbook")
+            growth_per_field = len(_text(replacement)) - len(_text("before"))
+            assert len(result) == initial_size + 2 * growth_per_field
+            assert _text("&C" + replacement) in result and _text("&R" + replacement) in result
+            assert result.count(_text("&Cbefore")) == result.count(_text("&Rbefore")) == 3
+            assert result.endswith(padding)
+            assert read_stream("ExtraData") == opaque
+
+
 @pytest.mark.parametrize("occupied", [False, True])
 def test_partial_native_replace_restores_original_or_retains_recovery(
     tmp_path, monkeypatch, occupied
