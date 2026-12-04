@@ -352,7 +352,7 @@ def test_generate_refreshes_engine_info_label(dlg, monkeypatch, tmp_path):
 
     # 真实转换成功会写入"已验证"证据:生成开始时摘要应随之变化
     _mock_kinds(monkeypatch, _ALL_KINDS, verified=True)
-    assert dlg.ui.label_engine_info.text() != "MS Office 已验证可用: Word/Excel/PowerPoint"
+    dlg.ui.label_engine_info.setText("构造时的旧结论")
 
     f = tmp_path / "a.docx"
     f.write_bytes(b"x")

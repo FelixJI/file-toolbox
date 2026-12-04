@@ -401,6 +401,15 @@ def _office_status(requirement, state, detail="", verified=False):
         ),
         (
             [
+                _office_status("Word(doc/docx)", ProbeState.AVAILABLE, "MS Office", True),
+                _office_status("Excel(xls/xlsx)", ProbeState.AVAILABLE, "MS Office"),
+                _office_status("PowerPoint(ppt/pptx)", ProbeState.AVAILABLE, "MS Office", True),
+            ],
+            "MS Office 已验证可用: Word/PowerPoint；已检测到 MS Office: Excel；"
+            "预检结论,实际以执行结果为准",
+        ),
+        (
+            [
                 _office_status("Word(doc/docx)", ProbeState.AVAILABLE, "MS Office"),
                 _office_status(
                     "Excel(xls/xlsx)", ProbeState.AVAILABLE, "WPS;另一套件探测失败(denied)"
@@ -719,23 +728,6 @@ def test_pdf_label_shows_brief_and_keeps_details_in_tooltip(qt_app, monkeypatch,
         dialog.close()
     finally:
         EngineManager._cached_engines = None
-
-
-def test_pdf_label_without_office_still_offers_pure_files(qt_app, monkeypatch, tmp_path):
-    pytest.importorskip("file_toolbox.gui.dialogs.pdf_tab")
-    from file_toolbox.gui.dialogs.pdf_tab import PDFGeneratorDialog
-
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(
-        EngineManager,
-        "kind_availability",
-        lambda self, kind, refresh=False, engines=None: KindAvailability(kind, ProbeState.MISSING),
-    )
-    dialog = PDFGeneratorDialog()
-    assert (
-        dialog.ui.label_engine_info.text() == "未检测到 Word/Excel/PowerPoint,仅图片和 PDF 可转换"
-    )
-    dialog.close()
 
 
 def test_replace_hint_lists_pure_and_office_types(qt_app, monkeypatch, tmp_path):

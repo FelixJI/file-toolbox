@@ -182,8 +182,8 @@ class Ui_PDFGeneratorDialog:
         self.label_engine_info.setStyleSheet("color: #666; font-size: 11px;")
         # 引擎提示允许换行:不换行的 QLabel 会把整段文案算进最小宽度,嵌入主窗口
         # 后抬高主窗口的最小宽度(两行文案曾把本页撑到约 1150px)。换行后 QLabel 的
-        # sizeHint 只有一行里最宽的片段,必须给拉伸系数让它领取剩余宽度,否则文案
-        # 会被右侧弹簧挤成窄条多行。
+        # minimumSizeHint 只取最宽的不可断片段,必须给拉伸系数让它领取剩余宽度,
+        # 否则文案会被右侧弹簧挤成窄条多行。
         self.label_engine_info.setWordWrap(True)
 
         self.engineLayout.addWidget(self.label_engine_info, 1)

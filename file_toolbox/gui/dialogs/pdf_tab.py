@@ -263,6 +263,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
             self._svc.detect_engines_async(callback=_on_detected)
         except Exception:
             # 非 Windows 或缺少 pywin32 时没有后台探测,直接显示预筛摘要
+            self.logger.debug("后台引擎检测不可用,改用同步预筛摘要", exc_info=True)
             self._show_engine_status()
 
     def _show_engine_status(self) -> None:
