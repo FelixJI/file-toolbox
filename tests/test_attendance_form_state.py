@@ -101,6 +101,36 @@ def test_build_plan_validates_layout_and_rules():
         build_plan(state)
 
 
+def test_build_plan_keeps_default_overtime_anchor_when_field_blank():
+    """留空表示未单独配置:加班时长仍写入汇总姓名起始右移 15 列(C8 → R8)。"""
+    state = _state()
+    assert state.summary_overtime == ""
+
+    plan = build_plan(state)
+
+    assert plan.target.summary_overtime_start is None
+    assert plan.target.resolved_summary_overtime_start().address == "R8"
+
+
+def test_summary_overtime_anchor_builds_and_restores_through_state():
+    state = _state(summary_overtime="P8")
+
+    plan = build_plan(state)
+
+    assert plan.target.resolved_summary_overtime_start() == CellRef.parse("P8")
+    restored = AttendanceFormState()
+    apply_plan_to_state(restored, plan)
+    assert restored.summary_overtime == "P8"
+    assert build_plan(restored) == plan
+
+
+def test_summary_overtime_anchor_rejects_invalid_address_and_foreign_row():
+    with pytest.raises(ValueError, match="无效的 A1 单元格地址"):
+        build_plan(_state(summary_overtime="nope"))
+    with pytest.raises(ValueError, match="同行"):
+        build_plan(_state(summary_overtime="P7"))
+
+
 def test_build_plan_roster_fields_are_required(tmp_path):
     state = _state(roster_enabled=True, roster_path=str(tmp_path / "roster.xlsx"))
     state.roster_sheet = " "
@@ -307,7 +337,7 @@ def test_plan_round_trip_through_state_and_store(tmp_path):
 
 
 def test_legacy_schema_versions_survive_state_round_trip():
-    """真实 v1/v2/v3 legacy 样例:旧已支持字段经状态读回不丢(AC1)。"""
+    """真实 v1/v2/v3/v5 legacy 样例:旧已支持字段经状态读回不丢(AC1)。"""
     base = plan_to_dict(build_plan(_state(split_by_group=True)))
 
     v1 = {**base, "schema_version": 1}
@@ -343,6 +373,16 @@ def test_legacy_schema_versions_survive_state_round_trip():
     apply_plan_to_state(v3_state, v3_plan)
     assert v3_state.roster_enabled is False
     assert build_plan(v3_state) == v3_plan
+
+    v5 = {**base, "schema_version": 5}
+    v5["target"] = {**base["target"]}
+    v5["target"].pop("summary_overtime_start")  # type: ignore[union-attr]
+    v5_plan = plan_from_dict(v5)
+    v5_state = AttendanceFormState()
+    apply_plan_to_state(v5_state, v5_plan)
+    # 未配置的加班时长左上角在编辑态为空(沿用默认位置),读回不改变方案
+    assert v5_state.summary_overtime == ""
+    assert build_plan(v5_state) == v5_plan
 
 
 def test_plan_state_round_trip_rejects_unknown_fields_unchanged():

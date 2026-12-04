@@ -108,7 +108,7 @@ def test_plan_from_old_dict_defaults_to_single_group_mode():
 
     assert plan.split_by_group is False
     assert plan.source.attendance_group_start is None
-    assert plan.schema_version == 5
+    assert plan.schema_version == 6
     assert plan.roster is None
 
 
@@ -138,7 +138,7 @@ def test_v2_plan_migrates_without_manual_adjustments():
     assert migrated.source.attendance_group_start == CellRef.parse("B2")
     assert migrated.employee_group_overrides == ()
     assert migrated.group_sheet_configs == ()
-    assert migrated.schema_version == 5
+    assert migrated.schema_version == 6
     assert migrated.roster is None
 
 
@@ -151,7 +151,7 @@ def test_v3_plan_migrates_without_roster_configuration():
 
     migrated = plan_from_dict(data)
 
-    assert migrated.schema_version == 5
+    assert migrated.schema_version == 6
     assert migrated.roster is None
 
 
@@ -162,8 +162,54 @@ def test_v4_plan_migrates_without_post_actions():
 
     migrated = plan_from_dict(data)
 
-    assert migrated.schema_version == 5
+    assert migrated.schema_version == 6
     assert migrated.post_actions == ()
+
+
+def test_v5_plan_migrates_without_summary_overtime_start():
+    """v5 方案没有加班时长左上角:迁移后保持未配置,沿用姓名起始右移 15 列。"""
+    data = plan_to_dict(_plan())
+    data["schema_version"] = 5
+    target = data["target"]
+    assert isinstance(target, dict)
+    target.pop("summary_overtime_start")
+
+    migrated = plan_from_dict(data)
+
+    assert migrated.schema_version == 6
+    assert migrated.target.summary_overtime_start is None
+    assert migrated.target.resolved_summary_overtime_start().address == "R8"
+
+
+def test_summary_overtime_start_defaults_to_legacy_offset():
+    """未配置左上角时保持历史写入位置:汇总姓名起始 C8 右移 15 列为 R8。"""
+    assert _plan().target.summary_overtime_start is None
+    assert _plan().target.resolved_summary_overtime_start() == CellRef.parse("R8")
+
+
+def test_summary_overtime_start_round_trips_through_serialization():
+    plan = replace(
+        _plan(),
+        target=replace(_plan().target, summary_overtime_start=CellRef.parse("P8")),
+    )
+
+    assert plan.target.resolved_summary_overtime_start() == CellRef.parse("P8")
+    restored = plan_from_dict(plan_to_dict(plan))
+
+    assert restored == plan
+
+
+def test_summary_overtime_start_must_share_summary_name_row():
+    """加班时长按员工逐行填写:左上角换行会让增删员工行后的写入错位,须拒绝。"""
+    with pytest.raises(ValueError, match="同行"):
+        replace(_plan().target, summary_overtime_start=CellRef.parse("P7"))
+    # 持久化载荷同样过不了结构化(与非法单元格地址一样按无效方案拒绝)
+    data = plan_to_dict(_plan())
+    target = data["target"]
+    assert isinstance(target, dict)
+    target["summary_overtime_start"] = "P7"
+    with pytest.raises(ValueError, match="无效的考勤方案"):
+        plan_from_dict(data)
 
 
 def test_post_actions_round_trip_through_serialization():
@@ -207,8 +253,8 @@ def test_plan_from_dict_rejects_non_integer_post_action_count(count):
         plan_from_dict(data)
 
 
-def test_new_plan_serializes_as_v5_so_old_reader_rejects_new_semantics():
-    assert plan_to_dict(_plan())["schema_version"] == 5
+def test_new_plan_serializes_as_v6_so_old_reader_rejects_new_semantics():
+    assert plan_to_dict(_plan())["schema_version"] == 6
 
 
 def test_plan_from_dict_rejects_unknown_version():
