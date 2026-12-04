@@ -337,7 +337,7 @@ def test_plan_round_trip_through_state_and_store(tmp_path):
 
 
 def test_legacy_schema_versions_survive_state_round_trip():
-    """真实 v1/v2/v3 legacy 样例:旧已支持字段经状态读回不丢(AC1)。"""
+    """真实 v1/v2/v3/v5 legacy 样例:旧已支持字段经状态读回不丢(AC1)。"""
     base = plan_to_dict(build_plan(_state(split_by_group=True)))
 
     v1 = {**base, "schema_version": 1}
