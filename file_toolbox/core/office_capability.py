@@ -29,6 +29,8 @@ from file_toolbox.core.markdown_convert import locate_bundled_pandoc
 _KIND_LABELS = {"word": "Word", "excel": "Excel", "ppt": "PowerPoint"}
 _ENGINE_LABELS = {"office": "MS Office", "wps": "WPS"}
 _PANDOC_TARGET = ".docx"  # Markdown 的 Pandoc 仅用于 docx 目标(xlsx 为纯库转换)
+_PANDOC_LABEL = "内置 Pandoc"
+_PRECHECK_QUALIFIER = "预检结论,实际以执行结果为准"
 
 
 @dataclass(frozen=True)
@@ -151,9 +153,53 @@ def format_statuses(statuses: list[CapabilityStatus]) -> str:
     office_unverified = any(
         status.state is ProbeState.AVAILABLE
         and not status.verified
-        and not status.requirement.startswith("内置 Pandoc")
+        and not status.requirement.startswith(_PANDOC_LABEL)
         for status in statuses
     )
     if office_unverified:
-        parts.append("预检结论,实际以执行结果为准")
+        parts.append(_PRECHECK_QUALIFIER)
     return "；".join(parts)
+
+
+def format_office_brief(statuses: list[CapabilityStatus], *, missing_hint: str = "") -> str:
+    """Office 能力的一行摘要,供空间有限的页面替代 format_statuses 的逐类清单。
+
+    同一套件、同一验证状态的类型合并成一组,只回答"哪套引擎能处理哪些类型";
+    逐类后缀与未命中原因仍由 format_statuses 给出(可放进悬停提示)。语义与
+    format_status 一致:预筛命中只说"检测到",存在未验证命中时附预检限定语。
+    missing_hint 只在没有任何可用类型时接在结论后,用来说明页面仍可处理的
+    纯文件类型。
+    """
+    groups: dict[tuple[str, bool], list[str]] = {}
+    missing: list[str] = []
+    others: list[str] = []
+    for status in statuses:
+        if status.state is ProbeState.AVAILABLE and not status.requirement.startswith(
+            _PANDOC_LABEL
+        ):
+            # detail 形如 "MS Office;另一套件探测失败(...)":摘要只取命中的套件名
+            engine = status.detail.split(";", 1)[0]
+            groups.setdefault((engine, status.verified), []).append(
+                status.requirement.split("(", 1)[0]
+            )
+        elif status.state is ProbeState.MISSING:
+            suffix = f"({status.detail})" if status.detail else ""
+            missing.append(status.requirement.split("(", 1)[0] + suffix)
+        else:
+            others.append(format_status(status))
+    if not statuses:
+        return "纯文件处理,无需外部引擎"
+    parts = [
+        f"{engine} 已验证可用: {'/'.join(names)}"
+        if verified
+        else f"已检测到 {engine}: {'/'.join(names)}"
+        for (engine, verified), names in groups.items()
+    ]
+    nothing_usable = not groups and not others
+    if missing:
+        parts.append("未检测到 " + "/".join(missing) + (missing_hint if nothing_usable else ""))
+    parts.extend(others)
+    text = "；".join(parts)
+    if any(not verified for _, verified in groups):
+        text += "；" + _PRECHECK_QUALIFIER
+    return text
