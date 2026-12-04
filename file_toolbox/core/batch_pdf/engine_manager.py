@@ -416,10 +416,11 @@ class EngineManager(LoggableMixin):
         engines = self._detect_available_engines(force_refresh=not use_cache)
         info_parts = []
 
+        # 转换由应用自身的 ExportAsFixedFormat 完成,不经过虚拟打印机
         if engines["office"]:
-            info_parts.append("MS Office (Microsoft Print To PDF)")
+            info_parts.append("MS Office")
         if engines["wps"]:
-            info_parts.append("WPS (Kingsoft Virtual Printer)")
+            info_parts.append("WPS Office")
 
         info = "未检测到Office软件" if not info_parts else "可用引擎: " + "、".join(info_parts)
         if EngineManager._cache_source == "hit":

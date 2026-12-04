@@ -31,6 +31,26 @@ def dlg(app):
     return PDFGeneratorDialog()
 
 
+_ALL_KINDS = ("word", "excel", "ppt")
+_DETECTED_MS_OFFICE = "已检测到 MS Office: Word/Excel/PowerPoint；预检结论,实际以执行结果为准"
+
+
+def _mock_kinds(monkeypatch, available, engine="office", *, verified=False):
+    """固定按类型的 Office 能力结论:真实注册表随机器而异,文案断言必须确定。"""
+    from file_toolbox.core.batch_pdf.engine_manager import (
+        EngineManager,
+        KindAvailability,
+        ProbeState,
+    )
+
+    def availability(self, kind, refresh=False, engines=None):
+        if kind not in available:
+            return KindAvailability(kind, ProbeState.MISSING)
+        return KindAvailability(kind, ProbeState.AVAILABLE, engine, "", verified)
+
+    monkeypatch.setattr(EngineManager, "kind_availability", availability)
+
+
 # ---------- 下拉框填充 ----------
 
 
@@ -325,14 +345,14 @@ def test_generate_starts_worker_and_disables_ui(dlg, monkeypatch, tmp_path):
 
 
 def test_generate_refreshes_engine_info_label(dlg, monkeypatch, tmp_path):
-    """_generate 调用 _refresh_engine_info_label:缓存就绪时 label_engine_info 反映
-    "可用引擎",不再停留在"正在检测可用引擎..."(回归:生成流程此前从不刷新该 label)。
+    """_generate 调用 _refresh_engine_info_label:label_engine_info 按最新的能力证据
+    刷新摘要,不停留在旧结论(回归:生成流程此前从不刷新该 label)。
     """
-    from file_toolbox.core.batch_pdf.engine_manager import EngineManager
     from file_toolbox.gui.workers.pdf_worker import PdfGenerateWorker
 
-    # 预置缓存(daemon 注册表探测的等价结果),模拟"探测已完成"
-    monkeypatch.setattr(EngineManager, "_cached_engines", {"office": True, "wps": False})
+    # 真实转换成功会写入"已验证"证据:生成开始时摘要应随之变化
+    _mock_kinds(monkeypatch, _ALL_KINDS, verified=True)
+    assert dlg.ui.label_engine_info.text() != "MS Office 已验证可用: Word/Excel/PowerPoint"
 
     f = tmp_path / "a.docx"
     f.write_bytes(b"x")
@@ -341,8 +361,7 @@ def test_generate_refreshes_engine_info_label(dlg, monkeypatch, tmp_path):
 
     dlg._generate()
 
-    assert dlg.ui.label_engine_info.text() != "正在检测可用引擎..."
-    assert "MS Office" in dlg.ui.label_engine_info.text()
+    assert dlg.ui.label_engine_info.text() == "MS Office 已验证可用: Word/Excel/PowerPoint"
 
 
 def test_on_progress_updates_label_and_bar(dlg):
@@ -781,6 +800,7 @@ def test_detect_engines_async_path_records_callback(dlg, monkeypatch):
     回调在 GUI 线程直接调用 → emit 信号 → 槽立即更新(同线程直连)。
     """
     monkeypatch.delenv("FILE_TOOLBOX_NO_COM_DETECT", raising=False)
+    _mock_kinds(monkeypatch, ("word", "excel"))
 
     captured = {}
 
@@ -793,11 +813,14 @@ def test_detect_engines_async_path_records_callback(dlg, monkeypatch):
 
     assert dlg.ui.label_engine_info.text() == "正在检测可用引擎..."
     assert callable(captured.get("callback"))
-    # 回调内部 emit _engine_detected(同线程直连到槽),文本立即生效
-    captured["callback"]("检测到: Office")
+    # 回调内部 emit _engine_detected(同线程直连到槽),摘要立即生效
+    captured["callback"]("可用引擎: MS Office")
     QApplication.processEvents()
-    # 检测结果为第一行,第二行为按文件类型的独立预筛结论
-    assert dlg.ui.label_engine_info.text().startswith("检测到: Office")
+    # 套件级文案不再原样上屏:标签是按文件类型的一行摘要,逐类明细在悬停提示
+    assert dlg.ui.label_engine_info.text() == (
+        "已检测到 MS Office: Word/Excel；未检测到 PowerPoint；预检结论,实际以执行结果为准"
+    )
+    assert "Word(doc/docx): 检测到(MS Office)" in dlg.ui.label_engine_info.toolTip()
 
 
 def test_engine_echo_stale_generation_token_ignored(dlg, monkeypatch):
@@ -808,6 +831,7 @@ def test_engine_echo_stale_generation_token_ignored(dlg, monkeypatch):
     """
     monkeypatch.delenv("FILE_TOOLBOX_NO_COM_DETECT", raising=False)
     monkeypatch.setattr(dlg._svc, "detect_engines_async", lambda callback=None, **k: None)
+    _mock_kinds(monkeypatch, _ALL_KINDS)
 
     dlg._init_engine_info()  # token=1
     dlg._init_engine_info()  # token=2(最新)
@@ -817,7 +841,7 @@ def test_engine_echo_stale_generation_token_ignored(dlg, monkeypatch):
 
     dlg._engine_detected.emit(2, "新结果: MS Office")
     QApplication.processEvents()
-    assert dlg.ui.label_engine_info.text().startswith("新结果: MS Office")
+    assert dlg.ui.label_engine_info.text() == _DETECTED_MS_OFFICE
 
 
 def test_engine_echo_error_terminal_state_delivered(dlg, monkeypatch):
@@ -869,6 +893,8 @@ def test_engine_echo_real_thread_reaches_label(app, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)  # 隔离数据根(engine_cache 落盘)
     monkeypatch.delenv("FILE_TOOLBOX_NO_COM_DETECT", raising=False)
     _reset_engine_manager_class_state()
+    # 按类型的结论固定为 MS Office 三类可用:真实注册表随机器而异,终态文案须确定
+    _mock_kinds(monkeypatch, _ALL_KINDS)
 
     probe_started = threading.Event()
     release = threading.Event()
@@ -901,9 +927,7 @@ def test_engine_echo_real_thread_reaches_label(app, monkeypatch, tmp_path):
             break
         time.sleep(0.005)
 
-    text = dlg.ui.label_engine_info.text()
-    assert text.startswith("可用引擎: MS Office"), f"回显未到达终态: {text!r}"
-    assert "WPS" not in text
+    assert dlg.ui.label_engine_info.text() == _DETECTED_MS_OFFICE
 
     dlg.close()
     _reset_engine_manager_class_state()
@@ -958,18 +982,68 @@ def test_engine_echo_survives_dialog_destroyed_mid_detection(app, monkeypatch, t
 
 
 def test_detect_engines_async_exception_falls_back_to_sync(dlg, monkeypatch):
-    """detect_engines_async 抛异常 → except 分支回退到 get_engine_info(use_cache=True)。"""
+    """detect_engines_async 抛异常(非 Windows/缺 pywin32)→ 直接显示预筛摘要,不停留"正在检测"。"""
     monkeypatch.delenv("FILE_TOOLBOX_NO_COM_DETECT", raising=False)
+    _mock_kinds(monkeypatch, _ALL_KINDS)
 
     def boom_async(callback=None, **kwargs):
         raise RuntimeError("no pywin32")
 
     monkeypatch.setattr(dlg._svc, "detect_engines_async", boom_async)
-    monkeypatch.setattr(dlg._svc, "get_engine_info", lambda use_cache=False: "fallback-info")
 
     dlg._init_engine_info()
 
-    assert dlg.ui.label_engine_info.text() == "fallback-info"
+    assert dlg.ui.label_engine_info.text() == _DETECTED_MS_OFFICE
+
+
+# ---------- 引擎提示:一行摘要 + 悬停明细 + 不撑宽页面 ----------
+
+
+def test_engine_status_label_wraps_instead_of_widening_page(app):
+    """引擎提示允许换行:文案再长也不抬高页面最小宽度。
+
+    回归:不换行的 QLabel 把两行文案的宽度算进 minimumSizeHint,PDF 页最小宽度被
+    撑到约 1150px(主窗口默认宽度 950px),嵌入后主窗口无法收窄。
+    """
+    dlg = PDFGeneratorDialog()
+    dlg.ui.label_engine_info.setText("很长的引擎提示文案" * 40)
+
+    assert dlg.ui.label_engine_info.wordWrap() is True
+    assert dlg.ui.label_engine_info.minimumSizeHint().width() < 240
+    assert dlg.minimumSizeHint().width() <= 900
+    dlg.close()
+
+
+def test_engine_status_keeps_per_kind_details_in_tooltip(dlg, monkeypatch):
+    """标签只有一行摘要;逐类结论与预检限定语完整保留在悬停提示里。"""
+    _mock_kinds(monkeypatch, _ALL_KINDS)
+
+    dlg._show_engine_status()
+
+    assert dlg.ui.label_engine_info.text() == _DETECTED_MS_OFFICE
+    assert dlg.ui.label_engine_info.toolTip() == (
+        "按文件类型: Word(doc/docx): 检测到(MS Office)；"
+        "Excel(xls/xlsx): 检测到(MS Office)；PowerPoint(ppt/pptx): 检测到(MS Office)；"
+        "预检结论,实际以执行结果为准"
+    )
+
+
+def test_engine_status_without_office_still_offers_pure_files(dlg, monkeypatch):
+    """三类 Office 应用都未检测到:摘要说明页面仍可处理图片和 PDF。"""
+    _mock_kinds(monkeypatch, ())
+
+    dlg._show_engine_status()
+
+    assert dlg.ui.label_engine_info.text() == "未检测到 Word/Excel/PowerPoint,仅图片和 PDF 可转换"
+
+
+def test_engine_radio_tooltips_state_preference_and_fallback(dlg):
+    """引擎选项是"优先"而非"仅用":提示如实说明首选套件与回退顺序。"""
+    prefer_ms = "优先用 MS Office,无法启动时改用 WPS"
+    assert dlg.ui.radio_engine_office.toolTip() == prefer_ms
+    # auto 与 office 的尝试顺序相同(先 MS 后 WPS),提示一致
+    assert dlg.ui.radio_engine_auto.toolTip() == prefer_ms
+    assert dlg.ui.radio_engine_wps.toolTip() == "优先用 WPS,无法启动时改用 MS Office"
 
 
 # ---------- closeEvent(覆盖 411-414) ----------

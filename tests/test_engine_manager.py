@@ -461,6 +461,8 @@ def test_get_engine_info_both_engines():
     info = em.get_engine_info()
     assert "MS Office" in info
     assert "WPS" in info
+    # 转换由应用自身的 ExportAsFixedFormat 完成,不经过虚拟打印机:文案只报套件名
+    assert info == "可用引擎: MS Office、WPS Office"
     EngineManager._cached_engines = None
 
 

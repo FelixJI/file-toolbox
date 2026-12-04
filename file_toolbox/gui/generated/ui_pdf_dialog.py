@@ -180,8 +180,13 @@ class Ui_PDFGeneratorDialog:
         self.label_engine_info = QLabel(self.group_settings)
         self.label_engine_info.setObjectName("label_engine_info")
         self.label_engine_info.setStyleSheet("color: #666; font-size: 11px;")
+        # 引擎提示允许换行:不换行的 QLabel 会把整段文案算进最小宽度,嵌入主窗口
+        # 后抬高主窗口的最小宽度(两行文案曾把本页撑到约 1150px)。换行后 QLabel 的
+        # sizeHint 只有一行里最宽的片段,必须给拉伸系数让它领取剩余宽度,否则文案
+        # 会被右侧弹簧挤成窄条多行。
+        self.label_engine_info.setWordWrap(True)
 
-        self.engineLayout.addWidget(self.label_engine_info)
+        self.engineLayout.addWidget(self.label_engine_info, 1)
 
         self.horizontalSpacer_engine = QSpacerItem(
             40, 20, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
@@ -526,8 +531,26 @@ class Ui_PDFGeneratorDialog:
         self.radio_engine_office.setText(
             QCoreApplication.translate("PDFGeneratorDialog", "MS Office", None)
         )
+        # 引擎选项是"优先"而非"仅用":首选套件 Dispatch 失败时按
+        # EngineManager._prog_ids_to_try 的顺序回退另一套。auto 与 office 的
+        # 尝试顺序相同(先 MS 后 WPS),提示文案因此一致。
+        self.radio_engine_auto.setToolTip(
+            QCoreApplication.translate(
+                "PDFGeneratorDialog", "优先用 MS Office,无法启动时改用 WPS", None
+            )
+        )
+        self.radio_engine_office.setToolTip(
+            QCoreApplication.translate(
+                "PDFGeneratorDialog", "优先用 MS Office,无法启动时改用 WPS", None
+            )
+        )
         self.radio_engine_wps.setText(
             QCoreApplication.translate("PDFGeneratorDialog", "WPS Office", None)
+        )
+        self.radio_engine_wps.setToolTip(
+            QCoreApplication.translate(
+                "PDFGeneratorDialog", "优先用 WPS,无法启动时改用 MS Office", None
+            )
         )
         self.label_engine_info.setText("")
         self.label_paper_size.setText(

@@ -22,6 +22,8 @@ from file_toolbox.core.batch_pdf.engine_manager import (
     _probe_registry_outcome,
 )
 from file_toolbox.core.office_capability import (
+    CapabilityStatus,
+    format_office_brief,
     format_status,
     format_statuses,
     office_kind_status,
@@ -376,6 +378,68 @@ def test_format_statuses_appends_precheck_qualifier():
     assert "Word(doc/docx): 检测到" in text and "内置 Pandoc(docx)" in text
 
 
+_PDF_REQUIREMENTS = ("Word(doc/docx)", "Excel(xls/xlsx)", "PowerPoint(ppt/pptx)")
+
+
+def _office_status(requirement, state, detail="", verified=False):
+    return CapabilityStatus(requirement, state, detail, verified)
+
+
+@pytest.mark.parametrize(
+    ("statuses", "expected"),
+    [
+        (
+            [_office_status(name, ProbeState.AVAILABLE, "MS Office") for name in _PDF_REQUIREMENTS],
+            "已检测到 MS Office: Word/Excel/PowerPoint；预检结论,实际以执行结果为准",
+        ),
+        (
+            [
+                _office_status(name, ProbeState.AVAILABLE, "MS Office", True)
+                for name in _PDF_REQUIREMENTS
+            ],
+            "MS Office 已验证可用: Word/Excel/PowerPoint",
+        ),
+        (
+            [
+                _office_status("Word(doc/docx)", ProbeState.AVAILABLE, "MS Office"),
+                _office_status(
+                    "Excel(xls/xlsx)", ProbeState.AVAILABLE, "WPS;另一套件探测失败(denied)"
+                ),
+                _office_status("PowerPoint(ppt/pptx)", ProbeState.MISSING),
+            ],
+            "已检测到 MS Office: Word；已检测到 WPS: Excel；未检测到 PowerPoint；"
+            "预检结论,实际以执行结果为准",
+        ),
+        (
+            [
+                _office_status("Word(doc/docx)", ProbeState.PROBE_ERROR, "denied"),
+                _office_status(
+                    "Excel(xls/xlsx)", ProbeState.MISSING, "检测到WPS,但该工具仅支持 MS Office"
+                ),
+            ],
+            "未检测到 Excel(检测到WPS,但该工具仅支持 MS Office)；Word(doc/docx): 检测失败(denied)",
+        ),
+        ([], "纯文件处理,无需外部引擎"),
+    ],
+)
+def test_format_office_brief_merges_kinds_by_engine(statuses, expected):
+    """一行摘要:同一套件、同一验证状态的类型合并;其余结论按 format_status 保留。"""
+    assert format_office_brief(statuses) == expected
+
+
+def test_format_office_brief_adds_missing_hint_only_without_usable_kind():
+    all_missing = [_office_status(name, ProbeState.MISSING) for name in _PDF_REQUIREMENTS]
+    hint = ",仅图片和 PDF 可转换"
+
+    assert format_office_brief(all_missing, missing_hint=hint) == (
+        "未检测到 Word/Excel/PowerPoint" + hint
+    )
+    partial = [all_missing[0], _office_status("Excel(xlsx)", ProbeState.AVAILABLE, "MS Office")]
+    assert format_office_brief(partial, missing_hint=hint) == (
+        "已检测到 MS Office: Excel；未检测到 Word；预检结论,实际以执行结果为准"
+    )
+
+
 def test_office_kind_status_maps_availability(monkeypatch):
     monkeypatch.setattr(
         EngineManager,
@@ -621,26 +685,57 @@ def _kind_office(monkeypatch, available: set[str]) -> None:
     )
 
 
-def test_pdf_label_appends_per_kind_status(qt_app, monkeypatch, tmp_path):
+def _only_excel_available(monkeypatch) -> None:
+    """按类型的结论固定为"仅 Excel 命中 MS Office":与套件级缓存(以 Word 判定)互不连带。"""
+    monkeypatch.setattr(
+        EngineManager,
+        "kind_availability",
+        lambda self, kind, refresh=False, engines=None: (
+            KindAvailability(kind, ProbeState.AVAILABLE, "office")
+            if kind == "excel"
+            else KindAvailability(kind, ProbeState.MISSING)
+        ),
+    )
+
+
+def test_pdf_label_shows_brief_and_keeps_details_in_tooltip(qt_app, monkeypatch, tmp_path):
     pytest.importorskip("file_toolbox.gui.dialogs.pdf_tab")
     from file_toolbox.gui.dialogs.pdf_tab import PDFGeneratorDialog
 
     monkeypatch.chdir(tmp_path)
-    # 套件级缓存(以 Word 判定)双无,而 Excel 独立命中:两者互不连带
+    # 套件级缓存(以 Word 判定)双无,而 Excel 独立命中:标签只按类型下结论,不再
+    # 出现"未检测到Office软件"与"Excel 可用"自相矛盾的两行
     EngineManager._cached_engines = {"office": False, "wps": False}
-    _kind_office(monkeypatch, {"excel"})
+    _only_excel_available(monkeypatch)
     try:
         dialog = PDFGeneratorDialog()
-        text = dialog.ui.label_engine_info.text()
-        assert text.startswith("未检测到Office软件")  # 套件级(仅 Word)如实展示
-        assert "按文件类型:" in text
-        assert "Word(doc/docx): 未检测到" in text
-        assert "Excel(xls/xlsx): 检测到" in text
-        assert "PowerPoint(ppt/pptx): 未检测到" in text
-        assert "预检结论" in text  # 不冒称真实 COM 可用
+        assert dialog.ui.label_engine_info.text() == (
+            "已检测到 MS Office: Excel；未检测到 Word/PowerPoint；预检结论,实际以执行结果为准"
+        )
+        tooltip = dialog.ui.label_engine_info.toolTip()
+        assert "Word(doc/docx): 未检测到" in tooltip
+        assert "Excel(xls/xlsx): 检测到" in tooltip
+        assert "PowerPoint(ppt/pptx): 未检测到" in tooltip
         dialog.close()
     finally:
         EngineManager._cached_engines = None
+
+
+def test_pdf_label_without_office_still_offers_pure_files(qt_app, monkeypatch, tmp_path):
+    pytest.importorskip("file_toolbox.gui.dialogs.pdf_tab")
+    from file_toolbox.gui.dialogs.pdf_tab import PDFGeneratorDialog
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        EngineManager,
+        "kind_availability",
+        lambda self, kind, refresh=False, engines=None: KindAvailability(kind, ProbeState.MISSING),
+    )
+    dialog = PDFGeneratorDialog()
+    assert (
+        dialog.ui.label_engine_info.text() == "未检测到 Word/Excel/PowerPoint,仅图片和 PDF 可转换"
+    )
+    dialog.close()
 
 
 def test_replace_hint_lists_pure_and_office_types(qt_app, monkeypatch, tmp_path):

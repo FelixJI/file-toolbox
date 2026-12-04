@@ -35,8 +35,11 @@ from file_toolbox.core.batch_pdf.constants import (
     SCALE_FIT_MARGIN,
     SCALE_SHRINK_OVERSIZED,
 )
-from file_toolbox.core.batch_pdf.engine_manager import EngineManager
-from file_toolbox.core.office_capability import format_statuses, tool_capability_statuses
+from file_toolbox.core.office_capability import (
+    format_office_brief,
+    format_statuses,
+    tool_capability_statuses,
+)
 from file_toolbox.gui.batch_mixin import BatchDialogMixin
 from file_toolbox.gui.controllers.pdf_controller import PDFConfigState, PDFController
 from file_toolbox.gui.file_models import table_model
@@ -57,6 +60,10 @@ _SCALE_LABELS = {
     "实际大小": SCALE_ACTUAL_SIZE,
     "缩小过大页面": SCALE_SHRINK_OVERSIZED,
 }
+# 引擎提示:三类 Office 应用都未检测到时说明页面仍可处理的类型;套件级检测
+# 异常的终态文案以此开头(见 EngineManager._async_detect_body),原样回显。
+_NO_OFFICE_HINT = ",仅图片和 PDF 可转换"
+_ENGINE_DETECT_FAILURE_PREFIX = "引擎检测失败"
 
 
 class PDFGeneratorDialog(QDialog, BatchDialogMixin):
@@ -231,18 +238,16 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         - 正常形态:经服务的异步接口在后台线程做注册表探测(single-flight 合并
           并发请求),结果经信号回主线程,不冻结 UI。
         - 测试/CI 形态:置环境变量 FILE_TOOLBOX_NO_COM_DETECT=1 跳过后台探测,
-          仅回退为缓存信息(无缓存时显示占位),让纯 UI 逻辑测试不触碰 COM。
+          直接显示按类型的注册表预筛摘要,让纯 UI 逻辑测试不触碰 COM。
+
+        标签文案见 _show_engine_status:套件级检测结果只用来判断探测是否失败,
+        不再原样展示。
         """
         import os
 
         if os.environ.get("FILE_TOOLBOX_NO_COM_DETECT"):
-            # 测试/CI:不触发 COM,仅用缓存(可能为空),避免致命异常
-            info = (
-                self._svc.get_engine_info(use_cache=True)
-                if EngineManager._cached_engines
-                else "未检测到Office软件"
-            )
-            self.ui.label_engine_info.setText(info + "\n" + self._kind_status_text())
+            # 测试/CI:不触发 COM,摘要取自按类型的注册表预筛
+            self._show_engine_status()
             return
 
         self.ui.label_engine_info.setText("正在检测可用引擎...")
@@ -257,39 +262,43 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         try:
             self._svc.detect_engines_async(callback=_on_detected)
         except Exception:
-            # 非 Windows 或缺少 pywin32 时退回同步(带缓存)信息
-            self.ui.label_engine_info.setText(self._svc.get_engine_info(use_cache=True))
+            # 非 Windows 或缺少 pywin32 时没有后台探测,直接显示预筛摘要
+            self._show_engine_status()
 
-    def _kind_status_text(self) -> str:
-        """按文件类型的 Office 能力行(消费统一登记声明,注册表预筛)。
+    def _show_engine_status(self) -> None:
+        """引擎提示 = 一行摘要 + 悬停明细。
 
-        各 kind 独立探测自己的 ProgID:套件级缓存(以 Word/KWPS 判定)不能
-        据此否定 Excel/PPT。纯图片/PDF 路径不启动 Office,预筛命中也不冒称
-        真实转换验证(文案见 office_capability.format_statuses)。
+        摘要只回答"哪套引擎能处理哪些类型"(format_office_brief),逐类结论与
+        预检限定语放进 toolTip:两行长文案曾把本页最小宽度撑到约 1150px,嵌入
+        主窗口后主窗口无法收窄。
         """
-        return "按文件类型: " + format_statuses(tool_capability_statuses("pdf"))
+        statuses = tool_capability_statuses("pdf")
+        self.ui.label_engine_info.setText(
+            format_office_brief(statuses, missing_hint=_NO_OFFICE_HINT)
+        )
+        self.ui.label_engine_info.setToolTip("按文件类型: " + format_statuses(statuses))
 
     def _on_engine_detected(self, token: int, info: str) -> None:
         """引擎检测回显槽(对话框线程):只接受最新代次请求的结果。
 
-        旧代次的晚到结果直接丢弃,不覆盖新状态(AC5);异常终态文案同样经此
-        槽回显,页面不会停留在"正在检测"。第二行为按文件类型的独立预筛结论。
+        旧代次的晚到结果直接丢弃,不覆盖新状态(AC5);检测失败的终态文案原样
+        回显,页面不会停留在"正在检测"。其余情况按最新的按类型能力结论刷新摘要。
         """
         if token != self._engine_echo_token:
             return
-        self.ui.label_engine_info.setText(info + "\n" + self._kind_status_text())
+        if info.startswith(_ENGINE_DETECT_FAILURE_PREFIX):
+            self.ui.label_engine_info.setText(info)
+            return
+        self._show_engine_status()
 
     def _refresh_engine_info_label(self) -> None:
-        """用当前缓存刷新引擎信息 label,消除"正在检测..."残留。
+        """生成开始/结束时按最新的能力证据刷新引擎摘要。
 
-        仅当 get_engine_info 返回非占位文案(即缓存已就绪)时才更新;缓存尚未填充
-        (仍为 None → 返回"正在检测可用引擎...")时保持现状,避免把后台探测中的
-        状态误覆盖成过期文本。生成开始/结束时各调一次,确保生成期间 label 不再
-        卡在"正在检测"。
+        真实转换成功会写入"已验证"证据,摘要随之从"检测到"变为"已验证可用"。
+        摘要取自按类型的注册表预筛(同步、毫秒级),不依赖套件级缓存是否就绪,
+        因此生成期间 label 不会停在"正在检测"。
         """
-        info = self._svc.get_engine_info(use_cache=True)
-        if info and info != "正在检测可用引擎...":
-            self.ui.label_engine_info.setText(info + "\n" + self._kind_status_text())
+        self._show_engine_status()
 
     # ---------- 配置构建 ----------
 
@@ -374,8 +383,8 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         config = self._build_config()
         self.ui.label_progress.setText("处理中...")
         self.ui.progress_bar.setValue(0)
-        # 立即用当前缓存刷新引擎信息,消除"正在检测..."残留(此时后台注册表探测基本
-        # 已完成、缓存已填充);生成期间 label_engine_info 不再停留在检测态。
+        # 生成开始时刷新引擎摘要:不依赖套件级检测是否完成,生成期间 label 不会
+        # 停留在"正在检测"。
         self._refresh_engine_info_label()
 
         from file_toolbox.gui.workers.pdf_worker import PdfGenerateWorker
@@ -407,7 +416,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         self.ui.label_progress.setText(f"完成: 成功 {ok}, 失败 {fail}")
         # 历史记录已下沉 PDFGeneratorService.batch_generate(注入了 history_store,
         # 在 worker 线程内由 JsonHistoryStore 的锁保护写入)
-        # 兑现已完成(若含 Office 文档),刷新引擎信息反映真实状态。
+        # 真实转换成功已写入"已验证"证据(若含 Office 文档),刷新摘要反映实际套件。
         self._refresh_engine_info_label()
         if fail and not self._task.close_pending:
             QMessageBox.warning(self, "部分失败", f"{fail} 个文件转换失败,详见预览表。")
