@@ -395,7 +395,11 @@ def test_tab_switch_responsive_during_slow_engine_probe(app, monkeypatch, tmp_pa
 
     from PySide6.QtCore import QTimer
 
-    from file_toolbox.core.batch_pdf.engine_manager import EngineManager
+    from file_toolbox.core.batch_pdf.engine_manager import (
+        EngineManager,
+        KindAvailability,
+        ProbeState,
+    )
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("FILE_TOOLBOX_NO_COM_DETECT", raising=False)
@@ -410,6 +414,14 @@ def test_tab_switch_responsive_during_slow_engine_probe(app, monkeypatch, tmp_pa
         return prog_id == "Word.Application"
 
     monkeypatch.setattr(EngineManager, "_probe_registry", staticmethod(slow_probe))
+    # 按类型的结论固定为 MS Office 三类可用:真实注册表随机器而异,终态文案须确定
+    monkeypatch.setattr(
+        EngineManager,
+        "kind_availability",
+        lambda self, kind, refresh=False, engines=None: KindAvailability(
+            kind, ProbeState.AVAILABLE, "office"
+        ),
+    )
 
     win = MainWindow(LatestCoordinator())
     tabs = win._tabs
@@ -454,7 +466,9 @@ def test_tab_switch_responsive_during_slow_engine_probe(app, monkeypatch, tmp_pa
     max_gap_ms = max(gaps) * 1000 if gaps else 0.0
     assert max_gap_ms <= 250.0, f"GUI 心跳最大间隔 {max_gap_ms:.0f}ms 超过 250ms 预算"
     assert max(switch_costs) <= 0.25, "探测期间单次切页应在 250ms 内完成"
-    assert win._pdf_tab.ui.label_engine_info.text().startswith("可用引擎: MS Office")
+    assert win._pdf_tab.ui.label_engine_info.text() == (
+        "已检测到 MS Office: Word/Excel/PowerPoint；预检结论,实际以执行结果为准"
+    )
 
     beat.stop()
     EngineManager._cached_engines = None

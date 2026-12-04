@@ -383,7 +383,7 @@ class EngineManager(LoggableMixin):
             self.logger.warning("引擎证据缓存写入失败(不影响本次转换)")
 
     def _refresh_cache_source(self, engines: dict[str, bool]) -> None:
-        """检测完成后刷新缓存来源回显(类属性 ``_cache_source``)并做诊断日志。
+        """检测完成后刷新缓存来源标记(类属性 ``_cache_source``)并做诊断日志。
 
         持久记录与本次检测结果一致 → "hit"(get_engine_info 加"（缓存已验证）"
         后缀);有记录但不一致 → "mismatch";无有效记录 → 透传 load_with_reason
@@ -391,7 +391,7 @@ class EngineManager(LoggableMixin):
 
         确定未安装(office=False 且 wps=False)也是可缓存结论:落盘
         ``{"office": False, "wps": False}``,让无 Office 机器的下个进程直接命中
-        缓存回显(AC2),免重复探测。
+        缓存(AC2),免重复探测。
         """
         persisted, reason = engine_cache.load_with_reason()
         if persisted is not None and persisted == engines:
@@ -408,7 +408,8 @@ class EngineManager(LoggableMixin):
         """获取当前引擎信息。
 
         持久缓存命中(``_cache_source == "hit"``)时文案追加"（缓存已验证）"
-        后缀,向用户回显结论的缓存来源;其余来源(含未检测过)不加后缀。
+        后缀,标明结论的缓存来源;其余来源(含未检测过)不加后缀。生成 PDF 页
+        只回显检测失败文案,本函数的正常态文案当前没有界面出口。
         """
         if use_cache and EngineManager._cached_engines is None:
             return "正在检测可用引擎..."
@@ -416,10 +417,11 @@ class EngineManager(LoggableMixin):
         engines = self._detect_available_engines(force_refresh=not use_cache)
         info_parts = []
 
+        # 转换由应用自身的 ExportAsFixedFormat 完成,不经过虚拟打印机
         if engines["office"]:
-            info_parts.append("MS Office (Microsoft Print To PDF)")
+            info_parts.append("MS Office")
         if engines["wps"]:
-            info_parts.append("WPS (Kingsoft Virtual Printer)")
+            info_parts.append("WPS Office")
 
         info = "未检测到Office软件" if not info_parts else "可用引擎: " + "、".join(info_parts)
         if EngineManager._cache_source == "hit":
