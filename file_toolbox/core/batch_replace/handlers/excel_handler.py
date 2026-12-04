@@ -13,8 +13,8 @@ from file_toolbox.common.office_session import (
     ComSession,
     dispose_office_app,
     init_office_app,
-    open_office_document,
 )
+from file_toolbox.core.batch_replace.excel_workbook import open_batch_workbook
 from file_toolbox.core.batch_replace.handlers.biff_print_layout import (
     HeaderChanges,
     ordinary_sections,
@@ -132,7 +132,7 @@ class ExcelHandler(LoggableMixin):
                 # Dispatch 成功即最强证据:登记进程内 kind 证据(预览读取链)
                 record_office_session_success("excel", "office")
 
-                wb = open_office_document(excel_app, "Workbooks", file_path, ReadOnly=True)
+                wb = open_batch_workbook(excel_app, file_path, read_only=True)
 
                 return _workbook_text(wb)
 
@@ -252,7 +252,7 @@ class ExcelHandler(LoggableMixin):
 
                     # 先读取内容检查匹配数
 
-                    wb = open_office_document(excel_app, "Workbooks", file_path, ReadOnly=True)
+                    wb = open_batch_workbook(excel_app, file_path, read_only=True)
 
                     check_timeout()
 
@@ -274,7 +274,7 @@ class ExcelHandler(LoggableMixin):
 
                     # Excel 打开 BIFF8 时暂时改变 mtime，Close(False) 才恢复原值。
                     original = file_path.stat() if native_biff8 else None
-                    wb = open_office_document(excel_app, "Workbooks", file_path)
+                    wb = open_batch_workbook(excel_app, file_path, read_only=False)
 
                     check_timeout()
 

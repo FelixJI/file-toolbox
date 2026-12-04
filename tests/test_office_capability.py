@@ -711,7 +711,7 @@ def test_replace_hint_refreshes_to_verified_after_real_worker_finish(
         wb = MagicMock()
         wb.Worksheets = []
         monkeypatch.setattr(module, "init_office_app", lambda _pid: app)
-        monkeypatch.setattr(module, "open_office_document", lambda *a, **k: wb)
+        monkeypatch.setattr(module, "open_batch_workbook", lambda *a, **k: wb)
         source = tmp_path / "a.xlsx"
         source.write_bytes(b"fake")
         module.ExcelHandler().read_content(source)
