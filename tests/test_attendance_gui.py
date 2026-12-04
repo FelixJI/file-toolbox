@@ -825,3 +825,19 @@ def test_holiday_field_binds_request_and_invalidates_preview(tab):
         tab._build_request()
     tab.ui.edit_holiday_days.clear()
     assert tab._build_request().holiday_days == ()
+
+
+def test_summary_overtime_field_binds_plan_and_invalidates_preview(tab):
+    tab._preview_request = tab._build_request()
+    tab.ui.edit_summary_overtime.setText("P8")
+    anchor = tab._build_plan().target.resolved_summary_overtime_start()
+    assert anchor == CellRef.parse("P8")
+    assert tab._preview_request is None
+    tab.ui.edit_summary_overtime.setText("P7")
+    with pytest.raises(ValueError, match="同行"):
+        tab._build_plan()
+    tab.ui.edit_summary_overtime.setText("P8")
+    tab._apply_plan(tab._build_plan())
+    assert tab.ui.edit_summary_overtime.text() == "P8"
+    tab.ui.edit_summary_overtime.clear()
+    assert tab._build_plan().target.summary_overtime_start is None

@@ -4,7 +4,7 @@
 映射/规则与预览调整(分组 Sheet 配置、人员调组、名单排除)的唯一权威状态。
 方案/请求构建与关键校验可在无 Qt 环境独立调用;预览行的构建与回收以数据行
 为身份,显示层排序或筛选不会改变人员身份。方案持久化继续复用
-``plan_to_dict``/``plan_from_dict`` 的 v1–v4 严格迁移语义,本模块不改存储契约。
+``plan_to_dict``/``plan_from_dict`` 的历史版本严格迁移语义,本模块不改存储契约。
 """
 
 from __future__ import annotations
@@ -141,6 +141,8 @@ class AttendanceFormState:
     detail_matrix: str = "D7"
     summary_sheet: str = "考勤汇总表"
     summary_name: str = "C8"
+    # 留空 = 沿用默认位置(汇总姓名起始右移 15 列)
+    summary_overtime: str = ""
     split_by_group: bool = True
     # 人员名单
     roster_enabled: bool = False
@@ -206,6 +208,11 @@ def apply_plan_to_state(state: AttendanceFormState, plan: AttendancePlan) -> Non
     state.detail_matrix = plan.target.detail_matrix_start.address
     state.summary_sheet = plan.target.summary_sheet
     state.summary_name = plan.target.summary_name_start.address
+    state.summary_overtime = (
+        plan.target.summary_overtime_start.address
+        if plan.target.summary_overtime_start is not None
+        else ""
+    )
     state.split_by_group = plan.split_by_group
     state.employee_group_overrides = plan.employee_group_overrides
     state.group_sheet_configs = plan.group_sheet_configs
@@ -277,6 +284,11 @@ def _positive_int(value: str, label: str) -> int:
     if not token.isdecimal() or int(token) < 1:
         raise ValueError(f"{label}必须是大于 0 的整数")
     return int(token)
+
+
+def _optional_cell(value: str) -> CellRef | None:
+    """留空的坐标字段表示未单独配置(None),非空按 A1 地址严格解析。"""
+    return CellRef.parse(value) if value.strip() else None
 
 
 def _build_post_actions(state: AttendanceFormState) -> tuple[AttendancePostAction, ...]:
@@ -364,6 +376,7 @@ def build_plan(state: AttendanceFormState) -> AttendancePlan:
             CellRef.parse(state.detail_matrix),
             _required_text(state.summary_sheet, "汇总 Sheet 名"),
             CellRef.parse(state.summary_name),
+            summary_overtime_start=_optional_cell(state.summary_overtime),
         ),
         mappings=_build_mappings(state),
         rules=_build_rules(state),

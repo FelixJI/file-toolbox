@@ -81,6 +81,7 @@ class AttendanceTab(QWidget):
         "detail_matrix": "edit_detail_matrix",
         "summary_sheet": "edit_summary_sheet",
         "summary_name": "edit_summary_name",
+        "summary_overtime": "edit_summary_overtime",
         "roster_path": "edit_roster",
         "roster_sheet": "edit_roster_sheet",
         "roster_group": "edit_roster_group",

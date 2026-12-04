@@ -81,7 +81,9 @@
           <item row="3" column="1"><widget class="QLineEdit" name="edit_summary_sheet"/></item>
           <item row="4" column="0"><widget class="QLabel" name="label_summary_name"><property name="text"><string>汇总姓名起始</string></property></widget></item>
           <item row="4" column="1"><widget class="QLineEdit" name="edit_summary_name"/></item>
-          <item row="5" column="0" colspan="2"><widget class="QCheckBox" name="chk_split_groups"><property name="text"><string>按考勤组拆分（每组自动生成明细/汇总 Sheet）</string></property></widget></item>
+          <item row="5" column="0"><widget class="QLabel" name="label_summary_overtime"><property name="text"><string>加班时长左上角</string></property><property name="buddy"><cstring>edit_summary_overtime</cstring></property></widget></item>
+          <item row="5" column="1"><widget class="QLineEdit" name="edit_summary_overtime"><property name="placeholderText"><string>留空为汇总姓名起始右移 15 列</string></property><property name="toolTip"><string>汇总 Sheet 中工作日、休息日、节假日加班三列的左上角，按员工逐行填写，须与汇总姓名起始同行。留空表示沿用默认位置：汇总姓名起始右移 15 列。</string></property></widget></item>
+          <item row="6" column="0" colspan="2"><widget class="QCheckBox" name="chk_split_groups"><property name="text"><string>按考勤组拆分（每组自动生成明细/汇总 Sheet）</string></property></widget></item>
          </layout>
         </widget>
        </item>

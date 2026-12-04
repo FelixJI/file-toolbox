@@ -41,7 +41,6 @@ def _excel_call[**P, T](operation: Callable[P, T], *args: P.args, **kwargs: P.kw
 BASE_EMPLOYEE_ROWS = 15
 BASE_DATE_COLUMNS = 30
 OVERTIME_COLUMN_COUNT = 3
-SUMMARY_OVERTIME_COLUMN_OFFSET = 15
 MAX_EMPLOYEES = 1000
 # COM 颜色是 BGR 整数:0x00FFFF 即黄色,用于标记异常数据单元格。
 ANOMALY_HIGHLIGHT_COLOR = 0xFFFF
@@ -542,7 +541,7 @@ def _write_group(
     _write_names(summary, plan.target.summary_name_start, group.source)
     _write_overtime_hours(
         summary,
-        plan.target.summary_name_start.offset(columns=SUMMARY_OVERTIME_COLUMN_OFFSET),
+        plan.target.resolved_summary_overtime_start(),
         group.source,
     )
     if plan.roster is not None:
@@ -584,7 +583,7 @@ def _highlight_anomalies(
     if not group.anomalies:
         return
     matrix = plan.target.detail_matrix_start
-    overtime = plan.target.summary_name_start.offset(columns=SUMMARY_OVERTIME_COLUMN_OFFSET)
+    overtime = plan.target.resolved_summary_overtime_start()
     holiday_column = overtime.column + OVERTIME_COLUMN_COUNT - 1
     for anomaly in group.anomalies:
         targets: tuple[int, ...]

@@ -3,7 +3,7 @@
 ################################################################################
 ## Form generated from reading UI file 'attendance_dialog.ui'
 ##
-## Created by: Qt User Interface Compiler version 6.11.2
+## Created by: Qt User Interface Compiler version 6.12.0
 ##
 ## WARNING! All changes made in this file will be lost when recompiling UI file!
 ################################################################################
@@ -279,10 +279,20 @@ class Ui_AttendanceDialog(object):
 
         self.form_target.setWidget(4, QFormLayout.ItemRole.FieldRole, self.edit_summary_name)
 
+        self.label_summary_overtime = QLabel(self.group_target_layout)
+        self.label_summary_overtime.setObjectName(u"label_summary_overtime")
+
+        self.form_target.setWidget(5, QFormLayout.ItemRole.LabelRole, self.label_summary_overtime)
+
+        self.edit_summary_overtime = QLineEdit(self.group_target_layout)
+        self.edit_summary_overtime.setObjectName(u"edit_summary_overtime")
+
+        self.form_target.setWidget(5, QFormLayout.ItemRole.FieldRole, self.edit_summary_overtime)
+
         self.chk_split_groups = QCheckBox(self.group_target_layout)
         self.chk_split_groups.setObjectName(u"chk_split_groups")
 
-        self.form_target.setWidget(5, QFormLayout.ItemRole.SpanningRole, self.chk_split_groups)
+        self.form_target.setWidget(6, QFormLayout.ItemRole.SpanningRole, self.chk_split_groups)
 
 
         self.layout_coordinates.addWidget(self.group_target_layout)
@@ -686,6 +696,7 @@ class Ui_AttendanceDialog(object):
 
 #if QT_CONFIG(shortcut)
         self.label_holiday_days.setBuddy(self.edit_holiday_days)
+        self.label_summary_overtime.setBuddy(self.edit_summary_overtime)
 #endif // QT_CONFIG(shortcut)
 
         self.retranslateUi(AttendanceDialog)
@@ -732,6 +743,11 @@ class Ui_AttendanceDialog(object):
         self.label_detail_matrix.setText(QCoreApplication.translate("AttendanceDialog", u"\u660e\u7ec6\u77e9\u9635\u5de6\u4e0a\u89d2", None))
         self.label_summary_sheet.setText(QCoreApplication.translate("AttendanceDialog", u"\u6c47\u603b Sheet", None))
         self.label_summary_name.setText(QCoreApplication.translate("AttendanceDialog", u"\u6c47\u603b\u59d3\u540d\u8d77\u59cb", None))
+        self.label_summary_overtime.setText(QCoreApplication.translate("AttendanceDialog", u"\u52a0\u73ed\u65f6\u957f\u5de6\u4e0a\u89d2", None))
+        self.edit_summary_overtime.setPlaceholderText(QCoreApplication.translate("AttendanceDialog", u"\u7559\u7a7a\u4e3a\u6c47\u603b\u59d3\u540d\u8d77\u59cb\u53f3\u79fb 15 \u5217", None))
+#if QT_CONFIG(tooltip)
+        self.edit_summary_overtime.setToolTip(QCoreApplication.translate("AttendanceDialog", u"\u6c47\u603b Sheet \u4e2d\u5de5\u4f5c\u65e5\u3001\u4f11\u606f\u65e5\u3001\u8282\u5047\u65e5\u52a0\u73ed\u4e09\u5217\u7684\u5de6\u4e0a\u89d2\uff0c\u6309\u5458\u5de5\u9010\u884c\u586b\u5199\uff0c\u987b\u4e0e\u6c47\u603b\u59d3\u540d\u8d77\u59cb\u540c\u884c\u3002\u7559\u7a7a\u8868\u793a\u6cbf\u7528\u9ed8\u8ba4\u4f4d\u7f6e\uff1a\u6c47\u603b\u59d3\u540d\u8d77\u59cb\u53f3\u79fb 15 \u5217\u3002", None))
+#endif // QT_CONFIG(tooltip)
         self.chk_split_groups.setText(QCoreApplication.translate("AttendanceDialog", u"\u6309\u8003\u52e4\u7ec4\u62c6\u5206\uff08\u6bcf\u7ec4\u81ea\u52a8\u751f\u6210\u660e\u7ec6/\u6c47\u603b Sheet\uff09", None))
         self.config_tabs.setTabText(self.config_tabs.indexOf(self.tab_layout), QCoreApplication.translate("AttendanceDialog", u"\u5de5\u4f5c\u8868\u4e0e\u5750\u6807", None))
         self.chk_roster_enabled.setText(QCoreApplication.translate("AttendanceDialog", u"\u542f\u7528\u4eba\u5458\u540d\u5355\uff08\u540d\u5355\u63a7\u5236\u4eba\u5458\u8303\u56f4\u3001\u5206\u7ec4\u3001\u5de5\u53f7\u548c\u987a\u5e8f\uff09", None))

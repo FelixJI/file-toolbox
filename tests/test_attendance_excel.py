@@ -552,6 +552,69 @@ def test_write_output_highlights_anomaly_cells(monkeypatch, tmp_path):
     assert summary_cells[(8, 18)].Interior.Color != ANOMALY_HIGHLIGHT_COLOR
 
 
+def test_write_output_uses_configured_summary_overtime_anchor(monkeypatch, tmp_path):
+    """自定义左上角 P8 后,加班三列的写入范围与节假日异常标黄都跟随该左上角。"""
+    plan = replace(
+        _plan(), target=replace(_plan().target, summary_overtime_start=CellRef.parse("P8"))
+    )
+    detail = MagicMock()
+    summary = MagicMock()
+    detail_cells = {}
+    summary_cells = {}
+    detail.Cells.side_effect = lambda row, col: detail_cells.setdefault((row, col), _cell())
+
+    def summary_cell(row, col):
+        return summary_cells.setdefault(
+            (row, col),
+            _cell(formula='=COUNTIF(出勤明细!D7:AG7,"√")'),
+        )
+
+    summary.Cells.side_effect = summary_cell
+    overtime_range = MagicMock()
+
+    def summary_range(start, end):
+        # P8 起三列:第一行 P8(8, 16) 到 R8(8, 18)
+        if start is summary_cells.get((8, 16)) and end is summary_cells.get((8, 18)):
+            return overtime_range
+        return MagicMock()
+
+    summary.Range.side_effect = summary_range
+    detail.Rows.side_effect = lambda row: MagicMock()
+    summary.Rows.side_effect = lambda row: MagicMock()
+    workbook = MagicMock()
+    workbook.ReadOnly = False
+    workbook.Worksheets.side_effect = {"出勤明细": detail, "考勤汇总表": summary}.__getitem__
+    _patch_excel(monkeypatch, workbook)
+    source = SourceAttendance(
+        (
+            EmployeeAttendance(
+                "张三",
+                "市场部",
+                tuple("正常" for _ in range(30)),
+                overtime_hours=(1.5, 2, ""),
+            ),
+        ),
+        "市场部",
+    )
+
+    ExcelComAdapter().write_output(
+        tmp_path / "staging.xlsx",
+        plan,
+        _prepared(
+            source,
+            (tuple("√" for _ in range(30)),),
+            30,
+            anomalies=(AttendanceAnomaly("张三", 0, "原有节假日加班不是有效时长，未累计"),),
+        ),
+    )
+
+    assert overtime_range.Value == ((1.5, 2, ""),)
+    # 节假日加班是左上角起第 3 列 → R8(8, 18);历史默认位置的 T8(8, 20) 不再被标黄
+    assert summary_cells[(8, 18)].Interior.Color == ANOMALY_HIGHLIGHT_COLOR
+    legacy_cell = summary_cells.get((8, 20))
+    assert legacy_cell is None or legacy_cell.Interior.Color != ANOMALY_HIGHLIGHT_COLOR
+
+
 def test_write_output_highlights_only_indexed_duplicate_name_row(monkeypatch, tmp_path):
     plan = _plan()
     detail = MagicMock()

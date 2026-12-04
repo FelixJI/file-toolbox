@@ -13,7 +13,10 @@ if TYPE_CHECKING:
     from cattrs import Converter
 
 _CELL_RE = re.compile(r"^([A-Za-z]{1,3})([1-9]\d*)$")
-_PLAN_SCHEMA_VERSION = 5
+_PLAN_SCHEMA_VERSION = 6
+# 汇总表加班时长区域(工作日/休息日/节假日三列)的历史默认位置:与汇总姓名
+# 起始同行,右移这么多列。方案未单独配置左上角时沿用。
+SUMMARY_OVERTIME_COLUMN_OFFSET = 15
 POST_ACTION_KINDS = ("insert_rows", "delete_rows", "write")
 POST_ACTION_ROLES = ("detail", "summary")
 
@@ -80,6 +83,23 @@ class TargetLayout:
     detail_matrix_start: CellRef
     summary_sheet: str
     summary_name_start: CellRef
+    # 汇总表加班时长三列的左上角;None = 未单独配置,沿用历史默认位置。
+    summary_overtime_start: CellRef | None = None
+
+    def __post_init__(self) -> None:
+        # 加班时长按员工逐行填写,行范围必须与姓名列一致:员工行数调整只以姓名
+        # 起始行为基准,左上角换行会让写入位置在增删行后错位。
+        if (
+            self.summary_overtime_start is not None
+            and self.summary_overtime_start.row != self.summary_name_start.row
+        ):
+            raise ValueError("加班时长左上角必须与汇总姓名起始同行")
+
+    def resolved_summary_overtime_start(self) -> CellRef:
+        """加班时长区域左上角:未配置时取汇总姓名起始同行右移 15 列。"""
+        if self.summary_overtime_start is not None:
+            return self.summary_overtime_start
+        return self.summary_name_start.offset(columns=SUMMARY_OVERTIME_COLUMN_OFFSET)
 
 
 @dataclass(frozen=True)
@@ -438,14 +458,17 @@ def plan_to_dict(plan: AttendancePlan) -> dict[str, object]:
 
 
 def _migrate_plan_payload(value: object) -> dict[str, object]:
-    """把历史 schema 显式迁移为 cattrs 可结构化的完整 v4 payload。"""
+    """把历史 schema 显式迁移为 cattrs 可结构化的完整当前版本 payload。"""
     data = dict(_mapping(value, "方案"))
     version = data.get("schema_version")
-    if not isinstance(version, int) or isinstance(version, bool) or version not in {1, 2, 3, 4, 5}:
+    supported = set(range(1, _PLAN_SCHEMA_VERSION + 1))
+    if not isinstance(version, int) or isinstance(version, bool) or version not in supported:
         raise ValueError("不支持的考勤方案版本")
 
     source = dict(_mapping(data.get("source"), "source"))
     data["source"] = source
+    target = dict(_mapping(data.get("target"), "target"))
+    data["target"] = target
     data.setdefault("mappings", [])
     data.setdefault("rules", [])
 
@@ -480,6 +503,12 @@ def _migrate_plan_payload(value: object) -> dict[str, object]:
         data["post_actions"] = []
     else:
         data.setdefault("post_actions", [])
+
+    if version < 6:
+        # v5 及之前的方案没有独立的加班时长左上角:保持未配置,继续沿用默认位置。
+        target["summary_overtime_start"] = None
+    else:
+        target.setdefault("summary_overtime_start", None)
 
     data["schema_version"] = _PLAN_SCHEMA_VERSION
     return data
