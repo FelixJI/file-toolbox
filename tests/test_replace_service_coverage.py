@@ -1,7 +1,7 @@
 """ContentReplaceService 未覆盖分支的补充测试。
 
 聚焦 service.py:
-- preview_replace 的 .doc/.xls 转换路径(成功/失败两支)
+- preview_replace 的 .doc 转换路径(成功/失败两支)
 - execute_replace 分组(docx/xlsx 分类 + 锁定跳过)与 Word/Excel 处理块
 - _read_file_content 调用 word/excel handler
 - close()(Task142 后只清理本服务临时文件,不再做进程扫描/强杀):
@@ -36,7 +36,7 @@ def _svc_with_mocks() -> ContentReplaceService:
 
 
 # ---------------------------------------------------------------------------
-# preview_replace:.doc/.xls 转换路径(行 217-237)
+# preview_replace:旧版 Word 转换路径
 # ---------------------------------------------------------------------------
 
 
