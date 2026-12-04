@@ -157,9 +157,10 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
                     }
                     continue
 
-                needs_conversion = self.converter.is_conversion_needed(file_path)
-
-                if needs_conversion:
+                # Excel 能直接只读预览旧表；另存临时 xlsx 可能丢失原表的写保留。
+                if file_path.suffix.lower() != ".xls" and self.converter.is_conversion_needed(
+                    file_path
+                ):
                     success, converted_path, error = self.converter.auto_convert_if_needed(
                         file_path
                     )
