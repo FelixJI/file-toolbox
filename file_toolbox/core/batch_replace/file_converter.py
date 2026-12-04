@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from file_toolbox.common.office_session import ComSession, dispose_office_app, init_office_app
+from file_toolbox.core.batch_replace.excel_workbook import open_batch_workbook
 from file_toolbox.core.office_capability import record_office_session_success
 
 # 旧格式转换仅用 MS ProgID;Dispatch 成功后按 ProgID 登记对应 kind 的进程内证据
@@ -158,7 +159,7 @@ class FileConverterService:
             prog_id="Excel.Application",
             new_suffix=".xlsx",
             file_format=51,  # xlsx
-            open_doc=lambda app, p: app.Workbooks.Open(p),
+            open_doc=lambda app, p: open_batch_workbook(app, Path(p), read_only=False),
             save_doc=lambda wb, p, fmt: wb.SaveAs(p, FileFormat=fmt),
             error_label="xls→xlsx",
         )

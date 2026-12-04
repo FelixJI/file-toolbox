@@ -105,7 +105,7 @@ def test_excel_read_content_success_records_kind_evidence(excel_handler, monkeyp
     wb = MagicMock()
     wb.Worksheets = []  # 空表:无匹配,Dispatch 仍成功
     monkeypatch.setattr(module, "init_office_app", lambda _pid: app)
-    monkeypatch.setattr(module, "open_office_document", lambda *a, **k: wb)
+    monkeypatch.setattr(module, "open_batch_workbook", lambda *a, **k: wb)
 
     assert excel_handler.read_content(f) == ""
     assert EngineManager._verified_kinds == {"excel": "office"}
@@ -122,7 +122,7 @@ def test_excel_batch_replace_success_records_kind_evidence(excel_handler, monkey
     wb = MagicMock()
     wb.Worksheets = []
     monkeypatch.setattr(module, "init_office_app", lambda _pid: app)
-    monkeypatch.setattr(module, "open_office_document", lambda *a, **k: wb)
+    monkeypatch.setattr(module, "open_batch_workbook", lambda *a, **k: wb)
 
     result = excel_handler.batch_replace(
         [f], [{"type": "simple_replace", "params": {"find": "zzz", "replace": "x"}}]
@@ -368,7 +368,7 @@ def test_excel_releases_sheet_and_range_before_workbook_close(
             assert children and all(ref() is None for ref in children)
 
     monkeypatch.setattr(module, "init_office_app", lambda _: _fake_owned_app("Workbooks"))
-    monkeypatch.setattr(module, "open_office_document", lambda *args, **kwargs: Workbook())
+    monkeypatch.setattr(module, "open_batch_workbook", lambda *args, **kwargs: Workbook())
     path = tmp_path / "report.xlsx"
     if preview:
         assert excel_handler.read_content(path) == "cell text"
@@ -485,7 +485,7 @@ def test_excel_discards_document_when_header_write_fails(
     rejected = PropertyMock(side_effect=["old", RuntimeError("Excel 1004")])
     monkeypatch.setattr(type(sheet.PageSetup), field, rejected, raising=False)
     monkeypatch.setattr(module, "init_office_app", lambda _: app)
-    monkeypatch.setattr(module, "open_office_document", MagicMock(side_effect=[preview, writable]))
+    monkeypatch.setattr(module, "open_batch_workbook", MagicMock(side_effect=[preview, writable]))
 
     result = excel_handler.batch_replace([source], [operation], upgrade_format=upgrade)
 
