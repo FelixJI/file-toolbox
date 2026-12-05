@@ -241,7 +241,13 @@ def test_mirror_pushes_main_and_only_tags_missing_from_target(
         def run(self, argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
             calls.append(argv)
             if argv[:3] == ["git", "for-each-ref", "--format=%(refname:strip=2)"]:
-                return subprocess.CompletedProcess(argv, 0, "v0.1.14\nv0.1.15\n", "")
+                # 镜像只携带稳定发版标签；archive 快照与预发布标签不得推送。
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    "archive/2026-09-11/branch\nv0.1.14\nv0.1.15\nv0.2.0-rc.1\n",
+                    "",
+                )
             if argv[:4] == ["git", "ls-remote", "--refs", "--tags"]:
                 return subprocess.CompletedProcess(
                     argv,
@@ -272,8 +278,8 @@ def test_mirror_pushes_main_and_only_tags_missing_from_target(
 
     push = next(call for call in calls if call[:2] == ["git", "push"])
     assert "refs/remotes/origin/main:refs/heads/main" in push
-    assert "refs/tags/v0.1.15:refs/tags/v0.1.15" in push
-    assert "refs/tags/v0.1.14:refs/tags/v0.1.14" not in push
+    pushed_tags = [ref for ref in push if ref.startswith("refs/tags/")]
+    assert pushed_tags == ["refs/tags/v0.1.15:refs/tags/v0.1.15"]
     assert "refs/tags/*:refs/tags/*" not in push
 
 

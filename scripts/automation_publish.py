@@ -11,9 +11,21 @@ from pathlib import Path
 from urllib.parse import quote
 
 if __package__:
-    from scripts.automation_common import AutomationError, SemVer, _full_sha, _sha256
+    from scripts.automation_common import (
+        _STABLE_TAG,
+        AutomationError,
+        SemVer,
+        _full_sha,
+        _sha256,
+    )
 else:
-    from automation_common import AutomationError, SemVer, _full_sha, _sha256
+    from automation_common import (
+        _STABLE_TAG,
+        AutomationError,
+        SemVer,
+        _full_sha,
+        _sha256,
+    )
 
 
 class _PublishAutomationMixin:
@@ -174,6 +186,7 @@ class _PublishAutomationMixin:
             ).stdout
             or ""
         ).splitlines()
+        release_tags = [tag for tag in local_tags if _STABLE_TAG.fullmatch(tag)]
         failures: list[str] = []
         successes = 0
         for mirror in mirrors:
@@ -200,7 +213,7 @@ class _PublishAutomationMixin:
             }
             missing_tags = [
                 f"refs/tags/{tag}:refs/tags/{tag}"
-                for tag in local_tags
+                for tag in release_tags
                 if tag not in remote_tags
             ]
             result = self.runner.run(
