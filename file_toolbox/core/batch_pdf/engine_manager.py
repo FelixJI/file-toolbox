@@ -570,32 +570,48 @@ class EngineManager(LoggableMixin):
     #  应用初始化(配置驱动)
     # ------------------------------------------------------------------ #
     def _get_prog_id(self, kind: str, engine: str = ENGINE_AUTO) -> str:
-        """根据 kind 与引擎选择返回首选 ProgID(auto 时按检测结果优先 MS Office)。"""
-        spec = _APP_CONFIG[kind]
-        if engine == ENGINE_AUTO:
-            engines = self._detect_available_engines()
-            if engines["wps"] and not engines["office"]:
-                return spec.wps_prog_id
-            return spec.ms_prog_id
-        if engine == ENGINE_WPS:
-            return spec.wps_prog_id
-        return spec.ms_prog_id
+        """根据 kind 与引擎选择返回首选 ProgID,即尝试顺序的第一个。
+
+        _init_office_app_locked 以"已登记的 ProgID == 首选"判断会话能否复用,建会话
+        却按 _prog_ids_to_try 的顺序进行,首选必须与之同源。套件级检测只看 Word,
+        不能拿来给别的应用选首选:各应用的绑定归属不一致时(如 Word 仍是微软、
+        Excel 被 WPS 接管),实际建起来的会话与首选不符,每个文件都会被当成
+        "引擎切换"重建。auto 仍优先 MS Office,见 _prog_ids_to_try。
+        """
+        return self._prog_ids_to_try(kind, engine)[0]
 
     def _prog_ids_to_try(self, kind: str, engine: str) -> list[str]:
-        """按引擎偏好返回 ProgID 尝试顺序(含回退)。
+        """按引擎偏好返回 ProgID 尝试顺序(含回退),第一个即首选。
 
-        auto 下若微软 ProgID 已不是微软绑定(被 WPS 接管或读不到绑定),它不会带来
-        微软会话:首选本就是 WPS ProgID,只尝试它。否则它同样会 Dispatch 成功(响应
-        的是 WPS),登记的 ProgID 与首选不一致,下一个文件就被当成"引擎切换"重建
-        会话。显式指定引擎时顺序不变。
+        auto 下微软 ProgID 已确认启动不了微软应用且 WPS 在册时只尝试 WPS ProgID
+        (判定见 _auto_starts_with_wps);其余情况与显式 office 的顺序相同。显式
+        指定引擎时顺序不变。
         """
         spec = _APP_CONFIG[kind]
+        if engine == ENGINE_AUTO and self._auto_starts_with_wps(spec):
+            return [spec.wps_prog_id]
         if engine == ENGINE_WPS:
             return [spec.wps_prog_id, spec.ms_prog_id]
-        if engine == ENGINE_AUTO and not is_microsoft_application_prog_id(spec.ms_prog_id):
-            return [spec.wps_prog_id]
         # ENGINE_AUTO / ENGINE_MS_OFFICE:均优先 MS Office
         return [spec.ms_prog_id, spec.wps_prog_id]
+
+    @staticmethod
+    def _auto_starts_with_wps(spec: _AppSpec) -> bool:
+        """auto 是否直接用 WPS ProgID:微软 ProgID 已确认启动不了微软应用,且 WPS 在册。
+
+        "已确认"指它被改绑到别的服务器(WPS「兼容第三方系统和软件」),或读不到
+        任何绑定(无法激活)。此时经它建会话只是绕了一圈,或注定 Dispatch 失败、
+        只能靠回退——回退成功后登记的 ProgID 与首选不一致,每个文件都会重建会话。
+
+        两种情况不算:绑定读取失败(权限等),它可能仍能启动微软应用,只是归属按
+        借用处理;WPS 未在册,微软 ProgID 若被别的服务器接管且能响应,照旧先试它
+        才有会话可用。
+        """
+        try:
+            starts_microsoft_app = probe_microsoft_application_binding(spec.ms_prog_id)
+        except OSError:
+            return False
+        return not starts_microsoft_app and EngineManager._probe_registry(spec.wps_prog_id)
 
     def _init_office_app(self, kind: str, engine: str = ENGINE_AUTO) -> Any:
         if not self._office_lock.acquire(blocking=False):

@@ -505,14 +505,13 @@ def test_get_engine_info_detecting_when_no_cache():
     EngineManager._cached_engines = None
 
 
-def test_get_prog_id_auto_prefers_ms_office(monkeypatch):
-    """auto 引擎:office 可用 → 返回 MS Office ProgID。
+def test_get_prog_id_auto_prefers_ms_office():
+    """auto 引擎:微软 ProgID 仍绑定微软 → 首选 MS Office ProgID(第一个尝试的)。
 
-    覆盖 engine_manager.py 行 219-223。
+    覆盖 engine_manager.py 行 219-223。首选不参考套件级检测,见
+    test_preferred_prog_id_is_the_first_one_tried。
     """
-    EngineManager._cached_engines = None
     em = EngineManager()
-    monkeypatch.setattr(em, "_detect_available_engines", lambda **k: {"office": True, "wps": True})
     assert em._get_prog_id("word") == "Word.Application"
     assert em._get_prog_id("excel") == "Excel.Application"
     assert em._get_prog_id("ppt") == "PowerPoint.Application"
@@ -521,10 +520,13 @@ def test_get_prog_id_auto_prefers_ms_office(monkeypatch):
 def test_get_prog_id_auto_wps_only(monkeypatch):
     """auto 引擎:仅 wps 可用 → 返回 WPS ProgID。
 
-    覆盖 engine_manager.py 行 221-222。
+    覆盖 engine_manager.py 行 221-222。"仅 WPS 可用"按本 kind 的绑定判定:微软
+    ProgID 读不到微软服务器的绑定(未安装,或被 WPS 兼容模式接管)。
     """
+    from file_toolbox.common import office_session
+
     em = EngineManager()
-    monkeypatch.setattr(em, "_detect_available_engines", lambda **k: {"office": False, "wps": True})
+    monkeypatch.setattr(office_session, "prog_id_clsid", lambda prog_id: None, raising=False)
     assert em._get_prog_id("word") == "KWPS.Application"
 
 
@@ -1004,7 +1006,11 @@ def test_close_rejects_foreign_thread_release():
 # ---------------------------------------------------------------------------
 
 _MS_WORD_CLSID = "{000209ff-0000-0000-c000-000000000046}"
+_MS_EXCEL_CLSID = "{00024500-0000-0000-c000-000000000046}"
+_MS_PPT_CLSID = "{91493441-5a91-11cf-8700-00aa0060263b}"
 _WPS_WRITER_CLSID = "{000209ff-0000-4b30-a977-d214852036ff}"
+_WPS_ET_CLSID = "{45540001-5750-5300-4b49-4e47534f4655}"
+_WPS_PPT_CLSID = "{44720441-94bf-4940-926d-4f38fecf2a48}"
 
 
 def _registered_prog_ids(monkeypatch, registered: set[str]) -> None:
@@ -1121,6 +1127,7 @@ def test_wps_bound_office_prog_id_success_is_recorded_as_wps(
     """
     _registered_prog_ids(monkeypatch, {"word.application", "kwps.application"})
     app = MagicMock()
+    app.Documents.Count = 0  # 专属应用 Quit 的前置条件;否则下面的断言在旧实现上同样成立
     _stub_dispatch(monkeypatch, return_value=app)
     em = EngineManager()
 
@@ -1135,14 +1142,15 @@ def test_wps_bound_office_prog_id_success_is_recorded_as_wps(
 def test_auto_engine_reuses_session_on_wps_compat_machine(
     monkeypatch, wps_compat_mode, engine_cache_stub
 ):
-    """被接管的机器上 auto 引擎连续转换:只建一次会话。
+    """被接管的机器上 auto 引擎直接用 WPS ProgID,连续转换只建一次会话。
 
-    首选 ProgID 是 KWPS.Application,但被接管的 Word.Application 同样会 Dispatch
-    成功;若它排在首选之前,登记的 ProgID 就与首选不一致,下一个文件被当成
-    "引擎切换"重建会话(多一次全量 GC、一次 Dispatch 与一次缓存落盘)。
+    Word.Application 名字还在且同样会 Dispatch 成功(响应的是 WPS);auto 不绕经
+    它:首选与登记的都是 KWPS.Application,下一个文件复用会话,不多出全量 GC、
+    一次 Dispatch 与一次缓存落盘。
     """
     _registered_prog_ids(monkeypatch, {"word.application", "kwps.application"})
     app = MagicMock()
+    app.Documents.Count = 0  # 专属应用 Quit 的前置条件;否则下面的断言在旧实现上同样成立
     dispatch = _stub_dispatch(monkeypatch, return_value=app)
     em = EngineManager()
 
@@ -1167,4 +1175,219 @@ def test_wps_bound_office_prog_id_is_skipped_only_in_auto(
     monkeypatch, wps_compat_mode, engine, expected
 ):
     """只有 auto 跳过被接管的微软 ProgID;显式选择引擎时尝试顺序不变。"""
+    _registered_prog_ids(monkeypatch, {"kwps.application"})  # auto 直接用 WPS 的前提:WPS 在册
     assert EngineManager()._prog_ids_to_try("word", engine) == expected
+
+
+# ---------------------------------------------------------------------------
+# auto 的首选 ProgID 与尝试顺序。首选即 _prog_ids_to_try 的第一个:
+# _init_office_app_locked 以"已登记的 ProgID == 首选"判断会话能否复用,建会话却按
+# 尝试顺序进行。套件级检测只看 Word,各应用的绑定归属不一致时照搬它就不一致。
+# ---------------------------------------------------------------------------
+
+_APPS = {
+    # kind: (微软 ProgID, 微软应用 CLSID, WPS ProgID, WPS 应用 CLSID)
+    "word": ("Word.Application", _MS_WORD_CLSID, "KWPS.Application", _WPS_WRITER_CLSID),
+    "excel": ("Excel.Application", _MS_EXCEL_CLSID, "Ket.Application", _WPS_ET_CLSID),
+    "ppt": ("PowerPoint.Application", _MS_PPT_CLSID, "KWPP.Application", _WPS_PPT_CLSID),
+}
+_BINDING_STATES = ("ms-bound", "taken-over", "unbound", "read-error")
+
+
+def _binding_state(kind: str, state: str) -> str | None | OSError:
+    """本 kind 微软 ProgID 的绑定:微软原厂类、同 kind 的 WPS 类、读不到、读取失败。"""
+    _ms_prog_id, ms_clsid, _wps_prog_id, wps_clsid = _APPS[kind]
+    return {
+        "ms-bound": ms_clsid,
+        "taken-over": wps_clsid,
+        "unbound": None,
+        "read-error": PermissionError("denied"),
+    }[state]
+
+
+def _bind_prog_ids(monkeypatch, bindings: dict[str, str | None | OSError]) -> None:
+    """安装 ProgID → 绑定表:值为 CLSID、None(读不到绑定)或读取时抛的异常。"""
+    from file_toolbox.common import office_session
+
+    def resolve(prog_id: str) -> str | None:
+        bound = bindings.get(prog_id)
+        if isinstance(bound, OSError):
+            raise bound
+        return bound
+
+    monkeypatch.setattr(office_session, "prog_id_clsid", resolve, raising=False)
+
+
+def _unexpected_detection(*_args: object, **_kwargs: object) -> dict[str, bool]:
+    raise AssertionError("首选 ProgID 不应参考只看 Word 的套件级检测")
+
+
+@pytest.mark.parametrize(
+    ("word_bound", "excel_bound", "detected", "expected"),
+    [
+        pytest.param(
+            _MS_WORD_CLSID,
+            _WPS_ET_CLSID,
+            {"office": True, "wps": True},
+            "Ket.Application",
+            id="excel-taken-over",
+        ),
+        pytest.param(
+            _WPS_WRITER_CLSID,
+            _MS_EXCEL_CLSID,
+            {"office": False, "wps": True},
+            "Excel.Application",
+            id="word-taken-over",
+        ),
+    ],
+)
+def test_auto_engine_reuses_session_when_apps_have_different_owners(
+    monkeypatch, word_bound, excel_bound, detected, expected, engine_cache_stub
+):
+    """Word 与 Excel 归属不同套件时,auto 连续初始化 Excel 仍只建一次会话。
+
+    套件级检测只看 Word:Word 仍是微软时报 office(哪怕 Excel 已被接管),Word
+    被接管时报 WPS-only(哪怕 Excel 仍是微软)。首选若照搬套件级结论,就与按
+    应用排出的尝试顺序不一致:已建的会话被当成"引擎切换",每个文件重建一次。
+    """
+    _bind_prog_ids(
+        monkeypatch,
+        {
+            "Word.Application": word_bound,
+            "Excel.Application": excel_bound,
+            "KWPS.Application": _WPS_WRITER_CLSID,
+            "Ket.Application": _WPS_ET_CLSID,
+        },
+    )
+    _registered_prog_ids(
+        monkeypatch,
+        {"word.application", "excel.application", "kwps.application", "ket.application"},
+    )
+    excel_app = MagicMock()
+    excel_app.Workbooks.Count = 0
+    dispatch = _stub_dispatch(monkeypatch, return_value=excel_app)
+    em = EngineManager()
+
+    assert em._detect_available_engines() == detected  # 前置:套件级检测确实只看 Word
+
+    assert em.init_excel() is excel_app
+    assert em.init_excel() is excel_app
+    assert em.init_excel() is excel_app
+
+    assert [call.args[0] for call in dispatch.call_args_list] == [expected]
+    assert len(engine_cache_stub["saved"]) == 1
+    em.close()
+
+
+@pytest.mark.parametrize("engine", ["auto", "office", "wps"])
+@pytest.mark.parametrize("binding", _BINDING_STATES)
+def test_preferred_prog_id_is_the_first_one_tried(monkeypatch, engine, binding):
+    """回归护栏:首选 ProgID 恒为尝试顺序的第一个,不参考套件级检测。
+
+    首选若改回按套件级检测结论选择,各应用绑定归属不一致或检测结论过期时,
+    实际建起来的会话就与首选不符,每个文件都会被当成"引擎切换"重建。
+    """
+    monkeypatch.setattr(EngineManager, "_detect_available_engines", _unexpected_detection)
+    for kind, (ms_prog_id, *_rest) in _APPS.items():
+        # 本 kind 的微软 ProgID 处于待测状态,其余应用保持微软原厂 / WPS 自有绑定
+        bindings: dict[str, str | None | OSError] = {
+            spec[0]: _binding_state(kind, binding) if spec[0] == ms_prog_id else spec[1]
+            for spec in _APPS.values()
+        }
+        bindings.update({spec[2]: spec[3] for spec in _APPS.values()})
+        _bind_prog_ids(monkeypatch, bindings)
+        for registered in ({"kwps.application", "ket.application", "kwpp.application"}, set()):
+            _registered_prog_ids(monkeypatch, registered)
+            em = EngineManager()
+
+            first_tried = em._prog_ids_to_try(kind, engine)[0]
+
+            assert em._get_prog_id(kind, engine) == first_tried, (kind, registered)
+
+
+@pytest.mark.parametrize("wps_registered", [True, False], ids=["wps-registered", "wps-missing"])
+@pytest.mark.parametrize(
+    ("binding", "expected_if_wps_registered"),
+    [
+        pytest.param("ms-bound", ["Word.Application", "KWPS.Application"], id="ms-bound"),
+        pytest.param("taken-over", ["KWPS.Application"], id="taken-over"),
+        pytest.param("unbound", ["KWPS.Application"], id="unbound"),
+        pytest.param("read-error", ["Word.Application", "KWPS.Application"], id="read-error"),
+    ],
+)
+def test_auto_engine_skips_ms_prog_id_only_if_it_cannot_start_microsoft_app(
+    monkeypatch, binding, expected_if_wps_registered, wps_registered
+):
+    """auto 只在微软 ProgID 已确认启动不了微软应用、且 WPS 在册时才跳过它。
+
+    "已确认"指被改绑到别的服务器,或读不到任何绑定。绑定读取失败(权限等)时
+    它可能仍能启动微软应用;WPS 未在册时,它若被别的服务器接管且能响应,照旧
+    先试才有会话可用。
+    """
+    _bind_prog_ids(
+        monkeypatch,
+        {
+            "Word.Application": _binding_state("word", binding),
+            "KWPS.Application": _WPS_WRITER_CLSID,
+        },
+    )
+    _registered_prog_ids(monkeypatch, {"kwps.application"} if wps_registered else set())
+
+    expected = (
+        expected_if_wps_registered if wps_registered else ["Word.Application", "KWPS.Application"]
+    )
+
+    assert EngineManager()._prog_ids_to_try("word", "auto") == expected
+
+
+def test_auto_engine_still_tries_ms_prog_id_when_its_binding_is_unreadable(
+    monkeypatch, engine_cache_stub
+):
+    """绑定读取失败(权限等)时 auto 仍先试微软 ProgID:它可能仍能启动微软应用。
+
+    只装了 MS Office 的机器若因为读不到绑定就跳过它,会直接失败。连续初始化
+    复用同一会话;归属无法判定的成功不记成任何套件的证据,收尾按借用处理。
+    """
+    _bind_prog_ids(
+        monkeypatch,
+        {
+            "Word.Application": PermissionError("denied"),
+            "KWPS.Application": _WPS_WRITER_CLSID,
+        },
+    )
+    app = MagicMock()
+    app.Documents.Count = 0  # 专属应用 Quit 的前置条件;否则下面的断言在旧实现上同样成立
+    dispatch = _stub_dispatch(monkeypatch, return_value=app)
+    em = EngineManager()
+
+    assert em.init_word() is app
+    assert em.init_word() is app
+
+    assert [call.args[0] for call in dispatch.call_args_list] == ["Word.Application"]
+    assert EngineManager._verified_kinds == {}
+    assert engine_cache_stub["saved"] == []
+    em.close()
+    app.Quit.assert_not_called()
+
+
+def test_auto_engine_uses_rebound_ms_prog_id_when_wps_is_absent(monkeypatch, engine_cache_stub):
+    """微软 ProgID 被别的服务器接管且 WPS 未在册:auto 照旧经它建会话(借用)。
+
+    只试 WPS 会让这台机器直接失败;经被接管的 ProgID 仍能得到可用会话,只是
+    归属无法判定:不记证据、收尾不 Quit。连续初始化复用同一会话。
+    """
+    _bind_prog_ids(monkeypatch, {"Word.Application": "{11111111-2222-3333-4444-555555555555}"})
+    _registered_prog_ids(monkeypatch, {"word.application"})
+    app = MagicMock()
+    app.Documents.Count = 0
+    dispatch = _stub_dispatch(monkeypatch, return_value=app)
+    em = EngineManager()
+
+    assert em.init_word() is app
+    assert em.init_word() is app
+
+    assert [call.args[0] for call in dispatch.call_args_list] == ["Word.Application"]
+    assert EngineManager._verified_kinds == {}
+    assert engine_cache_stub["saved"] == []
+    em.close()
+    app.Quit.assert_not_called()
