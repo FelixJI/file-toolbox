@@ -5,6 +5,7 @@ import os
 import threading
 import zipfile
 from pathlib import Path
+from typing import Self
 
 import pytest
 
@@ -99,7 +100,9 @@ def _genuine_office_binding(monkeypatch):
     from file_toolbox.common import office_session
 
     real_resolver = getattr(office_session, "prog_id_clsid", None)
-    # raising=False 只为让同一批用例能在尚无此解析的旧实现上运行,复现"先红"。
+    # raising=False 只为让同一批用例能在尚无此解析的旧实现上运行,复现"先红"。解析
+    # 函数日后被改名时本夹具会失效,但不会静默:CI 机器没装 Office,真实解析会让
+    # "Word.Application 是专属应用"这类断言立即失败。
     monkeypatch.setattr(office_session, "prog_id_clsid", _MS_APPLICATION_CLSIDS.get, raising=False)
     return real_resolver
 
@@ -120,6 +123,60 @@ def wps_compat_mode(monkeypatch):
         "KWPP.Application": _WPS_APPLICATION_CLSIDS["PowerPoint.Application"],
     }
     monkeypatch.setattr(office_session, "prog_id_clsid", bindings.get, raising=False)
+
+
+class _FakeKey:
+    """OpenKey 返回的假句柄:只认得自己打开的 ProgID。"""
+
+    def __init__(self, prog_id: str) -> None:
+        self.prog_id = prog_id
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+@pytest.fixture
+def fake_hkcr(monkeypatch, _genuine_office_binding):
+    """真实绑定解析 + 按真实 winreg API 形态模拟的 HKCR(注册表级场景)。
+
+    返回 install(prog_ids):{ProgID: CLSID 默认值,或读取其 CLSID 子键时抛的异常}。
+    ProgID 根键与 CLSID 子键在册,其余子键不存在。OpenKey 按路径返回句柄、
+    QueryValueEx 只接受句柄——拿"根键 + 子键路径"直接读值的误用会在这里失败。
+    """
+    winreg = pytest.importorskip("winreg")
+
+    from file_toolbox.common import office_session
+
+    monkeypatch.setattr(office_session, "prog_id_clsid", _genuine_office_binding)
+    state: dict[str, str | Exception] = {}
+
+    def fake_open(root, subkey, *args, **kwargs):
+        assert root == winreg.HKEY_CLASSES_ROOT
+        prog_id, _, value = subkey.partition("\\")
+        if prog_id not in state or value not in ("", "CLSID"):
+            raise FileNotFoundError(subkey)
+        if value == "CLSID" and isinstance(state[prog_id], Exception):
+            raise state[prog_id]
+        return _FakeKey(prog_id)
+
+    def fake_query(handle, value_name, *args, **kwargs):
+        assert isinstance(handle, _FakeKey), "QueryValueEx 只接受 OpenKey 返回的句柄"
+        if value_name != "":
+            raise FileNotFoundError(value_name)
+        return state[handle.prog_id], winreg.REG_SZ
+
+    monkeypatch.setattr(winreg, "OpenKey", fake_open)
+    monkeypatch.setattr(winreg, "CloseKey", lambda handle: None)
+    monkeypatch.setattr(winreg, "QueryValueEx", fake_query)
+
+    def install(prog_ids: dict[str, str | Exception]) -> None:
+        state.clear()
+        state.update(prog_ids)
+
+    return install
 
 
 # --- 虚构 OFD 内容(XML 明文,均为占位数据) ---

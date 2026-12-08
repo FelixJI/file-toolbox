@@ -1063,7 +1063,8 @@ def test_wps_bound_office_prog_id_is_not_detected_as_ms_office(monkeypatch, wps_
 
 
 def test_unresolvable_office_binding_is_not_detected_as_ms_office(monkeypatch):
-    """微软 ProgID 键在册但读不到 CLSID:COM 同样无法激活,不算检测到。
+    """微软 ProgID 键在册但绑定确认不存在(CLSID、CurVer 都没有):COM 同样无法
+    激活,不算检测到。
 
     绑定校验只针对微软 ProgID;WPS 自己的 ProgID 仍按键是否存在判定。
     """
@@ -1072,6 +1073,24 @@ def test_unresolvable_office_binding_is_not_detected_as_ms_office(monkeypatch):
     _registered_prog_ids(monkeypatch, {"word.application", "kwps.application"})
     monkeypatch.setattr(office_session, "prog_id_clsid", lambda prog_id: None)
 
+    assert EngineManager()._detect_available_engines() == {"office": False, "wps": True}
+
+
+def test_office_binding_read_error_is_probe_error_not_missing(fake_hkcr):
+    """微软 ProgID 键在册但读取其绑定失败(权限等):是检测错误,不得当作未安装。
+
+    PROBE_ERROR 与 MISSING 严格区分是既有契约;吞掉读取错误会让页面把检测
+    故障显示成"未检测到"并缓存该结论。走真实解析函数,只在注册表层注入读取失败。
+    """
+    fake_hkcr(
+        {"Word.Application": PermissionError("denied"), "KWPS.Application": _WPS_WRITER_CLSID}
+    )
+
+    outcome = _probe_registry_outcome("Word.Application")
+    assert outcome.registered is None
+    assert "denied" in outcome.detail
+    assert _probe_registry_outcome("KWPS.Application").registered is True
+    # 套件级 bool 视图保持既有语义:检测错误同样不算可用
     assert EngineManager()._detect_available_engines() == {"office": False, "wps": True}
 
 
@@ -1109,4 +1128,43 @@ def test_wps_bound_office_prog_id_success_is_recorded_as_wps(
 
     assert EngineManager._verified_kinds == {"word": "wps"}
     assert engine_cache_stub["saved"] == [{"office": False, "wps": True}]
-    app.Quit.assert_not_called()  # 借用的 WPS 会话不 Quit
+    em.close()
+    app.Quit.assert_not_called()  # 借用的 WPS 会话收尾不 Quit
+
+
+def test_auto_engine_reuses_session_on_wps_compat_machine(
+    monkeypatch, wps_compat_mode, engine_cache_stub
+):
+    """被接管的机器上 auto 引擎连续转换:只建一次会话。
+
+    首选 ProgID 是 KWPS.Application,但被接管的 Word.Application 同样会 Dispatch
+    成功;若它排在首选之前,登记的 ProgID 就与首选不一致,下一个文件被当成
+    "引擎切换"重建会话(多一次全量 GC、一次 Dispatch 与一次缓存落盘)。
+    """
+    _registered_prog_ids(monkeypatch, {"word.application", "kwps.application"})
+    app = MagicMock()
+    dispatch = _stub_dispatch(monkeypatch, return_value=app)
+    em = EngineManager()
+
+    assert em.init_word() is app
+    assert em.init_word() is app
+
+    assert [call.args[0] for call in dispatch.call_args_list] == ["KWPS.Application"]
+    assert len(engine_cache_stub["saved"]) == 1
+    em.close()
+    app.Quit.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("engine", "expected"),
+    [
+        ("auto", ["KWPS.Application"]),
+        ("office", ["Word.Application", "KWPS.Application"]),
+        ("wps", ["KWPS.Application", "Word.Application"]),
+    ],
+)
+def test_wps_bound_office_prog_id_is_skipped_only_in_auto(
+    monkeypatch, wps_compat_mode, engine, expected
+):
+    """只有 auto 跳过被接管的微软 ProgID;显式选择引擎时尝试顺序不变。"""
+    assert EngineManager()._prog_ids_to_try("word", engine) == expected

@@ -344,7 +344,7 @@ def test_prog_id_clsid_falls_back_to_cur_ver(monkeypatch, _genuine_office_bindin
     ],
 )
 def test_prog_id_clsid_unresolvable_returns_none(monkeypatch, _genuine_office_binding, values):
-    """读不到绑定 → None:调用方不得把"读不到"当成任何一方。"""
+    """绑定确认不存在 → None:COM 同样无法按这个 ProgID 激活。"""
     from file_toolbox.common import office_session
 
     _use_real_binding_resolver(monkeypatch, _genuine_office_binding, values)
@@ -352,19 +352,25 @@ def test_prog_id_clsid_unresolvable_returns_none(monkeypatch, _genuine_office_bi
     assert office_session.prog_id_clsid("Word.Application") is None
 
 
-@pytest.mark.parametrize("fail_at", ["open", "query"])
-def test_prog_id_clsid_read_error_returns_none(monkeypatch, _genuine_office_binding, fail_at):
-    """打开键或读值的 OSError(如权限)同样是"读不到",不抛给预筛调用方。"""
+@pytest.mark.parametrize(
+    ("values", "fail_at"),
+    [
+        ({r"Word.Application\CLSID": _MS_WORD_CLSID}, "open"),  # 打开 CLSID 子键失败
+        ({r"Word.Application\CLSID": _MS_WORD_CLSID}, "query"),  # 读 CLSID 默认值失败
+        ({r"Word.Application\CurVer": "Word.Application.8"}, "query"),  # 回退读 CurVer 失败
+    ],
+)
+def test_prog_id_clsid_read_error_propagates(monkeypatch, _genuine_office_binding, values, fail_at):
+    """打开键或读值的 OSError(如权限)是"检测错误",必须向上抛,不能吞成"不存在"。
+
+    吞掉之后预筛会把读取故障显示成"未检测到"并缓存该结论。
+    """
     from file_toolbox.common import office_session
 
-    _use_real_binding_resolver(
-        monkeypatch,
-        _genuine_office_binding,
-        {r"Word.Application\CLSID": _MS_WORD_CLSID},
-        fail_at=fail_at,
-    )
+    _use_real_binding_resolver(monkeypatch, _genuine_office_binding, values, fail_at=fail_at)
 
-    assert office_session.prog_id_clsid("Word.Application") is None
+    with pytest.raises(OSError, match="denied"):
+        office_session.prog_id_clsid("Word.Application")
 
 
 def test_prog_id_clsid_non_windows_returns_none(monkeypatch, _genuine_office_binding):
@@ -481,6 +487,77 @@ def test_init_isolated_office_app_rejects_unresolvable_binding(monkeypatch):
 
     assert init_office_app("Excel.Application") is app
     assert app.Visible is not False
+
+
+def _deny_binding(monkeypatch):
+    """让绑定解析对所有 ProgID 抛 PermissionError(模拟权限等读取失败)。"""
+    from file_toolbox.common import office_session
+
+    def denied(prog_id):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(office_session, "prog_id_clsid", denied)
+
+
+def test_init_isolated_office_app_reports_binding_read_error(monkeypatch):
+    """绑定读取失败同样 fail closed,但说明原因是"读取失败",不误导成"被接管"。"""
+    _deny_binding(monkeypatch)
+    dispatch_ex = _stub_dispatch_ex(monkeypatch)
+
+    with pytest.raises(ValueError, match="读取 Excel.Application 的 COM 类绑定失败"):
+        init_isolated_office_app("Excel.Application")
+
+    dispatch_ex.assert_not_called()
+
+
+def test_binding_predicates_treat_read_error_as_not_microsoft(monkeypatch):
+    """会话归属与证据登记用 bool 视图:读取失败即没有证据,不按微软处理,也不抛。
+
+    只有需要区分"检测错误/未安装"的预筛才用会抛错的 probe_* 形态。
+    """
+    from file_toolbox.common import office_session
+
+    _deny_binding(monkeypatch)
+
+    assert office_session.is_microsoft_application_prog_id("Word.Application") is False
+    assert office_session.shares_com_class("Word.Application", "KWPS.Application") is False
+    with pytest.raises(OSError, match="denied"):
+        office_session.probe_microsoft_application_binding("Word.Application")
+
+
+@pytest.mark.parametrize(
+    ("prog_id", "owned"),
+    [
+        ("Word.Application", True),
+        ("Excel.Application", True),
+        ("PowerPoint.Application", False),  # MultiUse,从不专属
+        ("KWPS.Application", False),
+    ],
+)
+def test_disable_screen_updating_only_touches_owned_apps(monkeypatch, prog_id, owned):
+    """关闭屏幕刷新只作用于专属应用。"""
+    from file_toolbox.common import office_session
+
+    app = MagicMock()
+
+    office_session.disable_screen_updating(app, prog_id)
+
+    assert (app.ScreenUpdating is False) is owned
+
+
+@pytest.mark.parametrize("prog_id", ["Word.Application", "Excel.Application"])
+def test_disable_screen_updating_leaves_wps_bound_session_alone(
+    monkeypatch, wps_compat_mode, prog_id
+):
+    """被 WPS 接管的会话收尾不 Quit、会留给用户:关掉刷新后它不再重绘。"""
+    from file_toolbox.common import office_session
+
+    app = MagicMock()
+    before = app.ScreenUpdating
+
+    office_session.disable_screen_updating(app, prog_id)
+
+    assert app.ScreenUpdating is before
 
 
 # ===========================================================================

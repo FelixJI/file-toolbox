@@ -113,8 +113,10 @@ def retry_com_call[T](
 
 
 def _hkcr_default_value(subkey: str) -> str | None:
-    """HKCR 下 subkey 的默认值(去空白、小写)；非 Windows、键或默认值不存在、
-    读取失败均返回 None。"""
+    """HKCR 下 subkey 的默认值(去空白、小写)；非 Windows、键或默认值不存在返回 None。
+
+    其它读取失败(如权限 OSError)向上抛出:那是"检测错误",不是"不存在"。
+    """
     try:
         import winreg
     except ImportError:
@@ -122,17 +124,18 @@ def _hkcr_default_value(subkey: str) -> str | None:
     try:
         with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, subkey) as key:
             value, _kind = winreg.QueryValueEx(key, "")
-    except OSError:
+    except FileNotFoundError:
         return None
     normalized = value.strip().lower() if isinstance(value, str) else ""
     return normalized or None
 
 
 def prog_id_clsid(prog_id: str) -> str | None:
-    """ProgID 当前绑定的 COM 类(CLSID,小写)；读不到返回 None。
+    """ProgID 当前绑定的 COM 类(CLSID,小写)；绑定确认不存在返回 None。
 
     按 COM 解析 ProgID 的顺序只读注册表:先 ``ProgID\\CLSID``,没有时经
     ``ProgID\\CurVer`` 找带版本的 ProgID 再取其 CLSID。不触发 Dispatch。
+    读取失败(权限等 OSError)向上抛出,调用方决定算"检测错误"还是"不算微软"。
     """
     clsid = _hkcr_default_value(rf"{prog_id}\CLSID")
     if clsid is not None:
@@ -143,16 +146,35 @@ def prog_id_clsid(prog_id: str) -> str | None:
     return _hkcr_default_value(rf"{versioned}\CLSID")
 
 
-def is_microsoft_application_prog_id(prog_id: str) -> bool:
-    """ProgID 当前是否仍绑定微软自己的应用服务器；非微软 ProgID 恒为 False。"""
+def probe_microsoft_application_binding(prog_id: str) -> bool:
+    """探测微软 ProgID 是否仍绑定微软自己的应用服务器；非微软 ProgID 恒为 False。
+
+    绑定到别的服务器、或绑定确认不存在 → False;读取失败(权限等 OSError)向上
+    抛出,供需要区分"检测错误"与"未安装"的三态预筛使用。
+    """
     expected = _MICROSOFT_APPLICATION_CLSIDS.get(prog_id)
     return expected is not None and prog_id_clsid(prog_id) == expected
 
 
+def is_microsoft_application_prog_id(prog_id: str) -> bool:
+    """ProgID 当前是否仍绑定微软自己的应用服务器；读取失败同样不算微软。
+
+    供会话归属、证据登记这类"没有证据就不当微软"的调用方使用;要保留检测错误
+    的预筛改用 probe_microsoft_application_binding。
+    """
+    try:
+        return probe_microsoft_application_binding(prog_id)
+    except OSError:
+        return False
+
+
 def shares_com_class(first: str, second: str) -> bool:
-    """两个 ProgID 当前是否绑定同一个 COM 类；任一读不到即 False。"""
-    bound = prog_id_clsid(first)
-    return bound is not None and bound == prog_id_clsid(second)
+    """两个 ProgID 当前是否绑定同一个 COM 类；读不到或读取失败即 False。"""
+    try:
+        bound = prog_id_clsid(first)
+        return bound is not None and bound == prog_id_clsid(second)
+    except OSError:
+        return False
 
 
 def _owned_collection(prog_id: str) -> str | None:
@@ -160,6 +182,16 @@ def _owned_collection(prog_id: str) -> str | None:
     if not is_microsoft_application_prog_id(prog_id):
         return None
     return _OWNED_APPLICATIONS.get(prog_id)
+
+
+def disable_screen_updating(app: Any, prog_id: str) -> None:
+    """批量处理期间关闭专属应用的屏幕刷新(业务提速)；借用的应用不改。
+
+    专属应用收尾即 Quit,无需恢复。借用的会话(被 WPS 接管的 ProgID、WPS 自己的
+    ProgID 等)会留给用户继续使用,关掉刷新后它不再重绘。
+    """
+    if _owned_collection(prog_id) is not None:
+        app.ScreenUpdating = False
 
 
 def init_office_app(prog_id: str) -> Any:
@@ -184,7 +216,13 @@ def init_isolated_office_app(prog_id: str) -> Any:
     """只允许已验证独立实例语义的 Microsoft Word/Excel。"""
     if prog_id not in _OWNED_APPLICATIONS:
         raise ValueError(f"未验证该应用可创建独占会话: {prog_id}")
-    if not is_microsoft_application_prog_id(prog_id):
+    try:
+        genuine = probe_microsoft_application_binding(prog_id)
+    except OSError as error:
+        raise ValueError(
+            f"未验证该应用可创建独占会话: 读取 {prog_id} 的 COM 类绑定失败({error})"
+        ) from error
+    if not genuine:
         raise ValueError(
             f"未验证该应用可创建独占会话: {prog_id} 当前未绑定 Microsoft Office 应用服务器"
             "(可能已被 WPS「兼容第三方系统和软件」接管)"

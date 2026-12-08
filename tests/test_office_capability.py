@@ -752,6 +752,39 @@ def test_office_session_success_without_resolvable_binding_records_nothing(monke
     assert EngineManager._verified_kinds == {}
 
 
+def test_office_binding_read_error_is_reported_as_probe_error(fake_hkcr):
+    """微软 ProgID 绑定读取失败(权限等)是检测错误,不是"未检测到"。
+
+    支持 WPS 的工具回退到 WPS 并在明细里保留错误;仅支持 MS 的工具显示
+    "检测失败"。旧实现把读取错误吞成"未注册",页面会误报未安装。
+    走真实解析函数,只在注册表层注入读取失败。
+    """
+    denied = PermissionError("denied")
+    fake_hkcr(
+        {
+            "Word.Application": denied,
+            "Excel.Application": denied,
+            "PowerPoint.Application": denied,
+            "KWPS.Application": "{000209ff-0000-4b30-a977-d214852036ff}",
+            "Ket.Application": "{45540001-5750-5300-4b49-4e47534f4655}",
+            "KWPP.Application": "{44720441-94bf-4940-926d-4f38fecf2a48}",
+        }
+    )
+
+    pdf = tool_capability_statuses("pdf")
+    assert all(status.state is ProbeState.AVAILABLE for status in pdf)
+    assert format_office_brief(pdf) == _WPS_DETECTED
+    assert format_statuses(pdf) == (
+        "Word(doc/docx): 检测到(WPS;另一套件探测失败(denied))；"
+        "Excel(xls/xlsx): 检测到(WPS;另一套件探测失败(denied))；"
+        "PowerPoint(ppt/pptx): 检测到(WPS;另一套件探测失败(denied))；"
+        "预检结论,实际以执行结果为准"
+    )
+    assert format_statuses(tool_capability_statuses("replace")) == (
+        "Word(doc/docx): 检测失败(denied)；Excel(xls/xlsx): 检测失败(denied)"
+    )
+
+
 # ---------------------------------------------------------------------------
 # GUI 页面能力提示:复用现有 label,纯路径提示不受引擎缺失影响(离屏)
 # ---------------------------------------------------------------------------

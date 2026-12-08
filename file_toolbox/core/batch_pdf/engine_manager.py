@@ -29,6 +29,7 @@ from file_toolbox.common.office_session import (
     dispose_office_app,
     init_office_app,
     is_microsoft_application_prog_id,
+    probe_microsoft_application_binding,
     shares_com_class,
 )
 from file_toolbox.common.paths import DataRootPolicy, current_data_root_policy, use_data_root_policy
@@ -157,8 +158,9 @@ _SUITES = ("office", "wps")
 def _probe_registry_outcome(prog_id: str) -> _ProbeOutcome:
     """注册表探测的完整三态结果(供按 kind 能力查询区分缺失/检测错误)。
 
-    微软 ProgID 还须仍绑定微软自己的服务器:键在册但已被 WPS 兼容模式改绑时,
-    Dispatch 得到的是 WPS,不能记为微软套件注册(按确定未注册处理)。
+    微软 ProgID 还须仍绑定微软自己的服务器:键在册但已被 WPS 兼容模式改绑(或
+    绑定确认不存在)时,Dispatch 得不到微软应用,按确定未注册处理;绑定本身读取
+    失败(权限等 OSError)则是检测错误,不得当作未安装。
     """
     try:
         import winreg
@@ -171,8 +173,13 @@ def _probe_registry_outcome(prog_id: str) -> _ProbeOutcome:
     except OSError as error:
         return _ProbeOutcome(None, str(error))
     winreg.CloseKey(key)
-    if prog_id in _MS_PROG_IDS and not is_microsoft_application_prog_id(prog_id):
-        return _ProbeOutcome(False, "")
+    if prog_id in _MS_PROG_IDS:
+        try:
+            is_microsoft = probe_microsoft_application_binding(prog_id)
+        except OSError as error:
+            return _ProbeOutcome(None, str(error))
+        if not is_microsoft:
+            return _ProbeOutcome(False, "")
     return _ProbeOutcome(True, "")
 
 
@@ -233,10 +240,11 @@ class EngineManager(LoggableMixin):
     def _probe_registry(prog_id: str) -> bool:
         """注册表探测(bool 视图,兼容既有消费者):HKCR 下是否存在该 ProgID。
 
-        作为快速预筛——"注册了"基本等于"装了";更强证据由转换期真实 Dispatch
-        成功后喂养(record_engine_evidence)。非 Windows 或 winreg 不可用时返回
-        False;探测本身的 OSError 也返回 False(需要区分"缺失/检测错误"的调用
-        方改用 _probe_registry_outcome / kind_availability)。
+        微软 ProgID 还须仍绑定微软自己的服务器(被 WPS 兼容模式接管即不算),
+        结论同 _probe_registry_outcome。作为快速预筛——"注册了"基本等于"装了";
+        更强证据由转换期真实 Dispatch 成功后喂养(record_engine_evidence)。
+        非 Windows、winreg 不可用与探测本身的 OSError 均返回 False(需要区分
+        "缺失/检测错误"的调用方改用 _probe_registry_outcome / kind_availability)。
         """
         return _probe_registry_outcome(prog_id).registered is True
 
@@ -574,10 +582,18 @@ class EngineManager(LoggableMixin):
         return spec.ms_prog_id
 
     def _prog_ids_to_try(self, kind: str, engine: str) -> list[str]:
-        """按引擎偏好返回 ProgID 尝试顺序(含回退)。"""
+        """按引擎偏好返回 ProgID 尝试顺序(含回退)。
+
+        auto 下若微软 ProgID 已不是微软绑定(被 WPS 接管或读不到绑定),它不会带来
+        微软会话:首选本就是 WPS ProgID,只尝试它。否则它同样会 Dispatch 成功(响应
+        的是 WPS),登记的 ProgID 与首选不一致,下一个文件就被当成"引擎切换"重建
+        会话。显式指定引擎时顺序不变。
+        """
         spec = _APP_CONFIG[kind]
         if engine == ENGINE_WPS:
             return [spec.wps_prog_id, spec.ms_prog_id]
+        if engine == ENGINE_AUTO and not is_microsoft_application_prog_id(spec.ms_prog_id):
+            return [spec.wps_prog_id]
         # ENGINE_AUTO / ENGINE_MS_OFFICE:均优先 MS Office
         return [spec.ms_prog_id, spec.wps_prog_id]
 
