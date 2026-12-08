@@ -20,6 +20,7 @@ pythoncom / win32com.client / gc / time 验证契约:
 
 import sys
 from types import SimpleNamespace
+from typing import Self
 from unittest.mock import MagicMock
 
 import pytest
@@ -245,6 +246,241 @@ def test_init_isolated_office_app_rejects_unverified_engines(prog_id):
     """隔离初始化只允许已验证独占语义的 Microsoft Word/Excel,其余抛 ValueError。"""
     with pytest.raises(ValueError, match="未验证"):
         init_isolated_office_app(prog_id)
+
+
+# ===========================================================================
+# ProgID → COM 类绑定:ProgID 名不等于归属
+# ===========================================================================
+
+_MS_WORD_CLSID = "{000209ff-0000-0000-c000-000000000046}"
+_WPS_WRITER_CLSID = "{000209ff-0000-4b30-a977-d214852036ff}"
+
+
+class _FakeKey:
+    """OpenKey 返回的假句柄:只认得自己打开的子键路径。"""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+def _use_real_binding_resolver(monkeypatch, _genuine_office_binding, values=None, *, fail_at=""):
+    """恢复真实 prog_id_clsid,并按真实 winreg API 形态模拟 HKCR。
+
+    values:{子键路径: 默认值}。OpenKey 按路径返回句柄,QueryValueEx 只接受句柄与
+    值名——拿"根键 + 子键路径"直接读值的误用会在这里失败(真机上同样读不到)。
+    fail_at 为 "open"/"query" 时让对应调用抛 OSError(模拟读取失败)。
+    """
+    import winreg
+
+    from file_toolbox.common import office_session
+
+    monkeypatch.setattr(office_session, "prog_id_clsid", _genuine_office_binding)
+    values = {key.lower(): value for key, value in (values or {}).items()}
+
+    def fake_open(root, subkey, *args, **kwargs):
+        assert root == winreg.HKEY_CLASSES_ROOT
+        if fail_at == "open":
+            raise OSError("denied")
+        if subkey.lower() in values:
+            return _FakeKey(subkey.lower())
+        raise FileNotFoundError(subkey)
+
+    def fake_query(handle, value_name, *args, **kwargs):
+        assert isinstance(handle, _FakeKey), "QueryValueEx 只接受 OpenKey 返回的句柄"
+        if fail_at == "query":
+            raise OSError("denied")
+        if value_name == "":
+            return values[handle.path], winreg.REG_SZ
+        raise FileNotFoundError(value_name)
+
+    monkeypatch.setattr(winreg, "OpenKey", fake_open)
+    monkeypatch.setattr(winreg, "QueryValueEx", fake_query)
+
+
+def test_prog_id_clsid_reads_direct_clsid(monkeypatch, _genuine_office_binding):
+    """CLSID 子键存在时直接采用;大小写与首尾空白归一。"""
+    from file_toolbox.common import office_session
+
+    _use_real_binding_resolver(
+        monkeypatch,
+        _genuine_office_binding,
+        {r"Word.Application\CLSID": f"  {_MS_WORD_CLSID.upper()} "},
+    )
+
+    assert office_session.prog_id_clsid("Word.Application") == _MS_WORD_CLSID
+
+
+def test_prog_id_clsid_falls_back_to_cur_ver(monkeypatch, _genuine_office_binding):
+    """ProgID 无 CLSID 子键时经 CurVer 找带版本的 ProgID(与 COM 解析顺序一致)。
+
+    WPS 改写 CurVer、再把该版本号 ProgID 指向自己的类时,COM 实际激活的是
+    WPS;解析结果必须跟着 CurVer 走,不能停在"查不到 CLSID"。
+    """
+    from file_toolbox.common import office_session
+
+    _use_real_binding_resolver(
+        monkeypatch,
+        _genuine_office_binding,
+        {
+            r"Word.Application\CurVer": "Word.Application.8",
+            r"Word.Application.8\CLSID": _WPS_WRITER_CLSID,
+        },
+    )
+
+    assert office_session.prog_id_clsid("Word.Application") == _WPS_WRITER_CLSID
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {},  # 只有 ProgID 键本身,没有 CLSID 也没有 CurVer
+        {r"Word.Application\CurVer": "Word.Application.8"},  # CurVer 指向的版本同样没有 CLSID
+    ],
+)
+def test_prog_id_clsid_unresolvable_returns_none(monkeypatch, _genuine_office_binding, values):
+    """读不到绑定 → None:调用方不得把"读不到"当成任何一方。"""
+    from file_toolbox.common import office_session
+
+    _use_real_binding_resolver(monkeypatch, _genuine_office_binding, values)
+
+    assert office_session.prog_id_clsid("Word.Application") is None
+
+
+@pytest.mark.parametrize("fail_at", ["open", "query"])
+def test_prog_id_clsid_read_error_returns_none(monkeypatch, _genuine_office_binding, fail_at):
+    """打开键或读值的 OSError(如权限)同样是"读不到",不抛给预筛调用方。"""
+    from file_toolbox.common import office_session
+
+    _use_real_binding_resolver(
+        monkeypatch,
+        _genuine_office_binding,
+        {r"Word.Application\CLSID": _MS_WORD_CLSID},
+        fail_at=fail_at,
+    )
+
+    assert office_session.prog_id_clsid("Word.Application") is None
+
+
+def test_prog_id_clsid_non_windows_returns_none(monkeypatch, _genuine_office_binding):
+    """winreg 不可用(非 Windows)→ None。"""
+    import builtins
+
+    from file_toolbox.common import office_session
+
+    monkeypatch.setattr(office_session, "prog_id_clsid", _genuine_office_binding)
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "winreg":
+            raise ImportError("simulated non-windows")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+
+    assert office_session.prog_id_clsid("Word.Application") is None
+
+
+@pytest.mark.parametrize(
+    ("bound", "expected"),
+    [
+        (_MS_WORD_CLSID, True),  # 微软原厂服务器
+        (_WPS_WRITER_CLSID, False),  # 被 WPS 兼容模式改绑
+        ("{11111111-2222-3333-4444-555555555555}", False),  # 未知服务器
+        (None, False),  # 读不到绑定:不凭名字假定是微软
+    ],
+)
+def test_is_microsoft_application_prog_id_requires_genuine_binding(monkeypatch, bound, expected):
+    """只有实际绑定微软固定应用类才算微软;非微软 ProgID 恒为 False。"""
+    from file_toolbox.common import office_session
+
+    bindings = {"Word.Application": bound, "KWPS.Application": _WPS_WRITER_CLSID}
+    monkeypatch.setattr(office_session, "prog_id_clsid", bindings.get)
+
+    assert office_session.is_microsoft_application_prog_id("Word.Application") is expected
+    assert office_session.is_microsoft_application_prog_id("KWPS.Application") is False
+
+
+@pytest.mark.parametrize(
+    ("prog_id", "collection"),
+    [("Word.Application", "Documents"), ("Excel.Application", "Workbooks")],
+)
+def test_wps_bound_office_prog_id_is_borrowed_without_global_property_writes(
+    monkeypatch, wps_compat_mode, prog_id, collection
+):
+    """WPS 兼容模式下 Dispatch(Word/Excel.Application) 得到的是 WPS 会话。
+
+    按共享应用借用:不改 Visible/DisplayAlerts——那是用户正在使用的窗口,
+    隐藏它会表现为"WPS 窗口不见了"。
+    """
+    app = MagicMock()
+    _stub_dispatch_ex(monkeypatch, return_value=app)
+    visible_before = app.Visible
+    display_before = app.DisplayAlerts
+
+    assert init_office_app(prog_id) is app
+
+    assert app.Visible is visible_before, "被 WPS 接管的 ProgID 不得改写全局 Visible"
+    assert app.DisplayAlerts is display_before, "被 WPS 接管的 ProgID 不得改写全局 DisplayAlerts"
+
+
+class _CountGuard:
+    """集合假件:读取 Count 即失败,用来证明收尾没有按专属应用做计数门控。"""
+
+    def __getattr__(self, name: str) -> object:
+        raise AssertionError(f"借用的会话不得读取集合的 {name}")
+
+
+@pytest.mark.parametrize(
+    ("prog_id", "collection"),
+    [("Word.Application", "Documents"), ("Excel.Application", "Workbooks")],
+)
+def test_wps_bound_office_prog_id_is_never_quit(monkeypatch, wps_compat_mode, prog_id, collection):
+    """收尾不 Quit、不读集合计数:这个会话可能是用户开着的 WPS。"""
+    app = SimpleNamespace(Quit=MagicMock())
+    setattr(app, collection, _CountGuard())
+    _stub_dispatch_ex(monkeypatch, return_value=app)
+
+    dispose_office_app(init_office_app(prog_id), prog_id, raise_on_error=True)
+
+    app.Quit.assert_not_called()
+
+
+@pytest.mark.parametrize("prog_id", ["Word.Application", "Excel.Application"])
+def test_init_isolated_office_app_rejects_wps_bound_office_prog_id(
+    monkeypatch, wps_compat_mode, prog_id
+):
+    """隔离会话只对微软原厂 Word/Excel 成立:被 WPS 接管时 fail closed,不 Dispatch。
+
+    考勤等调用方依赖"独占实例"语义(隐藏窗口、收尾 Quit);接管后那是用户的
+    WPS 会话,既不能隐藏也不能 Quit,只能在建会话前拒绝。
+    """
+    dispatch_ex = _stub_dispatch_ex(monkeypatch)
+
+    with pytest.raises(ValueError, match="WPS"):
+        init_isolated_office_app(prog_id)
+
+    dispatch_ex.assert_not_called()
+
+
+def test_init_isolated_office_app_rejects_unresolvable_binding(monkeypatch):
+    """读不到 CLSID 绑定(残缺注册)时同样不假定独占语义;init_office_app 仍可借用。"""
+    from file_toolbox.common import office_session
+
+    monkeypatch.setattr(office_session, "prog_id_clsid", lambda prog_id: None)
+    app = MagicMock()
+    _stub_dispatch_ex(monkeypatch, return_value=app)
+
+    with pytest.raises(ValueError, match="未验证"):
+        init_isolated_office_app("Excel.Application")
+
+    assert init_office_app("Excel.Application") is app
+    assert app.Visible is not False
 
 
 # ===========================================================================

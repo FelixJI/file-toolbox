@@ -670,6 +670,89 @@ def test_record_office_session_success_feeds_verified_evidence(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# ProgID 实际绑定:WPS「兼容第三方系统和软件」把微软 ProgID 改绑到 WPS 的类
+# ---------------------------------------------------------------------------
+
+# 只装 WPS 且开启兼容模式的机器:六个 ProgID 全部在册,其中三个微软名字绑的是 WPS
+_WPS_COMPAT_REGISTRY = {
+    "word.application",
+    "excel.application",
+    "powerpoint.application",
+    "kwps.application",
+    "ket.application",
+    "kwpp.application",
+}
+_WPS_DETECTED = "已检测到 WPS: Word/Excel/PowerPoint；预检结论,实际以执行结果为准"
+_MS_ONLY_HINT = "未检测到(检测到WPS,但该工具仅支持 MS Office)"
+
+
+def _registered_prog_ids(monkeypatch, registered: set[str]) -> None:
+    """模拟 HKCR:只有 registered(小写 ProgID)对应的键存在。"""
+    winreg = pytest.importorskip("winreg")
+
+    def fake_open(root, subkey, *args, **kwargs):
+        if subkey.lower() in registered:
+            return object()
+        raise FileNotFoundError(subkey)
+
+    monkeypatch.setattr(winreg, "OpenKey", fake_open)
+    monkeypatch.setattr(winreg, "CloseKey", lambda handle: None)
+
+
+def test_wps_compat_machine_is_reported_as_wps_not_ms_office(monkeypatch, wps_compat_mode):
+    """只装 WPS 且开启兼容模式:页面必须按实际绑定的 WPS 展示。
+
+    旧实现只看 ProgID 键是否存在,把这台没有微软 Office 的机器报成
+    "已检测到 MS Office";仅支持 MS 的工具也随之冒称"检测到(MS Office)"。
+    """
+    _registered_prog_ids(monkeypatch, _WPS_COMPAT_REGISTRY)
+
+    assert format_office_brief(tool_capability_statuses("pdf")) == _WPS_DETECTED
+    assert format_statuses(tool_capability_statuses("replace")) == (
+        f"Word(doc/docx): {_MS_ONLY_HINT}；Excel(xls/xlsx): {_MS_ONLY_HINT}"
+    )
+    attendance = tool_capability_statuses("attendance")
+    assert format_statuses(attendance) == f"Excel(xlsx): {_MS_ONLY_HINT}"
+
+
+def test_office_session_success_via_wps_bound_prog_id_records_wps(monkeypatch, wps_compat_mode):
+    """内容替换/旧格式转换经被接管的 ProgID 建会话成功:证据记 WPS。
+
+    PDF 页如实显示 WPS 已验证;仅支持 MS 的工具不得因此显示"MS Office 已验证"。
+    """
+    _registered_prog_ids(monkeypatch, _WPS_COMPAT_REGISTRY)
+
+    record_office_session_success("word", "office")
+
+    assert EngineManager._verified_kinds == {"word": "wps"}
+    pdf_word = next(
+        status
+        for status in tool_capability_statuses("pdf")
+        if status.requirement.startswith("Word")
+    )
+    assert pdf_word.verified is True
+    assert pdf_word.detail == "WPS"
+    replace_word = next(
+        status
+        for status in tool_capability_statuses("replace")
+        if status.requirement.startswith("Word")
+    )
+    assert replace_word.state is ProbeState.MISSING
+    assert replace_word.verified is False
+
+
+def test_office_session_success_without_resolvable_binding_records_nothing(monkeypatch):
+    """读不到 ProgID 绑定时无法判定归属:不登记,不凭名字记成 MS Office。"""
+    from file_toolbox.common import office_session
+
+    monkeypatch.setattr(office_session, "prog_id_clsid", lambda prog_id: None)
+
+    record_office_session_success("word", "office")
+
+    assert EngineManager._verified_kinds == {}
+
+
+# ---------------------------------------------------------------------------
 # GUI 页面能力提示:复用现有 label,纯路径提示不受引擎缺失影响(离屏)
 # ---------------------------------------------------------------------------
 
@@ -725,6 +808,25 @@ def test_pdf_label_shows_brief_and_keeps_details_in_tooltip(qt_app, monkeypatch,
         assert "Word(doc/docx): 未检测到" in tooltip
         assert "Excel(xls/xlsx): 检测到" in tooltip
         assert "PowerPoint(ppt/pptx): 未检测到" in tooltip
+        dialog.close()
+    finally:
+        EngineManager._cached_engines = None
+
+
+def test_pdf_label_reports_wps_compat_machine_as_wps(
+    qt_app, monkeypatch, tmp_path, wps_compat_mode
+):
+    """用户可见症状:只装 WPS(兼容模式)的机器上,生成 PDF 页不得显示 MS Office。"""
+    pytest.importorskip("file_toolbox.gui.dialogs.pdf_tab")
+    from file_toolbox.gui.dialogs.pdf_tab import PDFGeneratorDialog
+
+    monkeypatch.chdir(tmp_path)
+    EngineManager._cached_engines = None
+    _registered_prog_ids(monkeypatch, _WPS_COMPAT_REGISTRY)
+    try:
+        dialog = PDFGeneratorDialog()
+        assert dialog.ui.label_engine_info.text() == _WPS_DETECTED
+        assert "MS Office" not in dialog.ui.label_engine_info.toolTip()
         dialog.close()
     finally:
         EngineManager._cached_engines = None

@@ -13,7 +13,11 @@ from unittest.mock import MagicMock
 import pytest
 
 from file_toolbox.core.batch_pdf import engine_cache
-from file_toolbox.core.batch_pdf.engine_manager import EngineManager
+from file_toolbox.core.batch_pdf.engine_manager import (
+    EngineManager,
+    _engine_suite_for_prog_id,
+    _probe_registry_outcome,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -992,3 +996,117 @@ def test_close_rejects_foreign_thread_release():
 
     with pytest.raises(RuntimeError, match="创建线程"):
         em.close()
+
+
+# ---------------------------------------------------------------------------
+# 套件归属按 ProgID 实际绑定的 COM 类判定:WPS「兼容第三方系统和软件」会把
+# Word.Application 等微软 ProgID 改绑到 WPS 的类——注册表里名字还在,实际是 WPS。
+# ---------------------------------------------------------------------------
+
+_MS_WORD_CLSID = "{000209ff-0000-0000-c000-000000000046}"
+_WPS_WRITER_CLSID = "{000209ff-0000-4b30-a977-d214852036ff}"
+
+
+def _registered_prog_ids(monkeypatch, registered: set[str]) -> None:
+    """模拟 HKCR:只有 registered(小写 ProgID)对应的键存在。"""
+    winreg = pytest.importorskip("winreg")
+
+    def fake_open(root, subkey, *args, **kwargs):
+        if subkey.lower() in registered:
+            return object()
+        raise FileNotFoundError(subkey)
+
+    monkeypatch.setattr(winreg, "OpenKey", fake_open)
+    monkeypatch.setattr(winreg, "CloseKey", lambda handle: None)
+
+
+@pytest.mark.parametrize(
+    ("prog_id", "bound", "expected"),
+    [
+        ("Word.Application", _MS_WORD_CLSID, "office"),  # 微软原厂服务器
+        ("Word.Application", _WPS_WRITER_CLSID, "wps"),  # 与 KWPS.Application 是同一个 COM 类
+        ("Word.Application", "{11111111-2222-3333-4444-555555555555}", None),  # 未知服务器
+        ("Word.Application", None, None),  # 读不到绑定
+        ("KWPS.Application", _WPS_WRITER_CLSID, "wps"),
+        ("ET.Application", _MS_WORD_CLSID, None),  # 不在配置表内
+    ],
+)
+def test_engine_suite_for_prog_id_follows_binding(monkeypatch, prog_id, bound, expected):
+    """MS ProgID 只有仍绑定微软固定应用类才归 office;被改绑到 WPS 的类即归 wps。"""
+    from file_toolbox.common import office_session
+
+    bindings = {"Word.Application": bound, "KWPS.Application": _WPS_WRITER_CLSID}
+    monkeypatch.setattr(office_session, "prog_id_clsid", bindings.get)
+
+    assert _engine_suite_for_prog_id(prog_id) == expected
+
+
+def test_genuine_dual_suite_detection_is_unchanged(monkeypatch):
+    """微软原厂与 WPS 并存(未开兼容模式):两套件如实检测,不受归属校验影响。"""
+    _registered_prog_ids(monkeypatch, {"word.application", "kwps.application"})
+
+    assert EngineManager()._detect_available_engines() == {"office": True, "wps": True}
+
+
+def test_wps_bound_office_prog_id_is_not_detected_as_ms_office(monkeypatch, wps_compat_mode):
+    """只装 WPS 且开启兼容模式:Word.Application 在册,但绑定的是 WPS 的类。
+
+    旧实现只看键是否存在,把一台没有微软 Office 的机器报成"MS Office 可用"。
+    """
+    _registered_prog_ids(monkeypatch, {"word.application", "kwps.application"})
+    em = EngineManager()
+
+    assert em._detect_available_engines() == {"office": False, "wps": True}
+    assert em.get_engine_info() == "可用引擎: WPS Office"
+    assert _probe_registry_outcome("Word.Application").registered is False
+    assert _probe_registry_outcome("KWPS.Application").registered is True
+
+
+def test_unresolvable_office_binding_is_not_detected_as_ms_office(monkeypatch):
+    """微软 ProgID 键在册但读不到 CLSID:COM 同样无法激活,不算检测到。
+
+    绑定校验只针对微软 ProgID;WPS 自己的 ProgID 仍按键是否存在判定。
+    """
+    from file_toolbox.common import office_session
+
+    _registered_prog_ids(monkeypatch, {"word.application", "kwps.application"})
+    monkeypatch.setattr(office_session, "prog_id_clsid", lambda prog_id: None)
+
+    assert EngineManager()._detect_available_engines() == {"office": False, "wps": True}
+
+
+def test_force_refresh_does_not_dispatch_wps_bound_office_prog_id(monkeypatch, wps_compat_mode):
+    """显式重检(真 Dispatch)同样不把被接管的微软 ProgID 记为 MS Office。"""
+    dispatched: list[str] = []
+
+    def fake_try_detect(prog_id, log):
+        dispatched.append(prog_id)
+        return True
+
+    monkeypatch.setattr(EngineManager, "_try_detect", staticmethod(fake_try_detect))
+
+    assert EngineManager()._detect_available_engines(force_refresh=True) == {
+        "office": False,
+        "wps": True,
+    }
+    assert dispatched == ["KWPS.Application"]
+
+
+def test_wps_bound_office_prog_id_success_is_recorded_as_wps(
+    monkeypatch, wps_compat_mode, engine_cache_stub
+):
+    """经被接管的 Word.Application 建会话成功:成功的是 WPS,证据必须记到 WPS。
+
+    旧实现按 ProgID 名字把证据记到 office:缓存落盘"MS Office 可用",页面显示
+    "MS Office 已验证可用",而真正响应的是 WPS。
+    """
+    _registered_prog_ids(monkeypatch, {"word.application", "kwps.application"})
+    app = MagicMock()
+    _stub_dispatch(monkeypatch, return_value=app)
+    em = EngineManager()
+
+    assert em.init_word("office") is app
+
+    assert EngineManager._verified_kinds == {"word": "wps"}
+    assert engine_cache_stub["saved"] == [{"office": False, "wps": True}]
+    app.Quit.assert_not_called()  # 借用的 WPS 会话不 Quit

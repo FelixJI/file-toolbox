@@ -72,6 +72,56 @@ def _disable_live_com_detect():
             os.environ["FILE_TOOLBOX_NO_COM_DETECT"] = old
 
 
+# --- Office ProgID 的 COM 类绑定(单测固定形态,不读本机注册表) ---
+# CLSID 取自真实机器的 HKCR:微软三个应用服务器的 CLSID 各版本固定;WPS 的三个
+# ProgID(KWPS/Ket/KWPP.Application)各有自己的 CLSID。这里独立抄录而不引用产品
+# 常量,产品常量写错时默认夹具对不上,用例会失败。
+_MS_APPLICATION_CLSIDS = {
+    "Word.Application": "{000209ff-0000-0000-c000-000000000046}",
+    "Excel.Application": "{00024500-0000-0000-c000-000000000046}",
+    "PowerPoint.Application": "{91493441-5a91-11cf-8700-00aa0060263b}",
+}
+_WPS_APPLICATION_CLSIDS = {
+    "Word.Application": "{000209ff-0000-4b30-a977-d214852036ff}",  # KWPS.Application
+    "Excel.Application": "{45540001-5750-5300-4b49-4e47534f4655}",  # Ket.Application
+    "PowerPoint.Application": "{44720441-94bf-4940-926d-4f38fecf2a48}",  # KWPP.Application
+}
+
+
+@pytest.fixture(autouse=True)
+def _genuine_office_binding(monkeypatch):
+    """默认把微软 ProgID 钉为其原厂 CLSID,单测不依赖本机装了什么。
+
+    产品按 office_session.prog_id_clsid 判定 ProgID 实际归属,直接读 HKCR 会让
+    "Word.Application 是微软的"这类既有断言随开发机的 Office/WPS 安装形态漂移。
+    返回被替换前的真实解析函数,只有专门验证解析实现的用例需要用它。
+    """
+    from file_toolbox.common import office_session
+
+    real_resolver = getattr(office_session, "prog_id_clsid", None)
+    # raising=False 只为让同一批用例能在尚无此解析的旧实现上运行,复现"先红"。
+    monkeypatch.setattr(office_session, "prog_id_clsid", _MS_APPLICATION_CLSIDS.get, raising=False)
+    return real_resolver
+
+
+@pytest.fixture
+def wps_compat_mode(monkeypatch):
+    """模拟 WPS「兼容第三方系统和软件」开启后的注册表。
+
+    微软的三个 ProgID 仍登记在册,但与对应的 WPS ProgID 绑定同一个 WPS COM 类:
+    Dispatch("Word.Application") 得到的是 WPS。
+    """
+    from file_toolbox.common import office_session
+
+    bindings = {
+        **_WPS_APPLICATION_CLSIDS,
+        "KWPS.Application": _WPS_APPLICATION_CLSIDS["Word.Application"],
+        "Ket.Application": _WPS_APPLICATION_CLSIDS["Excel.Application"],
+        "KWPP.Application": _WPS_APPLICATION_CLSIDS["PowerPoint.Application"],
+    }
+    monkeypatch.setattr(office_session, "prog_id_clsid", bindings.get, raising=False)
+
+
 # --- 虚构 OFD 内容(XML 明文,均为占位数据) ---
 OFD_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <ofd:OFD xmlns:ofd="http://www.ofdspec.org/2016" Version="1.2" DocType="OFD">

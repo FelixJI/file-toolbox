@@ -10,6 +10,9 @@ Office引擎管理器
   `_init_office_app` 在转换期成功后经 `record_engine_evidence` 喂养缓存(精确
   更新对应引擎键);临时 Dispatch 失败不写缓存、不落盘,由 `_prog_ids_to_try`
   的转换期 ProgID 回退兜底。
+- 套件归属以 ProgID 实际绑定的 COM 类为准,不按 ProgID 名字:WPS「兼容第三方
+  系统和软件」会把微软 ProgID 改绑到 WPS,预筛、转换期证据与显式重检都不得把
+  它记成 MS Office(判定见 common.office_session)。
 """
 
 import contextlib
@@ -21,7 +24,13 @@ from enum import StrEnum
 from typing import Any
 
 from file_toolbox.common.loggable import LoggableMixin
-from file_toolbox.common.office_session import ComSession, dispose_office_app, init_office_app
+from file_toolbox.common.office_session import (
+    ComSession,
+    dispose_office_app,
+    init_office_app,
+    is_microsoft_application_prog_id,
+    shares_com_class,
+)
 from file_toolbox.common.paths import DataRootPolicy, current_data_root_policy, use_data_root_policy
 
 from . import engine_cache
@@ -65,14 +74,24 @@ _APP_CONFIG: dict[str, _AppSpec] = {
 
 
 def _engine_suite_for_prog_id(prog_id: str) -> str | None:
-    """按 ProgID 反查所属引擎套件:任一 kind 的 ms_prog_id → "office",
-    wps_prog_id → "wps";不在配置表内 → None(调用方据此跳过证据喂养)。"""
+    """按 ProgID 反查所属引擎套件,归属以其实际绑定的 COM 类为准。
+
+    wps_prog_id → "wps";ms_prog_id 仍绑定微软服务器 → "office",被改绑到与
+    wps_prog_id 相同的类(WPS 兼容模式)→ "wps"。其余(绑定未知或读不到)以及
+    不在配置表内 → None,调用方据此跳过证据喂养。
+    """
     for spec in _APP_CONFIG.values():
-        if prog_id == spec.ms_prog_id:
-            return "office"
         if prog_id == spec.wps_prog_id:
             return "wps"
+        if prog_id == spec.ms_prog_id:
+            if is_microsoft_application_prog_id(prog_id):
+                return "office"
+            return "wps" if shares_com_class(prog_id, spec.wps_prog_id) else None
     return None
+
+
+# 微软 ProgID 集合:键在册不等于微软套件在册,还要仍绑定微软服务器(见 _probe_registry_outcome)
+_MS_PROG_IDS = frozenset(spec.ms_prog_id for spec in _APP_CONFIG.values())
 
 
 class ProbeState(StrEnum):
@@ -136,7 +155,11 @@ _SUITES = ("office", "wps")
 
 
 def _probe_registry_outcome(prog_id: str) -> _ProbeOutcome:
-    """注册表探测的完整三态结果(供按 kind 能力查询区分缺失/检测错误)。"""
+    """注册表探测的完整三态结果(供按 kind 能力查询区分缺失/检测错误)。
+
+    微软 ProgID 还须仍绑定微软自己的服务器:键在册但已被 WPS 兼容模式改绑时,
+    Dispatch 得到的是 WPS,不能记为微软套件注册(按确定未注册处理)。
+    """
     try:
         import winreg
     except ImportError:
@@ -148,6 +171,8 @@ def _probe_registry_outcome(prog_id: str) -> _ProbeOutcome:
     except OSError as error:
         return _ProbeOutcome(None, str(error))
     winreg.CloseKey(key)
+    if prog_id in _MS_PROG_IDS and not is_microsoft_application_prog_id(prog_id):
+        return _ProbeOutcome(False, "")
     return _ProbeOutcome(True, "")
 
 
@@ -220,15 +245,18 @@ class EngineManager(LoggableMixin):
 
         - 默认(force_refresh=False):走注册表探测,毫秒级,不启动 Office 进程;
           进程内 memo(``_cached_engines`` 已填充)时直接返回,不重复探测。
-        - force_refresh=True:走真 Dispatch(_try_detect),用于显式重检与测试 seam。
+        - force_refresh=True:走真 Dispatch(_try_detect),用于显式重检与测试 seam;
+          结果同样按 ProgID 实际绑定归入套件。
         """
         if EngineManager._cached_engines is not None and not force_refresh:
             return EngineManager._cached_engines
 
         if force_refresh:
-            # 真兑现:Dispatch 进程外服务器
+            # 真兑现:Dispatch 进程外服务器。微软 ProgID 被 WPS 接管时响应的是 WPS,
+            # 不 Dispatch、也不据此判 MS Office 可用。
             engines = {
-                "office": self._try_detect(
+                "office": is_microsoft_application_prog_id("Word.Application")
+                and self._try_detect(
                     "Word.Application",
                     lambda m: self.logger.warning(f"检测Microsoft Office Word失败: {m}"),
                 ),
@@ -266,15 +294,25 @@ class EngineManager(LoggableMixin):
         不新建缓存/回调框架)。kind 必须是 _APP_CONFIG 登记类别,engine 限
         office/wps——成功的 Dispatch 是最强证据,可纠正旧预筛(含 probe_error)。
 
-        线程/IO 契约:classmethod 纯字典登记,不实例化 EngineManager、不
-        读写 engine_cache/settings(考勤等后台 worker 线程可直接调用,不涉及
-        数据根 policy 传播)。
+        engine 是适配器经哪个套件的 ProgID 建会话成功。经微软 ProgID 成功时
+        实际套件以该 ProgID 当前的绑定为准(被 WPS 兼容模式接管即记 wps),
+        归属无法判定时不登记。
+
+        线程/IO 契约:classmethod 纯字典登记 + 只读 HKCR 的 ProgID 绑定,
+        不实例化 EngineManager、不读写 engine_cache/settings(考勤等后台
+        worker 线程可直接调用,不涉及数据根 policy 传播)。
         """
         if kind not in _APP_CONFIG:
             raise ValueError(f"未知的 Office 应用类别: {kind!r}")
         if engine not in _SUITES:
             raise ValueError(f"未知的引擎套件: {engine!r}")
-        cls._mark_kind_verified(kind, engine)
+        suite = (
+            _engine_suite_for_prog_id(_APP_CONFIG[kind].ms_prog_id)
+            if engine == "office"
+            else engine
+        )
+        if suite is not None:
+            cls._mark_kind_verified(kind, suite)
 
     def _select_availability(
         self, kind: str, probes: _KindProbes, engines: tuple[str, ...] | None
