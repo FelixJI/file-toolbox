@@ -520,14 +520,15 @@ def test_get_prog_id_auto_prefers_ms_office():
 def test_get_prog_id_auto_wps_only(monkeypatch):
     """auto 引擎:仅 wps 可用 → 返回 WPS ProgID。
 
-    覆盖 engine_manager.py 行 221-222。"仅 WPS 可用"按本 kind 的绑定判定:微软
-    ProgID 读不到微软服务器的绑定(未安装,或被 WPS 兼容模式接管)。
+    覆盖 engine_manager.py 行 221-222。"仅 WPS 可用"按本 kind 判定:微软 ProgID
+    读不到微软服务器的绑定(未安装,或被 WPS 兼容模式接管),且 WPS 在册。
     """
     from file_toolbox.common import office_session
 
-    em = EngineManager()
     monkeypatch.setattr(office_session, "prog_id_clsid", lambda prog_id: None, raising=False)
-    assert em._get_prog_id("word") == "KWPS.Application"
+    _registered_prog_ids(monkeypatch, {"kwps.application"})  # 不依赖本机是否装了 WPS
+
+    assert EngineManager()._get_prog_id("word") == "KWPS.Application"
 
 
 def test_get_prog_id_explicit_wps():
