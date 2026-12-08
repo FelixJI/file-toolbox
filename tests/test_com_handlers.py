@@ -417,6 +417,36 @@ def test_excel_batch_replace_coinit_failure_records_error(excel_handler, monkeyp
     assert any("no com" in e for e in result["errors"])
 
 
+@pytest.mark.parametrize(
+    ("handler_fixture", "suffix"),
+    [("word_handler", ".docx"), ("excel_handler", ".xlsx")],
+)
+def test_batch_replace_leaves_wps_bound_session_untouched(
+    handler_fixture, suffix, request, monkeypatch, tmp_path, wps_compat_mode
+):
+    """WPS 兼容模式接管 Word/Excel.Application 后,批量替换借用的是 WPS 会话。
+
+    该会话收尾不 Quit、会留给用户:不得改它的全局属性。旧实现无条件写
+    ScreenUpdating=False 且不恢复(靠 Quit 兜底),用户的 WPS 之后不再重绘。
+    """
+    handler = request.getfixturevalue(handler_fixture)
+    app = MagicMock()
+    app.Visible = True
+    app.ScreenUpdating = True
+    _stub_com_modules(monkeypatch, dispatch_returns=app)
+    # 入口前的取消预检查返回 False,进入文件循环后立刻取消:建会话后不处理任何文档
+    cancel_answers = iter([False, True])
+
+    result = handler.batch_replace(
+        [tmp_path / f"a{suffix}"], [], cancel_check=lambda: next(cancel_answers, True)
+    )
+
+    assert result["errors"] == []
+    assert app.ScreenUpdating is True, "借用的 WPS 会话不得关闭屏幕刷新"
+    assert app.Visible is True, "借用的 WPS 会话不得隐藏窗口"
+    app.Quit.assert_not_called()
+
+
 @pytest.fixture(params=["word", "excel"])
 def legacy_upgrade(request, monkeypatch):
     """Use real batch entry points and stand in for the Office document adapter."""

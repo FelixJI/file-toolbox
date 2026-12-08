@@ -98,6 +98,34 @@ def test_legacy_dispatch_success_records_kind_evidence(
         converter.close(strict=True)
 
 
+def test_legacy_doc_conversion_does_not_take_over_already_open_document(
+    monkeypatch, tmp_path, wps_compat_mode
+):
+    """旧格式转换经被 WPS 接管的 Word.Application 借用的是用户的会话。
+
+    目标文档已在其中打开时不得接管:否则会把它另存到临时路径,再不保存地关掉
+    用户正在编辑的文档。Excel 路径(open_batch_workbook)本就有同样的守卫。
+    """
+    from file_toolbox.core.batch_replace import file_converter
+
+    source = tmp_path / "synthetic.doc"
+    source.write_bytes(b"legacy input")
+    opened = MagicMock()
+    opened.FullName = str(source)  # 用户在 WPS 里开着的正是目标文档
+    app = MagicMock()
+    app.Documents.__iter__.return_value = iter([opened])
+    monkeypatch.setattr(file_converter, "init_office_app", lambda _pid: app)
+    converter = FileConverterService()
+
+    success, result, error = converter.convert_doc_to_docx(source)
+
+    assert success is False and result == source
+    assert "已在 Office 中打开" in error
+    app.Documents.Open.assert_not_called()
+    opened.Close.assert_not_called()
+    converter.close(strict=True)
+
+
 # ---------------------------------------------------------------------------
 # convert_doc_to_docx / convert_xls_to_xlsx:委托点
 # 用 mock 替换 _convert_legacy_format,验证 Spec 正确构造与透传。

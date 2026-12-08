@@ -1,8 +1,9 @@
 """文件格式转换服务:doc→docx、xls→xlsx,通过 Windows COM 调用 Office。
 
-每个转换在调用线程内独立初始化 COM 并创建一次性 Office 应用实例,
-用完即关 —— 不复用 batch_pdf 的 EngineManager 缓存实例,因为后者为
-共享/缓存设计,而 COM 应用绑定创建它的 STA 线程,跨线程复用会失效。
+每个转换在调用线程内独立初始化 COM 并建立 Office 应用会话,用完即释放——专属
+实例 Quit;ProgID 被 WPS 接管时按借用处理(不改全局属性、不 Quit、不接管已打开
+的目标文档)。不复用 batch_pdf 的 EngineManager 缓存实例,因为后者为共享/缓存
+设计,而 COM 应用绑定创建它的 STA 线程,跨线程复用会失效。
 """
 
 import os
@@ -13,7 +14,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from file_toolbox.common.office_session import ComSession, dispose_office_app, init_office_app
+from file_toolbox.common.office_session import (
+    ComSession,
+    dispose_office_app,
+    init_office_app,
+    open_office_document,
+)
 from file_toolbox.core.batch_replace.excel_workbook import open_batch_workbook
 from file_toolbox.core.office_capability import record_office_session_success
 
@@ -59,7 +65,8 @@ class FileConverterService:
     ) -> tuple[bool, Path, str]:  # pragma: no cover
         """doc→docx / xls→xlsx 的通用实现,由两个公开方法复用。
 
-        每次调用:本线程 CoInitialize → 新建一次性 Office 应用 → 转换 → 关闭 → CoUninitialize。
+        每次调用:本线程 CoInitialize → 建立 Office 应用会话 → 转换 → 关闭文档并
+        释放会话 → CoUninitialize。
         """
         if sys.platform != "win32":
             return False, src_path, "此功能仅支持 Windows 系统"
@@ -136,7 +143,8 @@ class FileConverterService:
             prog_id="Word.Application",
             new_suffix=".docx",
             file_format=16,  # docx
-            open_doc=lambda app, p: app.Documents.Open(p),
+            # 与 Excel 路径(open_batch_workbook)一致:借用的会话里目标文档已打开时不接管
+            open_doc=lambda app, p: open_office_document(app, "Documents", Path(p)),
             save_doc=lambda doc, p, fmt: doc.SaveAs2(p, FileFormat=fmt),
             error_label="doc→docx",
         )
