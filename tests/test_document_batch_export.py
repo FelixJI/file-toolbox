@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import re
+import threading
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -138,7 +139,12 @@ def test_plan_publishes_only_confirmed_items_and_report_is_exact(batch: SimpleNa
         assert (batch.out / PUBLISH_DIR / folder / name).read_bytes() == (
             batch.src / name
         ).read_bytes()
-    assert sorted(p.name for p in batch.out.iterdir()) == [PUBLISH_DIR, REPORTS_DIR]
+    # 目录内只有 publish/、reports/ 与导出目录级排他锁的固定 sidecar（不删除，不进 publish）。
+    assert sorted(p.name for p in batch.out.iterdir()) == [
+        export_module._EXPORT_LOCK_SIDECAR + ".lock",
+        PUBLISH_DIR,
+        REPORTS_DIR,
+    ]
     text = result.report.read_text("utf-8")
     assert str(batch.out) not in text and str(batch.src) not in text  # 无绝对路径
     assert "24 hours" not in text and "\\u0027" not in text and '\\"' not in text  # 无正文、无转义
@@ -446,7 +452,8 @@ def test_published_copy_deleted_then_same_plan_rerun_republishes(batch: SimpleNa
 
 
 @pytest.mark.parametrize(
-    "damage", ["empty", "garbage", "schema", "header", "truncated", "total", "metadata"]
+    "damage",
+    ["empty", "garbage", "schema", "header", "truncated", "total", "metadata", "fields", "roots"],
 )
 def test_damaged_previous_report_refuses(batch: SimpleNamespace, damage: str) -> None:
     plan = plan_export(
@@ -478,6 +485,12 @@ def test_damaged_previous_report_refuses(batch: SimpleNamespace, damage: str) ->
         "metadata": "\n".join(
             [rows[0], json.dumps({**json.loads(rows[1]), "manual_review": "approved"}), *rows[2:]]
         ),
+        "fields": "\n".join(  # 命名字段损坏（不是对象）同样拒绝核对
+            [rows[0], json.dumps({**json.loads(rows[1]), "fields": "合同编号=old"}), *rows[2:]]
+        ),
+        "roots": "\n".join(  # 报告头的来源根与条目对不上
+            [json.dumps({**json.loads(rows[0]), "root_ids": []}), *rows[1:]]
+        ),
     }[damage]
     result.report.write_text(broken, encoding="utf-8")
     with pytest.raises(ValueError, match="无法核对"):
@@ -486,6 +499,179 @@ def test_damaged_previous_report_refuses(batch: SimpleNamespace, damage: str) ->
     result.report.write_text(rows[0], encoding="utf-8")
     with pytest.raises(ValueError, match="无法核对"):
         execute_export(plan, batch.roots)
+
+
+def test_naming_field_change_refuses_to_reuse_report(
+    batch: SimpleNamespace, tmp_path: Path
+) -> None:
+    """命名规则里的人工字段（合同编号）从 old 改成 new 后，代表、文件与目标都没变：只有
+    指纹/目标/分组检查会沿用旧报告并静默丢掉最新字段。须拒绝并要求新批次目录。"""
+    source = SourceRef("r", "独立.txt")
+
+    def reviewed(contract: str) -> ReviewReport:
+        rules = NamingRules(manual={source: {"contract_id": contract}})
+        return ReviewSession().build(batch.roots, rules=rules)
+
+    old = reviewed("old")
+    first = execute_export(
+        plan_export(batch.roots, old, _decide(old, {"独立.txt"}), batch.config, batch.out),
+        batch.roots,
+    )
+    assert _entries(first)["独立.txt"]["fields"]["contract_id"] == {
+        "value": "old",
+        "source": "manual",
+        "conflict": False,
+    }
+    new = reviewed("new")
+    again = plan_export(batch.roots, new, _decide(new, {"独立.txt"}), batch.config, batch.out)
+    with pytest.raises(ValueError, match="命名字段或分类已变化：r:独立.txt 的 contract_id；"):
+        execute_export(again, batch.roots)
+    assert sorted(p.name for p in (batch.out / REPORTS_DIR).iterdir()) == [DEFAULT_REPORT_NAME]
+    fresh = execute_export(
+        plan_export(batch.roots, new, _decide(new, {"独立.txt"}), batch.config, tmp_path / "fresh"),
+        batch.roots,
+    )
+    assert _entries(fresh)["独立.txt"]["fields"]["contract_id"]["value"] == "new"
+
+
+def test_report_fallback_names_stay_unique_within_a_second(
+    batch: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """默认报告已存在且同一秒内连续补写两份：秒级时间戳的备用名会撞名，第二次在副本提交
+    后报错。备用名须继续排他尝试且不覆盖旧报告；长中文名也要受字节长度约束。"""
+    monkeypatch.setattr(export_module.time, "strftime", lambda *_: "20260101-000000")
+    decisions = _decide(batch.report, {"独立.txt"})
+    plan = plan_export(batch.roots, batch.report, decisions, batch.config, batch.out)
+    names = [execute_export(plan, batch.roots).report]
+    for _ in range(2):
+        (batch.out / PUBLISH_DIR / "未分类" / "独立.txt").unlink()
+        again = execute_export(plan, batch.roots)
+        assert again.count("published") == 1 and not again.report_reused
+        names.append(again.report)
+    assert names[0] is not None and names[1] is not None and names[2] is not None
+    assert [path.name for path in names] == [
+        "export.jsonl",
+        "export-20260101-000000.jsonl",
+        "export-20260101-000000-1.jsonl",
+    ]
+    assert sorted(p.name for p in (batch.out / REPORTS_DIR).iterdir()) == sorted(
+        path.name for path in names
+    )
+    long_name = "合" * 64 + ".jsonl"  # 198 字节：合法，但备用名后缀会超出上限
+    long_plan = plan_export(batch.roots, batch.report, decisions, batch.config, tmp_path / "long")
+    execute_export(long_plan, batch.roots, report_name=long_name)
+    (tmp_path / "long" / PUBLISH_DIR / "未分类" / "独立.txt").unlink()
+    fallback = execute_export(long_plan, batch.roots).report
+    assert fallback is not None and fallback.name != long_name
+    assert len(fallback.name.encode("utf-8")) <= export_module._REPORT_NAME_MAX_BYTES
+    assert (tmp_path / "long" / REPORTS_DIR / long_name).exists()
+
+
+def test_concurrent_exports_to_same_dir_are_serialized(batch: SimpleNamespace) -> None:
+    """两个执行器同时向同一目录导出不同选版（V1 与 V2）：目录级排他锁覆盖批次核对、提交
+    与报告落盘。后到者等锁后被批次检查拒绝，publish 只含一个版本、只有一份报告。"""
+    holding, release = threading.Event(), threading.Event()
+    results: dict[str, object] = {}
+
+    def run(version: str, gate: threading.Event | None) -> None:
+        def progress(current: int, _total: int, message: str) -> None:
+            if gate is not None and message.startswith("提交"):
+                gate.set()  # 持锁期间停在提交后、报告落盘前
+                assert release.wait(20)
+
+        decisions = _decide(batch.report, {version})
+        plan = plan_export(batch.roots, batch.report, decisions, batch.config, batch.out)
+        try:
+            results[version] = execute_export(plan, batch.roots, progress=progress)
+        except ValueError as error:
+            results[version] = error
+
+    first = threading.Thread(target=run, args=("合同_V1.txt", holding))
+    second = threading.Thread(target=run, args=("合同_V2.txt", None))
+    first.start()
+    assert holding.wait(20)
+    second.start()
+    second.join(1.0)
+    assert second.is_alive() and results == {}  # 第二个执行器在等锁，不得越过批次检查
+    release.set()
+    first.join(20)
+    second.join(20)
+    assert not first.is_alive() and not second.is_alive()
+    winner = [key for key, value in results.items() if isinstance(value, ExportResult)]
+    loser = [value for value in results.values() if isinstance(value, ValueError)]
+    assert winner == ["合同_V1.txt"] and len(loser) == 1 and "新批次目录" in str(loser[0])
+    assert cast(ExportResult, results["合同_V1.txt"]).count("published") == 1
+    published = sorted(p.name for p in (batch.out / PUBLISH_DIR).rglob("*") if p.is_file())
+    assert published == ["合同_V1.txt"]
+    assert [p.name for p in (batch.out / REPORTS_DIR).iterdir()] == [DEFAULT_REPORT_NAME]
+    assert sorted(p.name for p in batch.out.iterdir()) == [
+        export_module._EXPORT_LOCK_SIDECAR + ".lock",
+        PUBLISH_DIR,
+        REPORTS_DIR,
+    ]
+
+
+def test_lock_sidecar_link_is_refused(batch: SimpleNamespace) -> None:
+    """锁 sidecar 若是链接或非普通文件（两个进程可能各锁各的文件），拒绝而不是静默不加锁。"""
+    decisions = _decide(batch.report, {"独立.txt"})
+    plan = plan_export(batch.roots, batch.report, decisions, batch.config, batch.out)
+    batch.out.mkdir(parents=True)
+    sidecar = batch.out / (export_module._EXPORT_LOCK_SIDECAR + ".lock")
+    sidecar.mkdir()  # 非普通文件
+    with pytest.raises(ValueError, match="事务锁文件是链接或非普通文件"):
+        execute_export(plan, batch.roots)
+    sidecar.rmdir()
+    try:
+        sidecar.symlink_to(batch.out / "elsewhere.lock")
+    except OSError:
+        pytest.skip("当前系统不允许创建符号链接")
+    with pytest.raises(ValueError, match="事务锁文件是链接或非普通文件"):
+        execute_export(plan, batch.roots)
+    assert not (batch.out / PUBLISH_DIR / "未分类" / "独立.txt").exists()
+
+
+@pytest.mark.parametrize(
+    ("change", "label"),
+    [
+        ("default_category", "缺省分类"),
+        ("category_field", "分类字段"),
+        ("rule_version", "规则版本"),
+        ("root_ids", "来源根"),
+    ],
+)
+def test_header_binding_change_refuses_to_reuse_report(
+    batch: SimpleNamespace, change: str, label: str
+) -> None:
+    """报告头绑定的规则版本、来源根与分类配置是批次的一部分：与旧报告不同时不能沿用
+    （即使条目的选版、指纹与分组都没变），要求新批次目录；报告之间头部矛盾同样拒绝。"""
+    decisions = _decide(batch.report, {"独立.txt"})
+    first = execute_export(
+        plan_export(batch.roots, batch.report, decisions, batch.config, batch.out), batch.roots
+    )
+    assert first.report is not None and first.count("published") == 1
+    plan = plan_export(batch.roots, batch.report, decisions, batch.config, batch.out)
+    if change == "rule_version":
+        plan = replace(plan, binding=replace(plan.binding, rule_version="0"))
+    elif change == "root_ids":
+        plan = replace(plan, binding=replace(plan.binding, root_ids=("r", "q")))
+    else:
+        config = replace(batch.config, **{change: "kind" if change == "category_field" else "其他"})
+        plan = plan_export(batch.roots, batch.report, decisions, config, batch.out)
+    with pytest.raises(ValueError, match=f"已有导出报告的{label}与当前不同"):
+        execute_export(plan, batch.roots)
+    assert [p.name for p in (batch.out / REPORTS_DIR).iterdir()] == [DEFAULT_REPORT_NAME]
+    # 纯跳过重跑也不能挑一份头部与当前矛盾的旧报告来沿用。
+    if change == "rule_version":
+        rows = first.report.read_text("utf-8").splitlines()
+        (batch.out / REPORTS_DIR / "other.jsonl").write_text(
+            "\n".join([json.dumps({**json.loads(rows[0]), "rule_version": "0"}), *rows[1:]]),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="彼此不一致"):
+            execute_export(
+                plan_export(batch.roots, batch.report, decisions, batch.config, batch.out),
+                batch.roots,
+            )
 
 
 def test_failed_rerun_is_not_reported_as_reused(batch: SimpleNamespace, monkeypatch) -> None:
@@ -608,7 +794,22 @@ def test_category_and_report_name_validation() -> None:
     for bad in ("", "a.jsonl ", "a/b.jsonl", "a.txt", ".a.jsonl", "a\nb.jsonl"):
         with pytest.raises(ValueError):
             validate_report_name(bad)
+    # 长度按 UTF-8 字节算：超长或不可编码的名字在副本提交后才落盘失败会丢清单，须提前拒绝。
+    with pytest.raises(ValueError, match="不可编码"):
+        validate_report_name("bad\udcff.jsonl")
+    for bad in ("a" * 195 + ".jsonl", "合" * 65 + ".jsonl"):  # 201 字节
+        with pytest.raises(ValueError, match="报告名过长"):
+            validate_report_name(bad)
+    assert validate_report_name("a" * 194 + ".jsonl") == "a" * 194 + ".jsonl"  # 恰 200 字节
     assert validate_report_name("export.jsonl") == "export.jsonl"
+
+
+def test_overlong_report_name_is_rejected_before_any_commit(batch: SimpleNamespace) -> None:
+    decisions = _decide(batch.report, {"独立.txt"})
+    plan = plan_export(batch.roots, batch.report, decisions, batch.config, batch.out)
+    with pytest.raises(ValueError, match="报告名过长"):
+        execute_export(plan, batch.roots, report_name="合" * 70 + ".jsonl")
+    assert not (batch.out / PUBLISH_DIR).exists()  # 没有副本提交后才失败的问题
 
 
 @pytest.mark.parametrize(

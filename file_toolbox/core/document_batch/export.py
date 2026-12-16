@@ -11,15 +11,17 @@
 文件时跳过，内容不同则记为冲突且不覆盖。
 
 已有批次的判定不依赖报告名：``publish/`` 现有集合必须全部属于当前计划（含
-Windows 大小写不敏感），且 ``reports/`` 内任一报告的来源指纹、选版、人工分组与
-人工复核结论必须与当前计划一致；否则在提交任何文件前拒绝，要求独立的新批次位置，
+Windows 大小写不敏感），且 ``reports/`` 内任一报告的报告头（规则版本、来源根、分类配置）
+与每条的来源指纹、选版、命名字段、人工分组、人工复核结论必须与当前计划一致；否则在提交
+任何文件前拒绝，要求独立的新批次位置，
 不沿用遗漏最新结论的旧报告。同计划重跑只跳过并沿用能完整代表当前结果的已有报告（未取消、
 无未处理/失败条目；标注 ``report_reused``，不视为新结果），没有这样的清单才补写；取消后
 同计划可补完。扫描失败（来源根不可访问、枚举不全）不是常规排除：``plan_export`` 直接
 拒绝，不把不完整批次当成成功交付。报告是精确的 JSONL（不做表格转义，不写正文与
 绝对路径；不可编码的文件名字符按 JSON 转义），取消时也落盘已提交清单；CLI 的
 ``KeyboardInterrupt`` 与协作取消走同一收尾。暂存只删除自己创建的文件并 ``rmdir``，
-清理失败可追溯。
+清理失败可追溯。执行期间持有导出目录级排他锁（固定隐藏 sidecar，不删除），并发导出
+要么等锁后被批次检查拒绝，要么超时报错；报告名过长或不可编码在提交前拒绝。
 """
 
 from __future__ import annotations
@@ -34,10 +36,12 @@ import tempfile
 import time
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, cast
 
+from file_toolbox.common.store_lock import file_transaction_lock, lock_path_for
 from file_toolbox.core.rename_execution import rename_no_replace
 
 from .comparison import Comparison, EvidenceGroup
@@ -63,6 +67,12 @@ REPORTS_DIR = "reports"
 STAGING_PREFIX = ".ft-staging-"
 DEFAULT_REPORT_NAME = "export.jsonl"
 EXPORT_SCHEMA_VERSION = 1
+_REPORT_NAME_MAX_BYTES = 200
+_REPORT_NAME_ATTEMPTS = 1000
+# 导出目录级排他锁：固定隐藏 sidecar（store_lock 会在其后加 .lock），不进 publish、不删除。
+_EXPORT_LOCK_SIDECAR = ".file-toolbox-export"
+_EXPORT_LOCK_TIMEOUT_SECONDS = 10.0
+_EXPORT_LOCK_POLL_SECONDS = 0.25
 _MAX_CATEGORY = 64
 _MAX_ANCESTORS = 512
 ChainState = Literal["ok", "missing", "unsafe"]
@@ -574,7 +584,15 @@ def plan_export(
 
 
 def validate_report_name(name: str) -> str:
-    """报告名是 reports/ 内的单个 .jsonl 文件名；不自动编号，不覆盖。"""
+    """报告名是 reports/ 内的单个 .jsonl 文件名；同名已存在时改用带时间戳的备用名，
+    不覆盖。长度按 UTF-8 字节限制且必须可编码：超长或不可编码的名字在副本提交后
+    才落盘失败会丢清单，必须在执行前拒绝。"""
+    try:
+        size = len(name.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise ValueError("报告名含不可编码的字符") from None
+    if size > _REPORT_NAME_MAX_BYTES:
+        raise ValueError(f"报告名过长（UTF-8 编码不能超过 {_REPORT_NAME_MAX_BYTES} 字节）")
     if (
         not name
         or name != name.strip()
@@ -665,6 +683,10 @@ class _Previous:
     group_state: str = ""
     selected: bool = False
     members: tuple[SourceRef, ...] = ()
+    category: str | None = None
+    fields: tuple[tuple[str, str, str, bool], ...] = ()
+    """旧报告里的分类与命名字段（名、值、来源、是否冲突，按名排序）：命名规则或人工字段
+    变化时旧报告不再代表当前结果。"""
 
     @property
     def identity(self) -> tuple[object, ...]:
@@ -676,6 +698,8 @@ class _Previous:
             self.group_state,
             self.selected,
             frozenset(self.members),
+            self.category,
+            self.fields,
         )
 
 
@@ -686,6 +710,13 @@ def _member(text: object) -> SourceRef:
     if not separator or not root_id or not relative:
         raise ValueError("报告条目的分组成员无效")
     return SourceRef(root_id, relative)
+
+
+def _flag(record: Mapping[str, object]) -> bool:
+    flag = record.get("conflict")
+    if not isinstance(flag, bool):
+        raise ValueError("报告条目的命名字段或分类无效")
+    return flag
 
 
 def _load_reports(paths: Sequence[Path]) -> tuple[dict[SourceRef, _Previous], list[_Loaded]]:
@@ -709,12 +740,11 @@ def _load_reports(paths: Sequence[Path]) -> tuple[dict[SourceRef, _Previous], li
             if not raw or not isinstance(raw[0], dict) or raw[0].get("type") != "export_header":
                 raise ValueError("缺少导出报告头")
             first = raw[0]
-            if (
-                first.get("schema_version") != EXPORT_SCHEMA_VERSION
-                or not isinstance(first.get("report_name"), str)
-                or not isinstance(first.get("root_ids"), list)
+            if first.get("schema_version") != EXPORT_SCHEMA_VERSION or not isinstance(
+                first.get("report_name"), str
             ):
                 raise ValueError("导出报告头版本或字段无效")
+            header = _Header.parse(first)
             parsed: list[tuple[SourceRef, _Previous]] = []
             for row in raw[1:-1]:
                 if not isinstance(row, dict) or row.get("type") != "export_entry":
@@ -741,6 +771,18 @@ def _load_reports(paths: Sequence[Path]) -> tuple[dict[SourceRef, _Previous], li
                     or not isinstance(selected, bool)
                 ):
                     raise ValueError("报告条目的人工复核或分组无效")
+                raw_fields, category = row.get("fields", {}), row.get("category")
+                if not isinstance(raw_fields, dict) or not (
+                    category is None or isinstance(category, str)
+                ):
+                    raise ValueError("报告条目的命名字段或分类无效")
+                fields = []
+                for name, record in raw_fields.items():
+                    if not isinstance(record, dict):
+                        raise ValueError("报告条目的命名字段或分类无效")
+                    fields.append(
+                        (name, _string(record, "value"), _string(record, "source"), _flag(record))
+                    )
                 parsed.append(
                     (
                         SourceRef(str(source["root_id"]), str(source["relative_path"])),
@@ -762,6 +804,8 @@ def _load_reports(paths: Sequence[Path]) -> tuple[dict[SourceRef, _Previous], li
                                 _member(member)
                                 for member in _array(row.get("group_members", []), "group_members")
                             ),
+                            category,
+                            tuple(sorted(fields)),
                         ),
                     )
                 )
@@ -787,9 +831,16 @@ def _load_reports(paths: Sequence[Path]) -> tuple[dict[SourceRef, _Previous], li
                 )
             ):
                 raise ValueError("导出报告汇总与条目数目不符（可能已截断）")
+            # 报告头是批次的一部分：规则版本、来源根与分类配置跟其他报告或条目对不上就不能核对。
+            if loaded and loaded[-1].header != header:
+                raise ValueError(
+                    "已有导出报告彼此不一致（规则版本、来源根或分类配置不同），无法核对"
+                )
+            if not {source.root_id for source, _ in parsed} <= set(header.root_ids):
+                raise ValueError("导出报告头的来源根与条目不符")
             for source, entry in parsed:
                 accept(source, entry)
-            loaded.append(_Loaded(path, cast("bool", summary["cancelled"]), dict(parsed)))
+            loaded.append(_Loaded(path, cast("bool", summary["cancelled"]), dict(parsed), header))
     except (StopIteration, OSError, ValueError, KeyError, TypeError) as error:
         if str(error).startswith("已有导出报告彼此不一致"):
             raise
@@ -802,23 +853,122 @@ def _load_reports(paths: Sequence[Path]) -> tuple[dict[SourceRef, _Previous], li
 
 @dataclass(frozen=True)
 class _Loaded:
-    """一份已有报告：取消标记与全部条目，供挑选能完整代表当前结果的清单。"""
+    """一份已有报告：取消标记、全部条目与报告头，供挑选能完整代表当前结果的清单。"""
 
     path: Path
     cancelled: bool
     entries: dict[SourceRef, _Previous]
+    header: _Header
+
+
+@dataclass(frozen=True)
+class _Header:
+    """报告头里绑定规则与来源的字段：规则版本、来源根顺序与分类配置（含人工分类）。
+    任一与当前不同，旧报告就不是当前依据，不能沿用。"""
+
+    rule_version: str
+    root_ids: tuple[str, ...]
+    default_category: str | None
+    supplement_category: str | None
+    category_field: str | None
+    manual_categories: tuple[tuple[str, str, str], ...]
+
+    @classmethod
+    def parse(cls, header: Mapping[str, object]) -> _Header:
+        """逐字段校验类型；可选字段为 null 表示未设置。"""
+        texts: dict[str, str | None] = {
+            name: value
+            for name in (
+                "rule_version",
+                "default_category",
+                "supplement_category",
+                "category_field",
+            )
+            if (value := header.get(name)) is None or isinstance(value, str)
+        }
+        rule_version = texts.get("rule_version")
+        if len(texts) < 4 or rule_version is None:
+            raise ValueError("导出报告头版本或字段无效")
+        manual = []
+        for entry in _array(header.get("manual_categories", []), "manual_categories"):
+            item = _object(entry, {"root_id", "relative_path", "category"}, "人工分类")
+            manual.append(
+                (
+                    _string(item, "root_id"),
+                    _string(item, "relative_path"),
+                    _string(item, "category"),
+                )
+            )
+        roots = tuple(
+            _string({"root_id": root}, "root_id")
+            for root in _array(header.get("root_ids"), "root_ids")
+        )
+        return cls(
+            rule_version,
+            roots,
+            texts["default_category"],
+            texts["supplement_category"],
+            texts["category_field"],
+            tuple(sorted(manual)),
+        )
+
+    @classmethod
+    def current(cls, plan: ExportPlan, config: ExportConfig) -> _Header:
+        return cls(
+            plan.binding.rule_version,
+            tuple(plan.binding.root_ids),
+            config.default_category,
+            config.supplement_category,
+            config.category_field,
+            tuple(
+                sorted(
+                    (source.root_id, source.relative_path, category)
+                    for source, category in config.manual.items()
+                )
+            ),
+        )
+
+    def changes(self, now: _Header) -> list[str]:
+        """与当前头部不同的项的中文名，供拒绝信息使用。"""
+        labels = {
+            "rule_version": "规则版本",
+            "root_ids": "来源根",
+            "default_category": "缺省分类",
+            "supplement_category": "补充协议分类",
+            "category_field": "分类字段",
+            "manual_categories": "人工分类",
+        }
+        return [
+            label for name, label in labels.items() if getattr(self, name) != getattr(now, name)
+        ]
+
+
+def _check_headers(loaded: Sequence[_Loaded], plan: ExportPlan, config: ExportConfig) -> None:
+    """旧报告头的规则版本、来源根与分类配置须与当前一致：否则沿用会把与当前规则/配置矛盾的
+    报告当成同一批次，要求独立的新批次目录。"""
+    now = _Header.current(plan, config)
+    for report in loaded:
+        changed = report.header.changes(now)
+        if changed:
+            raise ValueError(
+                f"已有导出报告的{'、'.join(changed)}与当前不同；"
+                "沿用会与当前规则或配置矛盾，请使用独立的新批次目录"
+            )
 
 
 def _complete_report(
-    loaded: Sequence[_Loaded], items: Sequence[ExportItem], preferred: Path
+    loaded: Sequence[_Loaded],
+    items: Sequence[ExportItem],
+    preferred: Path,
+    header: _Header,
 ) -> Path | None:
-    """能完整代表当前结果的已有报告：未取消、来源集合一致且每个来源的状态与当前相符
-    （已提交条目在本次重跑为同哈希跳过）；请求的文件名优先，没有则返回 None。"""
+    """能完整代表当前结果的已有报告：未取消、报告头一致、来源集合一致且每个来源的状态
+    与当前相符（已提交条目在本次重跑为同哈希跳过）；请求的文件名优先，没有则返回 None。"""
     current = {item.source: item.status for item in items}
     ordered = [report for report in loaded if report.path == preferred]
     ordered += [report for report in loaded if report.path != preferred]
     for report in ordered:
-        if report.cancelled or set(report.entries) != set(current):
+        if report.cancelled or report.header != header or set(report.entries) != set(current):
             continue
         if all(
             report.entries[source].status in _COMMITTED
@@ -853,9 +1003,23 @@ def _describe_review(review: tuple[str, str, str] | None) -> str:
     )
 
 
+def _changed_fields(entry: _Previous, item: ExportItem) -> list[str]:
+    """旧报告与当前计划不同的命名字段名（值、来源规则或冲突标记任一不同）及分类；
+    只列字段名，不回显字段值。"""
+    old = {name: (value, origin, conflict) for name, value, origin, conflict in entry.fields}
+    now = {
+        name: (record.selected.value, record.selected.source, record.conflict)
+        for name, record in item.scan.fields.items()
+    }
+    changed = [name for name in sorted(set(old) | set(now)) if old.get(name) != now.get(name)]
+    if entry.category != item.category:
+        changed.append("分类")
+    return changed
+
+
 def _check_metadata(source: SourceRef, entry: _Previous, item: ExportItem) -> None:
-    """人工分组与复核结论是报告的一部分（含待定、补充协议与未选成员）：与旧报告不同
-    时沿用会遗漏最新结论，要求独立的新批次。"""
+    """人工分组、复核结论、分类与命名字段是报告的一部分（含待定、补充协议与未选成员）：
+    与旧报告不同时沿用会遗漏最新结论，要求独立的新批次。"""
     review = item.manual_review
     now = (review.signature, review.approval, review.validity) if review is not None else None
     if entry.review != now:
@@ -873,6 +1037,13 @@ def _check_metadata(source: SourceRef, entry: _Previous, item: ExportItem) -> No
             f"（{'已选' if entry.selected else '未选'}，{len(entry.members)} 个成员），"
             f"当前为 {item.group_state}（{'已选' if item.selected else '未选'}，"
             f"{len(item.members)} 个成员）；请使用独立的新批次目录"
+        )
+    changed = _changed_fields(entry, item)
+    if changed:
+        # 命名规则/人工字段变了：文件与目标可能不变，但旧报告的字段已不是当前依据。
+        raise ValueError(
+            f"命名字段或分类已变化：{_ref(source)} 的 {'、'.join(changed)}；"
+            "命名规则或人工字段已不是旧报告的依据，请使用独立的新批次目录"
         )
 
 
@@ -1167,6 +1338,14 @@ def _cleanup_staging(staging: Path, created: Sequence[Path]) -> list[str]:
     return errors
 
 
+def _fallback_report_path(path: Path, stamp: str, serial: int) -> Path:
+    """带时间戳（同秒再带序号）的备用报告名；限制 UTF-8 字节长度，长中文名也能落盘。"""
+    suffix = f"-{stamp}" + (f"-{serial}" if serial else "") + ".jsonl"
+    budget = _REPORT_NAME_MAX_BYTES - len(suffix.encode("utf-8"))
+    stem = path.stem.encode("utf-8")[:budget].decode("utf-8", "ignore")
+    return path.with_name(f"{stem}{suffix}")
+
+
 def _write_report(
     rows: Iterator[str],
     staging: Path,
@@ -1186,17 +1365,57 @@ def _write_report(
                 stream.write(row + "\n")
             stream.flush()
             os.fsync(stream.fileno())
-        try:
-            rename_no_replace(temp, path)
-            return path
-        except FileExistsError:
-            fallback = path.with_name(f"{path.stem}-{time.strftime('%Y%m%d-%H%M%S')}.jsonl")
-            rename_no_replace(temp, fallback)
-            return fallback
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        # 同秒内连续补写时秒级时间戳会撞名：继续按序号排他尝试，始终不覆盖旧报告。
+        for attempt in range(_REPORT_NAME_ATTEMPTS):
+            fallback = path if attempt == 0 else _fallback_report_path(path, stamp, attempt - 1)
+            try:
+                rename_no_replace(temp, fallback)
+                return fallback
+            except FileExistsError:
+                continue
+        raise FileExistsError(errno.EEXIST, "备用报告名已用尽", str(path))
     except BaseException:
         with contextlib.suppress(OSError):
             temp.unlink(missing_ok=True)
         raise
+
+
+@contextmanager
+def _export_lock(export_dir: Path, cancel_check: Callable[[], bool] | None) -> Iterator[None]:
+    """导出目录级跨进程排他锁，覆盖批次核对、文件提交与报告落盘：两个执行器不能都
+    通过旧报告/publish 检查后把不同选版混进同一批次。sidecar 若是链接或非普通文件则
+    拒绝（否则两个进程可能各锁各的文件）；等待期间仍响应取消，超时按拒绝处理。"""
+    target = export_dir / _EXPORT_LOCK_SIDECAR
+    sidecar = lock_path_for(target)
+    if os.path.lexists(sidecar):
+        info = sidecar.lstat()
+        if not stat.S_ISREG(info.st_mode) or _is_link(info):
+            raise ValueError("导出目录的事务锁文件是链接或非普通文件，拒绝导出")
+    deadline = time.monotonic() + _EXPORT_LOCK_TIMEOUT_SECONDS
+    stack = contextlib.ExitStack()
+    while True:
+        # 分片等待：每次最多等一小段就回来响应取消，总时长有界。
+        check_cancel(cancel_check)
+        remaining = deadline - time.monotonic()
+        try:
+            stack.enter_context(
+                file_transaction_lock(
+                    target, timeout=min(_EXPORT_LOCK_POLL_SECONDS, max(remaining, 0.0))
+                )
+            )
+            break
+        except TimeoutError:
+            if remaining <= 0:
+                raise ValueError(
+                    f"导出目录正被另一个导出使用（已等待 {int(_EXPORT_LOCK_TIMEOUT_SECONDS)} 秒）；"
+                    "请等待其完成、稍后重试或使用独立的新批次目录"
+                ) from None
+    try:
+        check_cancel(cancel_check)
+        yield
+    finally:
+        stack.close()
 
 
 def execute_export(
@@ -1237,109 +1456,121 @@ def execute_export(
     except OSError as error:
         raise ValueError(f"导出目录无法建立或经过链接（{_describe(error)}）") from error
     check_export_location(roots, export_dir)
-    publish_dir, reports_dir = export_dir / PUBLISH_DIR, export_dir / REPORTS_DIR
-    # 已有批次判定：旧报告须与当前选版一致（先给出最具体的变化说明），publish 现有集合
-    # 必须全部属于当前计划。
-    previous, loaded = _load_reports(_list_reports(reports_dir))
-    if previous:
-        _check_previous_batch(previous, plan)
-    _check_existing_batch(_walk_publish(publish_dir, cancel_check), plan)
-    report_path = reports_dir / report_name
-    outcomes = list(plan.items)
-    positions = {item.source: index for index, item in enumerate(outcomes)}
-    conflicts = plan.conflicts
-    staging = Path(tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=export_dir))
-    created: list[Path] = []
-    staged: dict[SourceRef, Path] = {}
-    cancelled = False
-    try:
+    # 持锁区间覆盖批次核对、文件提交与报告落盘：并发的另一个执行器要么等锁后被批次检查
+    # 拒绝，要么超时报错，不能把不同选版混进同一批次。
+    with _export_lock(export_dir, cancel_check):
+        publish_dir, reports_dir = export_dir / PUBLISH_DIR, export_dir / REPORTS_DIR
+        # 已有批次判定：报告头（规则版本、来源根、分类配置）与条目（选版、指纹、分组、
+        # 复核、命名字段）都须与当前一致；publish 现有集合必须全部属于当前计划。
+        previous, loaded = _load_reports(_list_reports(reports_dir))
+        if previous:
+            _check_headers(loaded, plan, config)
+            _check_previous_batch(previous, plan)
+        _check_existing_batch(_walk_publish(publish_dir, cancel_check), plan)
+        report_path = reports_dir / report_name
+        outcomes = list(plan.items)
+        positions = {item.source: index for index, item in enumerate(outcomes)}
+        conflicts = plan.conflicts
+        staging = Path(tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=export_dir))
+        created: list[Path] = []
+        staged: dict[SourceRef, Path] = {}
+        cancelled = False
         try:
-            # 阶段一：整批复核（含同组未选成员）、复制到暂存并读回校验。
-            for index, item in enumerate(candidates):
-                check_cancel(cancel_check)
-                outcome = _stage_item(item, plan, roots, staging, index, created, cancel_check)
-                outcomes[positions[item.source]] = outcome
-                if outcome.status != "failed":
-                    staged[item.source] = staging / f"{index:04d}.part"
-                tick(index + 1, len(candidates), f"复核并暂存 {item.source.relative_path}")
-            # 阶段二：只读检查目标；预览里的冲突只复查，不升级为写入。
-            reviewed = [*staged, *(item.source for item in conflicts)]
-            for index, source in enumerate(reviewed):
-                check_cancel(cancel_check)
-                item = outcomes[positions[source]]
-                state, digest, detail = _inspect_item(export_dir, item, cancel_check)
-                outcomes[positions[source]] = _resolve(item, state, digest, detail)
-                tick(index + 1, len(reviewed), f"检查目标 {source.relative_path}")
-            if previous:
-                _check_rerun(previous, [outcomes[positions[source]] for source in reviewed])
-            # 阶段三：提交新增项；同哈希跳过、冲突不覆盖。
-            commits = [
-                outcomes[positions[source]]
-                for source in staged
-                if outcomes[positions[source]].status == "publish"
-            ]
-            for index, item in enumerate(commits):
-                check_cancel(cancel_check)
-                outcome = _commit_item(export_dir, item, staged[item.source], cancel_check)
-                outcomes[positions[item.source]] = outcome
-                tick(index + 1, len(commits), f"提交 {item.source.relative_path}")
-        except (ScanCancelled, KeyboardInterrupt):
-            # CLI 的 Ctrl+C 与协作取消走同一收尾：保留已提交副本、清理暂存、落盘清单，
-            # 不留下无报告的半成品批次。
-            cancelled = True
-        if cancelled:
-            outcomes = [
-                replace(
-                    item, status="unprocessed", reason_code="cancelled", reason="已取消，未提交"
-                )
-                if item.status == "publish"
-                else item
-                for item in outcomes
-            ]
-        items = tuple(outcomes)
-        committed = sum(item.status == "published" for item in items)
-        report: Path | None = None
-        reused = False
-        # 只有纯跳过（无失败、无未处理、无取消）才算同一批次沿用旧报告；失败或变化的
-        # 重跑必须落盘本次结果，不能冒充“全部同哈希”。
-        pure_skip = bool(previous) and not any(
-            item.status in ("published", "failed", "unprocessed") for item in items
-        )
-        complete: Path | None = None
-        if cancelled and not committed:
-            pass
-        elif pure_skip and (complete := _complete_report(loaded, items, report_path)) is not None:
-            # 纯重跑：全部同哈希跳过或同样的冲突，沿用能完整代表本次结果的已有报告。
-            reused = True
-            report = complete
-            tick(len(candidates), len(candidates), "同一批次与已有报告一致，全部跳过")
-        else:
-            # 首次运行、补完、中途取消，或缺少完整清单的纯重跑：都落盘本次报告。
-            rows = _report_rows(
-                ExportResult(items, report_path, cancelled, False, (), config), plan, report_name
-            )
             try:
-                _ensure_real_dir_chain(export_dir, reports_dir, None)
-                report = _write_report(
-                    rows, staging, report_path, created, None if cancelled else cancel_check
-                )
+                # 阶段一：整批复核（含同组未选成员）、复制到暂存并读回校验。
+                for index, item in enumerate(candidates):
+                    check_cancel(cancel_check)
+                    outcome = _stage_item(item, plan, roots, staging, index, created, cancel_check)
+                    outcomes[positions[item.source]] = outcome
+                    if outcome.status != "failed":
+                        staged[item.source] = staging / f"{index:04d}.part"
+                    tick(index + 1, len(candidates), f"复核并暂存 {item.source.relative_path}")
+                # 阶段二：只读检查目标；预览里的冲突只复查，不升级为写入。
+                reviewed = [*staged, *(item.source for item in conflicts)]
+                for index, source in enumerate(reviewed):
+                    check_cancel(cancel_check)
+                    item = outcomes[positions[source]]
+                    state, digest, detail = _inspect_item(export_dir, item, cancel_check)
+                    outcomes[positions[source]] = _resolve(item, state, digest, detail)
+                    tick(index + 1, len(reviewed), f"检查目标 {source.relative_path}")
+                if previous:
+                    _check_rerun(previous, [outcomes[positions[source]] for source in reviewed])
+                # 阶段三：提交新增项；同哈希跳过、冲突不覆盖。
+                commits = [
+                    outcomes[positions[source]]
+                    for source in staged
+                    if outcomes[positions[source]].status == "publish"
+                ]
+                for index, item in enumerate(commits):
+                    check_cancel(cancel_check)
+                    outcome = _commit_item(export_dir, item, staged[item.source], cancel_check)
+                    outcomes[positions[item.source]] = outcome
+                    tick(index + 1, len(commits), f"提交 {item.source.relative_path}")
             except (ScanCancelled, KeyboardInterrupt):
-                # 报告写入阶段取消（含 CLI 键盘中断）：已提交的副本保留，清单不设取消
-                # 检查地写完。
+                # CLI 的 Ctrl+C 与协作取消走同一收尾：保留已提交副本、清理暂存、落盘清单，
+                # 不留下无报告的半成品批次。
                 cancelled = True
-                report = _write_report(
-                    _report_rows(
-                        ExportResult(items, report_path, True, False, (), config), plan, report_name
-                    ),
-                    staging,
-                    report_path,
-                    created,
-                    None,
+            if cancelled:
+                outcomes = [
+                    replace(
+                        item, status="unprocessed", reason_code="cancelled", reason="已取消，未提交"
+                    )
+                    if item.status == "publish"
+                    else item
+                    for item in outcomes
+                ]
+            items = tuple(outcomes)
+            committed = sum(item.status == "published" for item in items)
+            report: Path | None = None
+            reused = False
+            # 只有纯跳过（无失败、无未处理、无取消）才算同一批次沿用旧报告；失败或变化的
+            # 重跑必须落盘本次结果，不能冒充“全部同哈希”。
+            pure_skip = bool(previous) and not any(
+                item.status in ("published", "failed", "unprocessed") for item in items
+            )
+            complete: Path | None = None
+            header = _Header.current(plan, config)
+            if cancelled and not committed:
+                pass
+            elif (
+                pure_skip
+                and (complete := _complete_report(loaded, items, report_path, header)) is not None
+            ):
+                # 纯重跑：全部同哈希跳过或同样的冲突，沿用能完整代表本次结果的已有报告。
+                reused = True
+                report = complete
+                tick(len(candidates), len(candidates), "同一批次与已有报告一致，全部跳过")
+            else:
+                # 首次运行、补完、中途取消，或缺少完整清单的纯重跑：都落盘本次报告。
+                rows = _report_rows(
+                    ExportResult(items, report_path, cancelled, False, (), config),
+                    plan,
+                    report_name,
                 )
-            except OSError as error:
-                raise ValueError(
-                    f"导出报告写入失败，已提交 {committed} 个文件（{_describe(error)}）"
-                ) from error
-    finally:
-        cleanup_errors = _cleanup_staging(staging, created)
-    return ExportResult(items, report, cancelled, reused, tuple(cleanup_errors), config)
+                try:
+                    _ensure_real_dir_chain(export_dir, reports_dir, None)
+                    report = _write_report(
+                        rows, staging, report_path, created, None if cancelled else cancel_check
+                    )
+                except (ScanCancelled, KeyboardInterrupt):
+                    # 报告写入阶段取消（含 CLI 键盘中断）：已提交的副本保留，清单不设取消
+                    # 检查地写完。
+                    cancelled = True
+                    report = _write_report(
+                        _report_rows(
+                            ExportResult(items, report_path, True, False, (), config),
+                            plan,
+                            report_name,
+                        ),
+                        staging,
+                        report_path,
+                        created,
+                        None,
+                    )
+                except OSError as error:
+                    raise ValueError(
+                        f"导出报告写入失败，已提交 {committed} 个文件（{_describe(error)}）"
+                    ) from error
+        finally:
+            cleanup_errors = _cleanup_staging(staging, created)
+        return ExportResult(items, report, cancelled, reused, tuple(cleanup_errors), config)
