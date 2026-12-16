@@ -1,10 +1,12 @@
 """file-toolbox 命令行总入口。"""
 
 import logging
+import sys
 
 import typer
 
 from file_toolbox import __version__
+from file_toolbox.cli.document_batch_cmd import COMMAND_NAME, document_batch_app
 from file_toolbox.cli.excel_merge_cmd import excel_merge
 from file_toolbox.cli.invoice_cmd import invoice
 from file_toolbox.cli.markdown_cmd import markdown_convert
@@ -46,7 +48,7 @@ def gui() -> None:
         raise typer.Exit(1) from e
 
 
-# 注册 9 个命令(平铺,避免子 app 嵌套)
+# 共享工具登记对应的命令保持平铺；纯 CLI 工作流有独立命名空间。
 app.command(name="rename")(rename)
 app.command(name="mkdir")(mkdir)
 app.command(name="pdf")(pdf)
@@ -56,6 +58,7 @@ app.command(name="invoice")(invoice)
 app.command(name="excel-merge")(excel_merge)
 app.command(name="plan-schedule")(plan_schedule)
 app.command(name="markdown-convert")(markdown_convert)
+app.add_typer(document_batch_app, name=COMMAND_NAME)
 
 
 @app.callback()
@@ -81,6 +84,13 @@ def main() -> None:
     app() 的返回值(而非重新抛出),必须消费返回值,否则错误路径会以 0 退出;
     同时保留 except typer.Exit 兜底,兼容未来版本改为抛出的行为。
     """
+    args = sys.argv[1:]
+    if args[:1] == ["--"]:
+        args = args[1:]
+    if args[:1] == [COMMAND_NAME]:
+        # 这个入口连 cwd 下的应用日志也不能创建；Typer 原生处理参数错误。
+        app()
+        return
     configure_logging(mode="cli")
     logger = logging.getLogger(__name__)
     try:

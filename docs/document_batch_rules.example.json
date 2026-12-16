@@ -1,0 +1,21 @@
+{
+  "rules": [
+    {
+      "id": "tree",
+      "target": "relative_path",
+      "pattern": "^(?P<project>[^/]+)/(?P<line>[^/]+)/(?P<year>[0-9]{4})/"
+    },
+    {
+      "id": "version",
+      "target": "filename",
+      "pattern": "_(?P<version>V[0-9]+)\\.[^.]+$"
+    }
+  ],
+  "manual": [
+    {
+      "root_id": "demo-a",
+      "relative_path": "项目甲/6号线/2026/技术协议_V2.pdf",
+      "fields": {"version": "V3"}
+    }
+  ]
+}
