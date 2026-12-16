@@ -409,6 +409,14 @@ def test_conflict_never_overwrites_even_if_target_vanishes(batch: SimpleNamespac
     assert previewed.conflicts and not previewed.candidates
     result = execute_export(previewed, batch.roots)
     assert result.count("conflict") == 1 and target.read_text("utf-8") == " someone else's file "
+    target.write_text("a different conflict", encoding="utf-8")
+    changed = execute_export(previewed, batch.roots)
+    assert not changed.report_reused and changed.report != result.report
+    item = next(i for i in changed.items if i.status == "conflict")
+    assert _entries(changed)["合同_V1.txt"]["target_sha256"] == item.target_sha256
+    assert _entries(result)["合同_V1.txt"]["target_sha256"] != item.target_sha256
+    assert execute_export(previewed, batch.roots).report == changed.report
+    assert target.read_text("utf-8") == "a different conflict"
     # 预览后目标被删：仍按预览冲突处理，不升级为写入。
     target.unlink()
     again = execute_export(previewed, batch.roots)

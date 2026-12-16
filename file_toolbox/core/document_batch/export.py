@@ -726,6 +726,18 @@ def _flag(record: Mapping[str, object]) -> bool:
     return flag
 
 
+def _comparable_entry(row: dict[str, object]) -> dict[str, object]:
+    """首次提交和同内容重跑的操作不同，交付结果相同。其余字段（含冲突目标指纹）须一致。"""
+    if row["status"] in _COMMITTED:
+        row["status"] = "exists_same"
+        row.pop("reason_code", None)
+        row.pop("reason", None)
+    members = row.get("group_members")
+    if isinstance(members, list):
+        row["group_members"] = sorted(members)
+    return row
+
+
 def _load_reports(paths: Sequence[Path]) -> tuple[dict[SourceRef, _Previous], list[_Loaded]]:
     """合并 reports/ 内全部报告（已提交条目优先于未处理条目）并逐份保留取消标记：读不出来
     就拒绝，不把陈旧或损坏的报告当作新结果。人工分组与复核结论一并读出供批次核对。"""
@@ -753,9 +765,10 @@ def _load_reports(paths: Sequence[Path]) -> tuple[dict[SourceRef, _Previous], li
                 raise ValueError("导出报告头版本或字段无效")
             header = _Header.parse(first)
             parsed: list[tuple[SourceRef, _Previous]] = []
+            entries: dict[SourceRef, dict[str, object]] = {}
             for row in raw[1:-1]:
                 if not isinstance(row, dict) or row.get("type") != "export_entry":
-                    continue
+                    raise ValueError("报告条目类型无效")
                 source, target = row["source"], row["target"]
                 if not isinstance(source, dict) or not (target is None or isinstance(target, str)):
                     raise ValueError("报告条目缺少来源或目标")
@@ -790,9 +803,12 @@ def _load_reports(paths: Sequence[Path]) -> tuple[dict[SourceRef, _Previous], li
                     fields.append(
                         (name, _string(record, "value"), _string(record, "source"), _flag(record))
                     )
+                ref = SourceRef(str(source["root_id"]), str(source["relative_path"]))
+                if ref in entries:
+                    raise ValueError("报告中有重复来源")
                 parsed.append(
                     (
-                        SourceRef(str(source["root_id"]), str(source["relative_path"])),
+                        ref,
                         _Previous(
                             target,
                             sha,
@@ -816,6 +832,7 @@ def _load_reports(paths: Sequence[Path]) -> tuple[dict[SourceRef, _Previous], li
                         ),
                     )
                 )
+                entries[ref] = _comparable_entry(row)
             summary = raw[-1]
             # 截断的报告（只剩头、缺 summary 或数目不符）不能当成“没有报告”或完整报告。
             if (
@@ -847,7 +864,7 @@ def _load_reports(paths: Sequence[Path]) -> tuple[dict[SourceRef, _Previous], li
                 raise ValueError("导出报告头的来源根与条目不符")
             for source, entry in parsed:
                 accept(source, entry)
-            loaded.append(_Loaded(path, cast("bool", summary["cancelled"]), dict(parsed), header))
+            loaded.append(_Loaded(path, cast("bool", summary["cancelled"]), entries, header))
     except (StopIteration, OSError, ValueError, KeyError, TypeError) as error:
         if str(error).startswith("已有导出报告彼此不一致"):
             raise
@@ -864,7 +881,7 @@ class _Loaded:
 
     path: Path
     cancelled: bool
-    entries: dict[SourceRef, _Previous]
+    entries: dict[SourceRef, dict[str, object]]
     header: _Header
 
 
@@ -971,18 +988,11 @@ def _complete_report(
 ) -> Path | None:
     """能完整代表当前结果的已有报告：未取消、报告头一致、来源集合一致且每个来源的状态
     与当前相符（已提交条目在本次重跑为同哈希跳过）；请求的文件名优先，没有则返回 None。"""
-    current = {item.source: item.status for item in items}
+    current = {item.source: _comparable_entry(_entry(item)) for item in items}
     ordered = [report for report in loaded if report.path == preferred]
     ordered += [report for report in loaded if report.path != preferred]
     for report in ordered:
-        if report.cancelled or report.header != header or set(report.entries) != set(current):
-            continue
-        if all(
-            report.entries[source].status in _COMMITTED
-            if status == "exists_same"
-            else report.entries[source].status == status
-            for source, status in current.items()
-        ):
+        if not report.cancelled and report.header == header and report.entries == current:
             return report.path
     return None
 
