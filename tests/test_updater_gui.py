@@ -171,6 +171,10 @@ class TestUpdateWorker:
 
 
 class TestMainWindowIntegration:
+    @pytest.fixture(autouse=True)
+    def _isolate_workspace(self, monkeypatch, tmp_path):
+        monkeypatch.chdir(tmp_path)
+
     def test_available_check_updates_page_and_banner(self, app):
         win = MainWindow(FakeCoordinator(_available("8.0.0")))
         win.navigate_to("about")  # 关于页(懒构造,内嵌更新面板)
@@ -230,6 +234,7 @@ class TestMainWindowIntegration:
         """自动检查先于页面构造:任何最终状态(含 LATEST/FAILED)都可回放。"""
         win = MainWindow(FakeCoordinator(UpdateCheckResult(UpdateCheckStatus.LATEST)))
         win._on_update_checked(UpdateCheckResult(UpdateCheckStatus.LATEST))
+        assert win._about_tab is None and win._update_tab is None
 
         win.navigate_to("about")  # 懒构造关于页更新面板
 

@@ -5,10 +5,18 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from PySide6.QtCore import QByteArray, QEvent, QMetaObject, QObject, QRect, Qt, QThread, QTimer
-from PySide6.QtGui import QCloseEvent, QGuiApplication, QKeyEvent, QKeySequence, QResizeEvent
+from PySide6.QtGui import (
+    QCloseEvent,
+    QGuiApplication,
+    QKeyEvent,
+    QKeySequence,
+    QResizeEvent,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -37,6 +45,8 @@ from file_toolbox.common.tool_registry import (
     ToolSpec,
 )
 from file_toolbox.gui.freeze_watchdog import FreezeWatchdog
+from file_toolbox.gui.home_page import HomePage
+from file_toolbox.gui.home_preferences import HomePreferences
 from file_toolbox.gui.tab_factory import create_tab
 from file_toolbox.gui.task_lifecycle import TaskLifecycle
 from file_toolbox.gui.tool_navigation import ToolNavigation
@@ -99,8 +109,14 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("File Toolbox")
         self._specs = tuple(TOOL_SPECS if specs is None else specs)
         self._spec_by_id = {spec.tool_id: spec for spec in self._specs}
+        self._business_ids = {
+            spec.tool_id for spec in self._specs if spec.category is ToolCategory.BUSINESS
+        }
         self._page_containers: dict[str, QWidget] = {}
         self._current_tool_id: str | None = None
+        self._search_return_tool_id: str | None = None
+        self._home_preferences = HomePreferences()
+        self._home_preferences_writable = False
         self._navigating = False
         self._history = JsonHistoryStore()
         self._tab_error_message: str | None = None
@@ -173,6 +189,11 @@ class MainWindow(QMainWindow):
 
         self._update_worker.checked.connect(self._on_update_checked)
 
+        # 先完成原有的必需设置读取（几何、更新代理、对账），再读可选首页偏好。
+        # 全局 I/O 故障仍在原边界传播，不重复等待设置锁，也不绕过代理设置。
+        self._report_update_outcome()
+        self._load_home_preferences()
+
         if is_packaged_runtime():
             # 仅打包产物(Nuitka/Velopack)形态自动检查;开发态仍可从关于页手动检查。
             # 不能只看 sys.frozen:Nuitka standalone 不设置它,便携包曾因此
@@ -180,15 +201,10 @@ class MainWindow(QMainWindow):
             self._update_worker.start()
             QTimer.singleShot(0, self._trigger_check)
 
-        # 上次 apply 的跨启动对账(成功/未完成的准确结果,见 #128 AC5)。
-        self._report_update_outcome()
-
-        # 首屏仍只构造一页；登记顺序决定默认业务页，侧栏显示顺序独立。
-        default = next((s for s in self._specs if s.category is ToolCategory.BUSINESS), None)
-        if default is None and self._specs:
-            default = self._specs[0]
-        if default is not None:
-            self.navigate_to(default.tool_id)
+        self.navigate_to(None)
+        last = self._home_preferences.last_tool
+        if self._home_preferences.restore_last and last is not None:
+            self.navigate_to(last)  # 移除或构造失败时保留首页。
 
     def _build_workspace(self) -> None:
         central = QWidget()
@@ -197,6 +213,7 @@ class MainWindow(QMainWindow):
         layout.setSpacing(0)
         self._navigation = ToolNavigation(self._specs)
         self._navigation.tool_requested.connect(self._navigate_from_sidebar)
+        self._navigation.home_requested.connect(lambda: self._navigate_from_sidebar(None))
         layout.addWidget(self._navigation)
 
         workspace = QWidget()
@@ -240,6 +257,16 @@ class MainWindow(QMainWindow):
 
         self._stack = QStackedWidget()
         self._stack.setAccessibleName("工具工作区")
+        self._home = HomePage(self._specs, self._home_preferences)
+        self._home.tool_requested.connect(self.navigate_to)
+        self._home.favorite_requested.connect(self._toggle_favorite)
+        self._home.restore_requested.connect(self._set_restore_last)
+        self._stack.addWidget(self._home)
+        search = QShortcut(QKeySequence("Ctrl+K"), self)
+        search.activated.connect(self._open_search)
+        self._escape_home = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._escape_home.setEnabled(False)
+        self._escape_home.activated.connect(self._exit_search)
         body.addWidget(self._stack, stretch=1)
         layout.addWidget(workspace, stretch=1)
         self.setCentralWidget(central)
@@ -319,14 +346,77 @@ class MainWindow(QMainWindow):
         panel.cancel_requested.connect(self._on_download_cancel)
         return panel
 
-    def _navigate_from_sidebar(self, tool_id: str) -> None:
+    def _navigate_from_sidebar(self, tool_id: str | None) -> None:
         if self.navigate_to(tool_id):
             self._navigation.dismiss_on_narrow()
 
-    def navigate_to(self, tool_id: str) -> bool:
-        """按 ID 请求打开工具；失败时继续显示原页面和原历史目标，可原地重试。"""
+    def _open_search(self) -> None:
+        if self._close_requested or self._navigating:
+            return
+        previous = self._current_tool_id
+        if previous is not None and self.navigate_to(None):
+            self._search_return_tool_id = previous
+        self._home.focus_search()
+
+    def _exit_search(self) -> None:
+        self.navigate_to(self._search_return_tool_id)
+
+    def _load_home_preferences(self) -> None:
+        try:
+            self._home_preferences = HomePreferences.load(self._business_ids)
+        except OSError:
+            _logger.exception("读取首页偏好失败；本次会话不会覆盖原偏好")
+            self._home.show_preference_warning("无法读取首页偏好；本次更改不会保存或覆盖原设置。")
+        else:
+            self._home_preferences_writable = True
+            self._home.update_preferences(self._home_preferences)
+
+    def _update_home_preferences(self, preferences: HomePreferences) -> None:
+        if preferences == self._home_preferences:
+            return
+        self._home_preferences = preferences
+        self._home.update_preferences(preferences)
+        if not self._home_preferences_writable:
+            return  # 读取失败后只在内存中使用本会话偏好，不能写默认值覆盖旧记录。
+        try:
+            preferences.save()
+        except OSError:
+            _logger.exception("保存首页偏好失败")
+            self._home.show_preference_warning("无法保存首页偏好，本次更改仅在当前窗口生效。")
+        else:
+            self._home.show_preference_warning("")
+
+    def _toggle_favorite(self, tool_id: str) -> None:
+        if not self._close_requested and tool_id in self._business_ids:
+            self._update_home_preferences(self._home_preferences.toggle_favorite(tool_id))
+
+    def _set_restore_last(self, enabled: bool) -> None:
+        if not self._close_requested:
+            self._update_home_preferences(replace(self._home_preferences, restore_last=enabled))
+
+    def _clear_tab_error(self) -> None:
+        if self.statusBar().currentMessage() == self._tab_error_message:
+            self.statusBar().showMessage(self._status_before_tab_error)
+        self._tab_error_message = None
+
+    def navigate_to(self, tool_id: str | None) -> bool:
+        """统一导航入口：None 表示首页；工具打开失败时保留原页与原历史。"""
+        if self._close_requested or self._navigating:
+            return False
+        if tool_id is None:
+            self._current_tool_id = self._search_return_tool_id = None
+            self._stack.setCurrentWidget(self._home)
+            self._escape_home.setEnabled(True)
+            self._navigation.select_tool(None)
+            self._page_title.setText("首页")
+            self._page_description.setText("从收藏、最近使用或全部工具中打开工具。")
+            self._page_description.show()
+            self._sync_history_button()
+            self._clear_tab_error()
+            self._home.focus_search(clear=True)
+            return True
         spec = self._spec_by_id.get(tool_id)
-        if spec is None or self._close_requested or self._navigating:
+        if spec is None:
             return False
         self._navigating = True
         try:
@@ -342,15 +432,17 @@ class MainWindow(QMainWindow):
             if self._close_requested:
                 return False
             self._current_tool_id = tool_id
+            self._search_return_tool_id = None
+            self._escape_home.setEnabled(False)
             self._stack.setCurrentWidget(container)
             self._navigation.select_tool(tool_id)
             self._page_title.setText(spec.label)
             self._page_description.setText(spec.description)
             self._page_description.setVisible(bool(spec.description))
             self._sync_history_button()
-            if self.statusBar().currentMessage() == self._tab_error_message:
-                self.statusBar().showMessage(self._status_before_tab_error)
-            self._tab_error_message = None
+            self._clear_tab_error()
+            if tool_id in self._business_ids:
+                self._update_home_preferences(self._home_preferences.visited(tool_id))
             return True
         finally:
             self._navigating = False
@@ -792,6 +884,7 @@ class MainWindow(QMainWindow):
             super().closeEvent(event)
             return
         self._close_requested = True
+        self._escape_home.setEnabled(False)
         self._navigation.setEnabled(False)
         self._stack.setEnabled(False)  # 关闭期间不再启动新的业务写入。
         self._sync_history_button()

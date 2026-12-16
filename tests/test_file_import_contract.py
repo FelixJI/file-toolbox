@@ -313,6 +313,7 @@ def test_cancel_interrupts_rename_preflight_before_all_stats(tmp_path, monkeypat
 
 def test_scan_parent_and_finished_queue_block_update(isolated, tmp_path, monkeypatch):
     owner = MainWindow()
+    assert owner.navigate_to("rename")
     owner._on_update_checked(UpdateCheckResult(UpdateCheckStatus.AVAILABLE, "9.9.9"))
     page = owner._rename_tab
     source = tmp_path / "a.txt"
@@ -358,6 +359,7 @@ def test_main_close_suppresses_late_result_dialog_and_queued_scan(
     source = tmp_path / "queued.txt"
     source.write_text("synthetic")
     window = MainWindow()
+    assert window.navigate_to("rename")
     page = window._rename_tab
     window.show()
     entered, release = threading.Event(), threading.Event()

@@ -70,9 +70,9 @@ def test_all_registered_tools_open_from_grouped_sidebar(window, app):
         assert window._current_tool_id == spec.tool_id
         assert window._stack.currentWidget().widget() is getattr(window, spec.attr)
         assert window._history_key() == spec.history_key
-    assert window._stack.count() == 10 and window._about_tab is None
+    assert window._stack.count() == 11 and window._about_tab is None
     QTest.mouseClick(nav._about, Qt.MouseButton.LeftButton)
-    assert window._stack.count() == 11 and window._stack.currentWidget() is window._about_tab
+    assert window._stack.count() == 12 and window._stack.currentWidget() is window._about_tab
     assert nav._about.isChecked() and tree.selectedItems() == []
     assert not window.btn_history.isEnabled()
     assert window._update_tab.btn_check_update.isEnabled()
@@ -103,7 +103,8 @@ def test_30_tools_can_be_scrolled_and_opened_by_keyboard_and_mouse(app, monkeypa
     _show(win, app, 1100, 400)
     nav = win._navigation
     tree = nav._tree
-    assert win._current_tool_id == "sim_29"  # 默认按登记，侧栏显示按 group/order。
+    assert win._current_tool_id is None and not created
+    assert win.navigate_to("sim_29")  # 指定起点；侧栏显示仍按 group/order。
     assert tree.verticalScrollBar().maximum() > 0
     assert tree.accessibleName() == "工具分组"
 
@@ -127,7 +128,7 @@ def test_30_tools_can_be_scrolled_and_opened_by_keyboard_and_mouse(app, monkeypa
         QTest.keyClick(tree, Qt.Key.Key_Return)
         assert win._current_tool_id == f"sim_{n}" and item.isSelected()
     assert created == ["sim_29", *(f"sim_{i}" for i in range(29))]
-    assert win._stack.count() == 30 and tree.verticalScrollBar().value() > 0
+    assert win._stack.count() == 31 and tree.verticalScrollBar().value() > 0
 
     # 鼠标也能到达两端；滚动本身不应改变选中页或把底部入口滚出视野。
     tree.scrollToTop()
@@ -163,6 +164,7 @@ def test_narrow_manual_navigation_failure_can_retry_without_losing_focus_or_sele
     nav = window._navigation
     tree = nav._tree
     assert tree.isHidden()
+    assert window.navigate_to("rename")
     previous = window._stack.currentWidget()
     original = mw.create_tab
     calls = []
@@ -178,6 +180,8 @@ def test_narrow_manual_navigation_failure_can_retry_without_losing_focus_or_sele
     QTest.keyClick(nav._toggle, Qt.Key.Key_Space)
     assert tree.isVisible()
     QTest.keyClick(nav._toggle, Qt.Key.Key_Tab)
+    assert nav._home.hasFocus()
+    QTest.keyClick(nav._home, Qt.Key.Key_Tab)
     assert tree.hasFocus()
     QTest.keyClick(tree, Qt.Key.Key_Down)
     QTest.keyClick(tree, Qt.Key.Key_Return)
@@ -286,6 +290,7 @@ def test_escape_does_not_dismiss_embedded_dialog_or_block_real_popups(window, ap
 
 @pytest.mark.parametrize(("tool_id", "after_insert"), [("mkdir", False), ("about", True)])
 def test_stack_insertion_failure_does_not_commit_page(window, monkeypatch, tool_id, after_insert):
+    assert window.navigate_to("rename")
     stack = window._stack
     prior = stack.currentWidget()
     created = []
@@ -310,10 +315,10 @@ def test_stack_insertion_failure_does_not_commit_page(window, monkeypatch, tool_
     assert tool_id not in window._page_containers
     attr = window._spec_by_id[tool_id].attr
     assert getattr(window, attr) is None and window._update_tab is None
-    assert stack.count() == 1 and stack.currentWidget() is prior
+    assert stack.count() == 2 and stack.currentWidget() is prior
     assert window._navigation._items["rename"].isSelected() and window._history_key() == "rename"
     assert window.navigate_to(tool_id)
-    assert stack.count() == 2 and created[0] is not created[1] is getattr(window, attr)
+    assert stack.count() == 3 and created[0] is not created[1] is getattr(window, attr)
 
 
 def test_resize_threshold_respects_manual_choice_within_same_width_range(window, app):

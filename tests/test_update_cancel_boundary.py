@@ -376,6 +376,7 @@ def test_debounced_preview_waits_for_update_unlock(app, monkeypatch, tmp_path, d
     manager = Manager()
     service = coordinator(manager)
     window = MainWindow(service)
+    assert window.navigate_to("rename")
     page = window._rename_tab
     source = tmp_path / "synthetic.txt"
     source.write_text("fixture")

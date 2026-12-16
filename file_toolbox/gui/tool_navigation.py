@@ -30,6 +30,26 @@ from file_toolbox.common.tool_registry import ABOUT_TOOL_ID, NavigationGroup, To
 
 # 16×16 逻辑像素的线图标；各平台一致，并跟随系统文字及选中文本颜色。
 _ICONS = {
+    "home": (((1, 7), (8, 1), (15, 7)), ((3, 6), (3, 14), (13, 14), (13, 6))),
+    "search": (
+        ((5, 2), (9, 2), (12, 5), (12, 9), (9, 12), (5, 12), (2, 9), (2, 5), (5, 2)),
+        ((11, 11), (15, 15)),
+    ),
+    "star": (
+        (
+            (8, 1),
+            (10, 6),
+            (15, 6),
+            (11, 9),
+            (13, 14),
+            (8, 11),
+            (3, 14),
+            (5, 9),
+            (1, 6),
+            (6, 6),
+            (8, 1),
+        ),
+    ),
     "navigation": (((2, 3), (14, 3), (14, 13), (2, 13), (2, 3)), ((6, 3), (6, 13))),
     "rename": (((2, 11), (11, 2), (14, 5), (5, 14), (2, 14), (2, 11)), ((9, 4), (12, 7))),
     "folder": (((1, 4), (6, 4), (8, 6), (15, 6), (15, 13), (1, 13), (1, 4)),),
@@ -86,7 +106,7 @@ _ICONS = {
 }
 
 
-def _navigation_icon(name: str, palette: QPalette) -> QIcon:
+def tool_icon(name: str, palette: QPalette) -> QIcon:
     icon = QIcon()
     paths = _ICONS.get(name, _ICONS["document"])
     for scale in (1.0, 1.5, 2.0):
@@ -136,7 +156,7 @@ class _ToolTree(QTreeWidget):
         super().keyPressEvent(event)
 
 
-class _AboutButton(QPushButton):
+class _DestinationButton(QPushButton):
     def nextCheckState(self) -> None:
         # 不乐观切换选中态，只有主窗口确认后才调用 setChecked。
         pass
@@ -146,6 +166,7 @@ class ToolNavigation(QWidget):
     """可滚动分组和固定底部入口；不持有页面、历史或更新状态。"""
 
     tool_requested = Signal(str)
+    home_requested = Signal()
     _COMPACT_BELOW = 1020  # Qt 逻辑像素；950 宽度仍需给工作区留足空间。
 
     def __init__(self, specs: Sequence[ToolSpec]) -> None:
@@ -165,10 +186,20 @@ class ToolNavigation(QWidget):
         self._toggle.setObjectName("toggleToolNavigation")
         self._toggle.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._toggle.setMinimumSize(36, 34)
-        self._toggle.setIcon(_navigation_icon("navigation", self.palette()))
+        self._toggle.setIcon(tool_icon("navigation", self.palette()))
         header.addWidget(self._heading, stretch=1)
         header.addWidget(self._toggle)
         layout.addLayout(header)
+
+        self._home = _DestinationButton("首页")
+        self._home.setObjectName("homeNavigation")
+        self._home.setAccessibleName("首页")
+        self._home.setToolTip("首页 · 搜索 Ctrl+K")
+        self._home.setMinimumHeight(36)
+        self._home.setCheckable(True)
+        self._home.setIcon(tool_icon("home", self.palette()))
+        self._home.clicked.connect(self.home_requested.emit)
+        layout.addWidget(self._home)
 
         self._tree = _ToolTree()
         self._toggle.clicked.connect(lambda: self._set_expanded(self._tree.isHidden()))
@@ -198,7 +229,7 @@ class ToolNavigation(QWidget):
             heading.setData(0, Qt.ItemDataRole.AccessibleTextRole, group.value)
             for spec in members:
                 item = QTreeWidgetItem(heading, [spec.label])
-                item.setIcon(0, _navigation_icon(spec.icon_name, self.palette()))
+                item.setIcon(0, tool_icon(spec.icon_name, self.palette()))
                 item.setData(0, Qt.ItemDataRole.UserRole, spec.tool_id)
                 item.setData(0, Qt.ItemDataRole.AccessibleTextRole, spec.label)
                 item.setData(0, Qt.ItemDataRole.AccessibleDescriptionRole, spec.description)
@@ -209,7 +240,7 @@ class ToolNavigation(QWidget):
         self._rail_space = QWidget()
         layout.addWidget(self._rail_space, stretch=1)
 
-        self._about = _AboutButton("关于与更新")
+        self._about = _DestinationButton("关于与更新")
         self._about.setObjectName("aboutNavigation")
         self._about.setAccessibleName("关于与更新")
         self._about.setToolTip("关于与更新")
@@ -217,7 +248,7 @@ class ToolNavigation(QWidget):
         self._about.setCheckable(True)
         about = next((s for s in specs if s.tool_id == ABOUT_TOOL_ID), None)
         if about is not None:
-            self._about.setIcon(_navigation_icon(about.icon_name, self.palette()))
+            self._about.setIcon(tool_icon(about.icon_name, self.palette()))
         else:
             self._about.hide()
         self._about.clicked.connect(lambda: self.tool_requested.emit(ABOUT_TOOL_ID))
@@ -237,13 +268,17 @@ class ToolNavigation(QWidget):
             }
             QTreeWidget#toolTree::branch:!has-children:selected { background: palette(highlight); }
             QTreeWidget#toolTree::item:focus:!selected { border-color: palette(window-text); }
-            QPushButton#aboutNavigation {
-                background: palette(base); border: 1px solid palette(midlight); border-radius: 6px;
+            QPushButton#homeNavigation, QPushButton#aboutNavigation {
+                background: palette(base); border: 2px solid palette(midlight); border-radius: 6px;
             }
-            QPushButton#aboutNavigation:checked {
+            QPushButton#homeNavigation:checked, QPushButton#aboutNavigation:checked {
                 background: palette(highlight); color: palette(highlighted-text);
             }
-            QPushButton#aboutNavigation:hover, QPushButton#aboutNavigation:focus {
+            QPushButton#homeNavigation:hover, QPushButton#aboutNavigation:hover {
+                border-color: palette(mid);
+            }
+            QPushButton#homeNavigation:focus, QPushButton#aboutNavigation:focus,
+            QPushButton#homeNavigation:checked:focus, QPushButton#aboutNavigation:checked:focus {
                 border-color: palette(window-text);
             }
         """)
@@ -255,12 +290,13 @@ class ToolNavigation(QWidget):
         else:
             item.setExpanded(not item.isExpanded())
 
-    def select_tool(self, tool_id: str) -> None:
-        """仅在主窗口切换成功后调用；不发导航请求。"""
+    def select_tool(self, tool_id: str | None) -> None:
+        """仅在主窗口切换成功后调用；None 选中独立首页。"""
         tree = self._tree
         tree.clearSelection()
+        self._home.setChecked(tool_id is None)
         self._about.setChecked(tool_id == ABOUT_TOOL_ID)
-        item = self._items.get(tool_id)
+        item = self._items.get(tool_id) if tool_id is not None else None
         if item is not None:
             tree.setCurrentItem(item, 0, QItemSelectionModel.SelectionFlag.ClearAndSelect)
             tree.scrollToItem(item)
@@ -282,6 +318,7 @@ class ToolNavigation(QWidget):
         self._tree.setVisible(expanded)
         self._rail_space.setVisible(not expanded)
         self._heading.setVisible(expanded)
+        self._home.setText("首页" if expanded else "")
         self._about.setText("关于与更新" if expanded else "")
         self.setFixedWidth(204 if expanded else 54)
         action = "收起工具导航" if expanded else "展开工具导航"
