@@ -22,9 +22,34 @@ from PySide6.QtWidgets import QWidget
 
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.office_session import ComSession
+from file_toolbox.common.operation_errors import HistorySaveError
 
 
-class ReplacePreviewWorker(QThread, LoggableMixin):
+class _ReplaceWorker(QThread, LoggableMixin):
+    """共用取消检查点和收尾报告；已经投递结果后不得再发业务失败。"""
+
+    failed = Signal(str)
+    cleanup_warning = Signal(str)
+    _cancel = False
+    cancellation_observed = False
+
+    def cancel(self) -> None:
+        """正在进行的 COM 调用返回后，在下一个检查点停止。"""
+        self._cancel = True
+
+    def _cancel_check(self) -> bool:
+        self.cancellation_observed = self._cancel
+        return self._cancel
+
+    def _report_error(self, error: Exception, *, result_emitted: bool) -> None:
+        self.logger.exception("内容替换任务或资源释放异常")
+        if result_emitted:
+            self.cleanup_warning.emit(f"已返回的结果保留；COM 资源释放失败：{error}")
+        else:
+            self.failed.emit(str(error))
+
+
+class ReplacePreviewWorker(_ReplaceWorker):
     """预览(统计匹配,不改文件)后台线程。
 
     信号(跨线程安全投递回主线程):
@@ -33,7 +58,6 @@ class ReplacePreviewWorker(QThread, LoggableMixin):
     """
 
     preview_ok = Signal(object)
-    failed = Signal(str)
 
     def __init__(
         self,
@@ -46,29 +70,25 @@ class ReplacePreviewWorker(QThread, LoggableMixin):
         self._svc = svc
         self._files = list(files)
         self._operations = deepcopy(operations)
-        self._cancel = False
-
-    def cancel(self) -> None:
-        """请求取消；正在进行的 COM 调用返回后，在下一个检查点停止。"""
-        self._cancel = True
 
     def run(self) -> None:  # noqa: D401 (QThread 命名)
         """worker 入口(在后台线程执行)。"""
         # COM:win32com 要求使用它的线程先 CoInitialize(非 Windows/无 pywin32 时 no-op)
+        result_emitted = False
         try:
             with ComSession():
                 self.logger.info("替换预览 worker 开始 files=%d", len(self._files))
                 result = self._svc.preview_replace(
-                    self._files, self._operations, cancel_check=lambda: self._cancel
+                    self._files, self._operations, cancel_check=self._cancel_check
                 )
                 self.logger.info("替换预览 worker 完成 files=%d", len(self._files))
                 self.preview_ok.emit(result)
-        except Exception as e:
-            self.logger.exception("替换预览 worker 异常 files=%d", len(self._files))
-            self.failed.emit(str(e))
+                result_emitted = True
+        except Exception as error:
+            self._report_error(error, result_emitted=result_emitted)
 
 
-class ReplaceExecuteWorker(QThread, LoggableMixin):
+class ReplaceExecuteWorker(_ReplaceWorker):
     """执行替换(含备份/转换/写回)后台线程。
 
     信号(跨线程安全投递回主线程):
@@ -79,7 +99,7 @@ class ReplaceExecuteWorker(QThread, LoggableMixin):
 
     progress = Signal(int, int)
     execute_ok = Signal(int, int, list)
-    failed = Signal(str)
+    warning = Signal(str)
 
     def __init__(
         self,
@@ -94,28 +114,55 @@ class ReplaceExecuteWorker(QThread, LoggableMixin):
         self._files = list(files)
         self._operations = deepcopy(operations)
         self._keep_new_format = keep_new_format
-        self._cancel = False
+        self._processed = 0
+        self.cancellation_uncertain = False
+        self.all_inputs_written = False
 
-    def cancel(self) -> None:
-        """请求取消；正在进行的 COM 调用返回后，在下一个检查点停止。"""
-        self._cancel = True
+    def _progress(self, current: int, total: int) -> None:
+        self._processed = max(self._processed, current)
+        self.progress.emit(current, total)
+
+    def _resolve_cancellation(self, written: int) -> None:
+        if not self.cancellation_observed:
+            return
+        total = len(self._files)
+        if written > self._processed:
+            self._progress(written, total)  # 已保存的文件数是可证实的下界。
+        if self._processed >= total:
+            self.cancellation_observed = False
+        elif any(path.suffix.lower() not in (".txt", ".md") for path in self._files):
+            # Office 回调发生在文件开始前，且批次收尾的检查点会跳过满进度通知。
+            # 返回值不含未修改文件数，不能证明有文件因取消而未完成。
+            self.cancellation_observed = False
+            self.cancellation_uncertain = True
 
     def run(self) -> None:  # noqa: D401 (QThread 命名)
         """worker 入口(在后台线程执行)。"""
+        warning = ""
+        result_emitted = False
         try:
             with ComSession():
                 self.logger.info("替换执行 worker 开始 files=%d", len(self._files))
-                success, total, errors = self._svc.execute_replace(
-                    self._files,
-                    self._operations,
-                    keep_new_format=self._keep_new_format,
-                    progress_callback=lambda cur, tot: self.progress.emit(cur, tot),
-                    cancel_check=lambda: self._cancel,
-                )
+                try:
+                    success, total, errors = self._svc.execute_replace(
+                        self._files,
+                        self._operations,
+                        keep_new_format=self._keep_new_format,
+                        progress_callback=self._progress,
+                        cancel_check=self._cancel_check,
+                    )
+                except HistorySaveError as error:
+                    success, total, errors = error.result
+                    warning = str(error)
+                    self.logger.warning("已完成的替换保留；%s", warning)
                 self.logger.info(
                     "替换执行 worker 完成 files=%d success=%d", len(self._files), success
                 )
+                self.all_inputs_written = success > 0 and success == len(self._files)
+                self._resolve_cancellation(success)
                 self.execute_ok.emit(success, total, list(errors))
-        except Exception as e:
-            self.logger.exception("替换执行 worker 异常 files=%d", len(self._files))
-            self.failed.emit(str(e))
+                result_emitted = True
+                if warning:
+                    self.warning.emit(warning)
+        except Exception as error:
+            self._report_error(error, result_emitted=result_emitted)

@@ -156,7 +156,7 @@ class PlanScheduleTab(QWidget):
         worker.finished_ok.connect(self._on_generate_ok)
         worker.failed.connect(self._on_generate_failed)
         worker.finished.connect(self._on_worker_finished)
-        self._task.track(worker)  # 持有引用防 GC;在 start 前登记
+        self._task.track(worker, "生成计划排布")
         self.ui.btn_generate.setEnabled(False)
         self.ui.lbl_status.setText("生成中…")
         worker.start()
@@ -164,6 +164,7 @@ class PlanScheduleTab(QWidget):
     def _on_progress(self, current: int, total: int, msg: str) -> None:
         if not self._task.accepts(self.sender()):
             return
+        self._task.report_progress(self.sender(), current, total, msg)
         self.ui.lbl_status.setText(self._controller.format_progress(current, total, msg))
 
     def _on_generate_ok(self, result: ScheduleResult) -> None:
@@ -171,6 +172,14 @@ class PlanScheduleTab(QWidget):
             return
         self._populate_table(result)
         summary = self._controller.summarize(result)
+        self._task.report_result(
+            self.sender(),
+            summary,
+            success=result.success,
+            partial=bool(result.invalid),
+        )
+        if result.warning_message:
+            self._task.report_warning(self.sender(), result.warning_message)
         self.ui.lbl_status.setText(summary)
         if result.success:
             assert result.output is not None
@@ -183,6 +192,7 @@ class PlanScheduleTab(QWidget):
     def _on_generate_failed(self, msg: str) -> None:
         if not self._task.accepts(self.sender()):
             return
+        self._task.report_result(self.sender(), msg, success=False)
         self.ui.lbl_status.setText("生成失败")
         if not self._task.close_pending:
             QMessageBox.critical(self, "生成失败", msg)

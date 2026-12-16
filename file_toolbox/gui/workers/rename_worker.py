@@ -29,9 +29,14 @@ class RenamePreviewWorker(QThread):
         self.files = list(files)
         self.operations = deepcopy(operations)
         self.metadata = dict(metadata)
+        self.cancellation_observed = False
 
     def cancel(self) -> None:
         self.requestInterruption()
+
+    def _cancel_check(self) -> bool:
+        self.cancellation_observed = self.isInterruptionRequested()
+        return self.cancellation_observed
 
     def run(self) -> None:
         try:
@@ -39,12 +44,10 @@ class RenamePreviewWorker(QThread):
             if not valid:
                 self.failed.emit(message)
                 return
-            plan = self.svc.plan_operations(
-                self.files, self.operations, self.isInterruptionRequested
-            )
+            plan = self.svc.plan_operations(self.files, self.operations, self._cancel_check)
             rows: list[tuple[list[str], None]] = []
             for path, entry in plan.items():
-                if self.isInterruptionRequested():
+                if self._cancel_check():
                     return
                 cached = self.metadata.get(path)
                 if cached is None:
@@ -64,7 +67,7 @@ class RenamePreviewWorker(QThread):
                         None,
                     )
                 )
-            if not self.isInterruptionRequested():
+            if not self._cancel_check():
                 self.preview_ok.emit(plan, rows)
         except Exception as exc:
             self.failed.emit(str(exc))

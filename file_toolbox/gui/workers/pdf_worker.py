@@ -29,6 +29,7 @@ from PySide6.QtWidgets import QWidget
 
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.office_session import ComSession
+from file_toolbox.common.operation_errors import HistorySaveError
 from file_toolbox.common.paths import DataRootPolicy, current_data_root_policy, use_data_root_policy
 
 
@@ -51,6 +52,7 @@ class PdfGenerateWorker(QThread, LoggableMixin):
     progress = Signal(int, int, str)
     finished_ok = Signal(list)
     failed = Signal(str)
+    warning = Signal(str)
     cleanup_warning = Signal(str)
 
     def __init__(
@@ -65,6 +67,7 @@ class PdfGenerateWorker(QThread, LoggableMixin):
         self._files = list(files)
         self._config = config
         self._cancel = False
+        self.cancellation_observed = False
         # 在构造线程(GUI 线程)捕获数据根 policy 快照,run() 内重入(F8)
         self._data_root_policy: DataRootPolicy = current_data_root_policy()
 
@@ -73,7 +76,32 @@ class PdfGenerateWorker(QThread, LoggableMixin):
         self._cancel = True
 
     def _cancel_check(self) -> bool:
+        self.cancellation_observed = self._cancel
         return self._cancel
+
+    def _progress(self, current: int, total: int, message: str) -> None:
+        # 核心回调的末尾“完成”表示批次退出，不表示每个文件都处理过。
+        if not self.cancellation_observed:
+            self.progress.emit(current, total, message)
+
+    def _generate(self) -> None:
+        warning = ""
+        try:
+            results = self._svc.batch_generate(
+                self._files,
+                self._config,
+                progress_callback=self._progress,
+                cancel_check=self._cancel_check,
+            )
+        except HistorySaveError as error:
+            results = error.result
+            warning = str(error)
+            self.logger.warning("PDF 输出已保留；%s", warning)
+        if self.cancellation_observed:
+            self.progress.emit(len(results), len(self._files), "已停止处理后续文件")
+        self.finished_ok.emit(results)
+        if warning:
+            self.warning.emit(warning)
 
     def run(self) -> None:  # noqa: D401 (QThread 命名)
         """结果先投递；同线程严格清理之后才真正 finished。"""
@@ -82,14 +110,8 @@ class PdfGenerateWorker(QThread, LoggableMixin):
             with ComSession(), use_data_root_policy(self._data_root_policy):
                 try:
                     self.logger.info("PDF 生成 worker 开始 files=%d", len(self._files))
-                    results = self._svc.batch_generate(
-                        self._files,
-                        self._config,
-                        progress_callback=lambda c, t, m: self.progress.emit(c, t, m),
-                        cancel_check=self._cancel_check,
-                    )
+                    self._generate()
                     outcome_emitted = True
-                    self.finished_ok.emit(results)
                 except Exception as error:
                     self.logger.exception("PDF 生成 worker 异常 files=%d", len(self._files))
                     outcome_emitted = True

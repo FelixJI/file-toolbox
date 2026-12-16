@@ -47,12 +47,14 @@ class InvoiceParseWorker(QThread, LoggableMixin):
         self._files = list(files)
         self._dedupe_strategy = dedupe_strategy
         self._cancel = False
+        self.cancellation_observed = False
 
     def cancel(self) -> None:
         """请求取消(下一个文件前生效)。"""
         self._cancel = True
 
     def _cancel_check(self) -> bool:
+        self.cancellation_observed = self._cancel
         return self._cancel
 
     def run(self) -> None:  # noqa: D401 (QThread 命名)

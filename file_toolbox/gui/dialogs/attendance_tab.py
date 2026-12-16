@@ -52,7 +52,7 @@ from file_toolbox.core.attendance.form_state import (
 from file_toolbox.core.office_capability import format_statuses, tool_capability_statuses
 from file_toolbox.gui.dialogs.attendance_models import EmployeePreviewModel, GroupPreviewModel
 from file_toolbox.gui.generated.ui_attendance_dialog import Ui_AttendanceDialog
-from file_toolbox.gui.task_lifecycle import TaskLifecycle
+from file_toolbox.gui.task_lifecycle import TaskLifecycle, cancellation_observed
 
 _MAPPING_DETAIL_ROLE = "detail"
 _MAPPING_SUMMARY_ROLE = "summary"
@@ -872,7 +872,7 @@ class AttendanceTab(QWidget):
         )
         worker.failed.connect(self._on_failed)
         worker.finished.connect(self._on_worker_finished)
-        self._task.track(worker)
+        self._task.track(worker, "考勤预览" if mode == "preview" else "生成考勤结果")
         self._active_request = request
         self._set_busy(True, "正在预览并校验…" if mode == "preview" else "正在生成结果…")
         worker.start()
@@ -922,6 +922,7 @@ class AttendanceTab(QWidget):
             self._next_status = "配置已变化，请重新预览"
             self.ui.lbl_status.setText(self._next_status)
             self.ui.lbl_preview.setText("配置已变化，请重新预览")
+            self._task.report_result(self.sender(), self._next_status, success=False)
             return
         self._preview_request = request
         self._show_preview(result, request.plan)
@@ -934,6 +935,11 @@ class AttendanceTab(QWidget):
         # 状态文案即时反馈;_set_busy(False)/启动按钮恢复延后到真实 finished
         self._next_status = status
         self._preview_can_generate = result.can_generate
+        self._task.report_result(
+            self.sender(),
+            f"{status}。{self.ui.lbl_preview.text()}",
+            success=result.can_generate,
+        )
         self.ui.lbl_status.setText(status)
         self.ui.config_tabs.setCurrentWidget(self.ui.tab_preview)
 
@@ -997,6 +1003,15 @@ class AttendanceTab(QWidget):
         self._preview_can_generate = False
         self._next_status = "生成完成"
         self.ui.lbl_status.setText("生成完成")
+        self._task.report_result(
+            self.sender(),
+            f"已另存结果：{result.output_path}\n员工 {result.employee_count} 人，{result.day_count} 天。",
+        )
+        warnings = list(result.warnings)
+        if result.anomalies:
+            warnings.append(f"原始数据异常 {len(result.anomalies)} 条，详见结果。")
+        if warnings:
+            self._task.report_warning(self.sender(), "；".join(warnings))
         warning_text = ""
         if result.warnings:
             warning_text = "\n\n注意：" + "；".join(result.warnings)
@@ -1023,8 +1038,10 @@ class AttendanceTab(QWidget):
             return
         self._preview_request = None
         self._preview_can_generate = False
-        self._next_status = "操作失败"
-        self.ui.lbl_status.setText("操作失败")
+        cancelled = cancellation_observed(self.sender())
+        self._task.report_result(self.sender(), message, success=False, cancelled=cancelled)
+        self._next_status = "已取消" if cancelled else "操作失败"
+        self.ui.lbl_status.setText(self._next_status)
         self.ui.btn_generate.setEnabled(False)
         self.ui.btn_apply_adjustments.setEnabled(
             self._state.split_by_group

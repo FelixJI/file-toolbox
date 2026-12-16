@@ -6,8 +6,8 @@ UI 布局由 generated/ui_invoice_dialog.py 的 Ui_InvoiceDialog(setupUi) 构建
 """
 
 import logging
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
 
 from PySide6.QtCore import QThread
 from PySide6.QtGui import QCloseEvent, QColor
@@ -21,7 +21,7 @@ from file_toolbox.gui.batch_mixin import FileImportMixin
 from file_toolbox.gui.controllers.invoice_controller import InvoiceController
 from file_toolbox.gui.file_models import table_model
 from file_toolbox.gui.generated.ui_invoice_dialog import Ui_InvoiceDialog
-from file_toolbox.gui.task_lifecycle import TaskLifecycle
+from file_toolbox.gui.task_lifecycle import TaskLifecycle, cancellation_observed
 from file_toolbox.gui.workers.invoice_worker import InvoiceParseWorker
 
 _DUP_COLOR = QColor(255, 242, 204)  # 浅黄(重复)
@@ -30,6 +30,12 @@ _INVOICE_EXTS = (".zip", ".xml", ".ofd", ".pdf")
 # 上次导出目录的 settings key:输出框留空时默认复用,避免每次落到程序目录
 _LAST_OUTDIR_KEY = "invoice/last_output_dir"
 _logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class _ParseBatch:
+    file_count: int
+    dedupe_strategy: str
 
 
 class InvoiceTab(QWidget, FileImportMixin):
@@ -46,6 +52,9 @@ class InvoiceTab(QWidget, FileImportMixin):
         self._svc = InvoiceService(history_store=self._history)
         self._controller = InvoiceController()
         self._result: ParseResult | None = None
+        self._result_batch: _ParseBatch | None = None
+        self._active_parse: _ParseBatch | None = None
+        self._parsed_files = 0
         self._files: list[Path] = []
         self._init_import(self._files, self.ui.list_files, resolved=True, check_files=True)
         self._scan_cancel = QPushButton("取消扫描", self)
@@ -112,6 +121,7 @@ class InvoiceTab(QWidget, FileImportMixin):
         self._invalidate_import()
         table_model(self.ui.table).replace_rows([])
         self._result = None
+        self._result_batch = None
         self.ui.btn_export.setEnabled(False)
         self.ui.lbl_status.setText("就绪")
 
@@ -135,14 +145,16 @@ class InvoiceTab(QWidget, FileImportMixin):
         # (或正在延迟关闭)时一律拒绝,不以 isRunning() 为准
         if self._task.busy:
             return
-        strategy = self._dedupe_strategy()
-        worker = InvoiceParseWorker(self._svc, list(self._files), strategy, parent=self)
+        files = list(self._files)
+        batch = self._active_parse = _ParseBatch(len(files), self._dedupe_strategy())
+        self._parsed_files = 0
+        worker = InvoiceParseWorker(self._svc, files, batch.dedupe_strategy, parent=self)
         worker.progress.connect(self._on_parse_progress)
         worker.finished_ok.connect(self._on_parse_ok)
         worker.failed.connect(self._on_parse_failed)
         worker.finished.connect(self._on_worker_finished)
         self._business_generation = self._import_generation
-        self._task.track(worker)  # 持有引用防 GC;在 start 前登记
+        self._task.track(worker, "解析发票")
         # 解析期间禁用相关按钮
         self.ui.btn_parse.setEnabled(False)
         self.ui.btn_export.setEnabled(False)
@@ -150,28 +162,39 @@ class InvoiceTab(QWidget, FileImportMixin):
         worker.start()
 
     def _on_parse_progress(self, current: int, total: int) -> None:
+        self._task.report_progress(self.sender(), current, total, "解析文件")
         if not self._accept_business_result():
             return
+        self._parsed_files = current
         self.ui.lbl_status.setText(f"解析中… {current}/{total}")
 
-    def _on_parse_ok(self, result: Any) -> None:
-        """结果槽:只渲染结果;引用释放与启动按钮恢复等真实 finished。"""
+    def _on_parse_ok(self, result: ParseResult) -> None:
+        """结果与解析批次一同冻结；导出不能读取后续选择或去重设置。"""
+        if not self._task.accepts(self.sender()):
+            return
+        dup = sum(1 for i in result.invoices if i.is_duplicate)
+        summary = self._controller.format_status(
+            len(result.invoices), dup, len(result.duplicates), len(result.failed)
+        )
+        cancelled = cancellation_observed(self.sender())
+        self._task.report_result(
+            self.sender(),
+            summary,
+            success=bool(result.invoices),
+            partial=bool(result.failed),
+            cancelled=cancelled,
+        )
         if not self._accept_business_result():
             return
+        batch = self._active_parse or _ParseBatch(len(self._files), self._dedupe_strategy())
+        self._result_batch = replace(batch, file_count=self._parsed_files) if cancelled else batch
         self._result = result
         self._populate_table()
-        self.ui.btn_export.setEnabled(bool(self._result.invoices))
-        dup = sum(1 for i in self._result.invoices if i.is_duplicate)
-        self.ui.lbl_status.setText(
-            self._controller.format_status(
-                len(self._result.invoices),
-                dup,
-                len(self._result.duplicates),
-                len(self._result.failed),
-            )
-        )
+        self.ui.btn_export.setEnabled(bool(result.invoices))
+        self.ui.lbl_status.setText(f"已取消；{summary}" if cancelled else summary)
 
     def _on_parse_failed(self, msg: str) -> None:
+        self._task.report_result(self.sender(), msg, success=False)
         if not self._accept_business_result():
             return
         # 解析失败:按已有结果重置 btn_export(若曾解析成功则保留可导出状态)
@@ -184,6 +207,7 @@ class InvoiceTab(QWidget, FileImportMixin):
         """真实 finished 后释放线程并恢复启动按钮;延迟关闭由 TaskLifecycle 续接。"""
         if not self._task.finish(self.sender()):
             return
+        self._active_parse = None
         self.ui.btn_parse.setEnabled(True)
 
         self._resume_import()
@@ -245,7 +269,8 @@ class InvoiceTab(QWidget, FileImportMixin):
         return Path(".")
 
     def _export(self) -> None:
-        if not self._result or not self._result.invoices:
+        result, batch = self._result, self._result_batch
+        if not result or not result.invoices or batch is None:
             QMessageBox.warning(self, "提示", "无数据可导出")
             return
         outdir_path = self._resolve_outdir()
@@ -255,13 +280,13 @@ class InvoiceTab(QWidget, FileImportMixin):
         json_path = base.with_suffix(".json")
         try:
             written = self._svc.export(
-                self._result,
+                result,
                 xlsx_path,
                 fmt=self._format(),
                 json_path=json_path,
-                dedupe_strategy=self._dedupe_strategy(),
-                file_count=len(self._files),
-                invoice_count=len(self._result.invoices),
+                dedupe_strategy=batch.dedupe_strategy,
+                file_count=batch.file_count,
+                invoice_count=len(result.invoices),
             )
         except Exception as e:  # noqa: BLE001
             _logger.exception("发票导出失败 output_dir=%s format=%s", outdir_path, self._format())

@@ -60,17 +60,30 @@ class FileScanWorker(QThread):
         self.metadata = metadata
         self.deduplicate = True
         self.cancel_requested = False
+        self.cancellation_observed = False
+        self.scanned_count = 0
+        self.error_count = 0
+        self.last_error = ""
 
     def cancel(self) -> None:
         self.cancel_requested = True
         self.requestInterruption()
+
+    def _stopping(self) -> bool:
+        self.cancellation_observed = self.isInterruptionRequested()
+        return self.cancellation_observed
+
+    def _report_error(self, message: str) -> None:
+        self.error_count += 1
+        self.last_error = message
+        self.failed.emit(self.generation, message)
 
     def run(self) -> None:
         pending: list[ScannedFile] = []
         try:
             seen = set()
             for path in self.existing if self.deduplicate else ():
-                if self.isInterruptionRequested():
+                if self._stopping():
                     return
                 seen.add(path.resolve() if self.resolved else path)
             candidates = (
@@ -79,7 +92,7 @@ class FileScanWorker(QThread):
                 else iter(self.paths)
             )
             for path in candidates:
-                if self.isInterruptionRequested():
+                if self._stopping():
                     break
                 if not self.supported(path):
                     continue
@@ -96,20 +109,21 @@ class FileScanWorker(QThread):
                         continue
                     item = ScannedFile.from_stat(path, info) if info else ScannedFile(path)
                     if item.error:
-                        self.failed.emit(self.generation, f"{path}: {item.error}")
+                        self._report_error(f"{path}: {item.error}")
                 except OSError as exc:
-                    self.failed.emit(self.generation, f"{path}: {exc}")
+                    self._report_error(f"{path}: {exc}")
                     if self.check_files or self.folder:
                         continue
                     item = ScannedFile(path, error=str(exc))
-                if self.isInterruptionRequested():
+                if self._stopping():
                     break
                 seen.add(key)
+                self.scanned_count += 1
                 pending.append(item)
                 if len(pending) == 64:
                     self.batch.emit(self.generation, pending)
                     pending = []
-            if pending and not self.isInterruptionRequested():
+            if pending and not self._stopping():
                 self.batch.emit(self.generation, pending)
         except Exception as exc:
-            self.failed.emit(self.generation, str(exc))
+            self._report_error(str(exc))

@@ -756,12 +756,13 @@ def test_on_cancel_calls_worker_cancel_and_sets_label(dlg):
 
 
 def test_on_cancel_noop_when_no_worker(dlg):
-    """无 worker → 不抛,label 仍更新。"""
+    """迟到的取消点击不能把已完成的结果覆盖成“正在取消”。"""
     dlg.worker = None
+    dlg.ui.label_progress.setText("完成: 成功 3, 失败 0")
 
-    dlg._on_cancel()  # 不应抛
+    dlg._on_cancel()
 
-    assert dlg.ui.label_progress.text() == "正在取消..."
+    assert dlg.ui.label_progress.text() == "完成: 成功 3, 失败 0"
 
 
 # ---------- 结果渲染:results 行数超过表行数(覆盖 384 break) ----------

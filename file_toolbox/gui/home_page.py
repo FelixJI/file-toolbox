@@ -213,6 +213,7 @@ class HomePage(QWidget):
     tool_requested = Signal(str)
     favorite_requested = Signal(str)
     restore_requested = Signal(bool)
+    tasks_requested = Signal()
 
     def __init__(self, specs: Sequence[ToolSpec], preferences: HomePreferences) -> None:
         super().__init__()
@@ -259,6 +260,19 @@ class HomePage(QWidget):
         options.setSpacing(8)
         options.addLayout(bar)
         options.addWidget(self.restore)
+        self._running_tasks = QWidget()
+        self._running_tasks.hide()
+        running = QHBoxLayout(self._running_tasks)
+        running.setContentsMargins(0, 0, 0, 0)
+        self._running_summary = _label("")
+        self._running_summary.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        running.addWidget(self._running_summary, 1)
+        self.btn_tasks = _OpenButton("查看任务中心")
+        self.btn_tasks.clicked.connect(self.tasks_requested.emit)
+        running.addWidget(self.btn_tasks)
+        options.addWidget(self._running_tasks)
         self._preference_warning = _label("")
         self._preference_warning.hide()
         options.addWidget(self._preference_warning)
@@ -326,6 +340,16 @@ class HomePage(QWidget):
         self.search.setFocus(Qt.FocusReason.ShortcutFocusReason)
         self.search.selectAll()
         self.scroll_area.verticalScrollBar().setValue(0)
+
+    def show_running_tasks(self, names: list[str]) -> None:
+        if names:
+            summary = "、".join(names[:3])
+            if len(names) > 3:
+                summary += "等"
+            self._running_summary.setText(f"运行中 {len(names)} 项：{summary}")
+        elif self.btn_tasks.hasFocus():
+            self.search.setFocus()
+        self._running_tasks.setVisible(bool(names))
 
     def show_preference_warning(self, message: str) -> None:
         self._preference_warning.setText(message)

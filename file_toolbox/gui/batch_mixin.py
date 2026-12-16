@@ -165,7 +165,7 @@ class FileImportMixin:
         worker.batch.connect(self._on_import_batch)
         worker.failed.connect(self._on_import_error)
         worker.finished.connect(self._on_import_finished)
-        self._task.track(worker)
+        self._task.track(worker, "扫描导入文件", cancel_action=self._cancel_import)
         self._import_busy(True)
         worker.start()
         return True
@@ -181,6 +181,7 @@ class FileImportMixin:
         self._import_changed = True
         self._file_metadata.update({item.path: item for item in batch})
         self._file_model.append_paths([item.path for item in batch])
+        self._task.report_progress(sender, 0, 0, f"列表中已有 {len(self._import_files)} 个文件")
         self._import_updated(batch)
 
     def _on_import_error(self, generation: int, message: str) -> None:
@@ -194,22 +195,35 @@ class FileImportMixin:
         logging.getLogger(type(self).__module__).warning("文件扫描失败: %s", message)
         self._import_status(f"扫描失败: {message}")
 
+    def _report_scan_result(self, sender: QObject | None, worker: FileScanWorker) -> None:
+        summary = f"扫描发现 {worker.scanned_count} 个文件。"
+        if worker.error_count:
+            summary += f"错误 {worker.error_count} 项：{worker.last_error}"
+        self._task.report_result(
+            sender,
+            summary,
+            success=not worker.error_count or worker.scanned_count > 0,
+            partial=bool(worker.error_count),
+            cancelled=worker.cancellation_observed,
+        )
+
     def _on_import_finished(self) -> None:
         worker = self._task.worker
         if not isinstance(worker, FileScanWorker):
             return
+        sender = cast(QObject, self).sender()
         cancelled = worker.cancel_requested
         current = worker.generation == self._import_generation
-        if not self._task.finish(cast(QObject, self).sender()):
+        self._report_scan_result(sender, worker)
+        if not self._task.finish(sender):
             return
         self._import_busy(False)
         if self._task.closing:
             self._discard_import_queue()
             return
-        if cancelled:
+        if cancelled and current:
             self._import_cancelled()
-            if current:
-                self._discard_import_queue()
+            self._discard_import_queue()
         if not self._resume_import():
             if current and not cancelled:
                 self._after_import()
@@ -235,14 +249,18 @@ class FileImportMixin:
         while self._import_pending:
             self._import_pending.popleft().deleteLater()
 
+    def _cancel_active(self) -> bool:
+        if isinstance(self._task.worker, FileScanWorker):
+            return self._cancel_import()
+        return self._task.cancel()
+
     def _cancel_import(self) -> bool:
-        # 只取消扫描：业务取消仍须接收实际完成成果，且不丢其排队导入。
-        if not isinstance(self._task.worker, FileScanWorker):
+        # 仅第一次成功请求才废弃当前扫描的队列；之后追加的请求归新一批。
+        if not isinstance(self._task.worker, FileScanWorker) or not self._task.cancel():
             return False
         self._import_generation += 1
         self._discard_import_queue()
         self._import_changed = False
-        self._task.cancel()
         self._import_cancelled()
         return True
 
@@ -281,9 +299,14 @@ class BatchDialogMixin(FileImportMixin):
     # PDFGeneratorDialog 的模块级类属性);未提供时由 _init_batch_dialog 兜底,
     # 否则 closeEvent 清理会抛 AttributeError(旧版 FileRenamerDialog 即如此)。
     logger: logging.Logger
-    # worker 可能是任意 QThread 子类(如 PdfGenerateWorker),运行期可为 None。
-    # 声明类级类型,避免 mypy 从 self.worker = None 推断出过于窄的 None 类型。
-    worker: QThread | None
+
+    @property
+    def worker(self) -> QThread | None:
+        return self._task.worker
+
+    @worker.setter
+    def worker(self, value: QThread | None) -> None:
+        self._task.worker = value
 
     @property
     def selected_files(self) -> list[Path]:
@@ -307,7 +330,6 @@ class BatchDialogMixin(FileImportMixin):
         if not hasattr(self, "_task"):
             self._task = TaskLifecycle(cast(QWidget, self))
         self._init_import(self.selected_files, metadata=True)
-        self.worker = None
         # 本 mixin 总是被混入 QDialog(本身是 QObject)。用 cast 如实表达
         # "运行期 self 即为 QWidget"这一契约,以满足 Qt API 的类型要求。
         self._signal_manager = SignalManager(cast(QObject, self))
@@ -416,6 +438,7 @@ class BatchDialogMixin(FileImportMixin):
         ui = getattr(self, "ui", None)
         if ui is not None:
             ui.btn_cancel.setVisible(busy)
+            ui.btn_cancel.setEnabled(busy)
 
     def _clear_files(
         self,
@@ -452,9 +475,7 @@ class BatchDialogMixin(FileImportMixin):
         worker = self.worker
         if worker is None or not worker.isRunning():
             return
-        cancel = getattr(worker, "cancel", None)
-        if callable(cancel):
-            cancel()
+        self._task.cancel()
 
     def _set_ui_enabled(self, enabled: bool) -> None:
         """设置UI启用状态（子类可覆盖）"""
