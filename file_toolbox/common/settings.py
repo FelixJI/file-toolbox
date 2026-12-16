@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -65,4 +66,19 @@ def set(key: str, value: Any) -> None:  # noqa: A001 (shadows builtin, 项目惯
     with file_transaction_lock(_settings_path()):
         data = _load()
         data[key] = value
+        _save(data)
+
+
+def update_many(changes: Mapping[str, Callable[[object], object]]) -> None:
+    """一次事务内原子更新多个相关 key(设置页保存入口)。
+
+    每个 key 的可调用对象在事务锁内接收该 key 的当前值(缺失为 None)并返回新值,
+    用于只改嵌套对象的一部分:其他 key 以及等待锁期间别的实例写入的值(如新产生
+    的最近工具/收藏)都保留。任一可调用对象抛出异常(如校验失败)或写入失败时
+    整体不落盘,旧文件原样保留。
+    """
+    with file_transaction_lock(_settings_path()):
+        data = _load()
+        for key, change in changes.items():
+            data[key] = change(data.get(key))
         _save(data)

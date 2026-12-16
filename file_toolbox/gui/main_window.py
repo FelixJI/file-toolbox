@@ -81,12 +81,15 @@ if TYPE_CHECKING:
     from file_toolbox.gui.dialogs.rename_tab import FileRenamerDialog
     from file_toolbox.gui.dialogs.replace_tab import ContentReplaceDialog
     from file_toolbox.gui.dialogs.update_tab import UpdateTab
+    from file_toolbox.gui.settings_page import SettingsPage
     from file_toolbox.gui.task_center import TaskCenter
 
 _logger = logging.getLogger(__name__)
 
 # 窗口几何持久化 key(settings.json):base64(saveGeometry)。
 _GEOMETRY_KEY = "window/geometry"
+# 设置页的导航 ID:不在登记表中,不参与历史、收藏或启动恢复。
+_SETTINGS_ID = "settings"
 
 
 def _construct_page(spec: ToolSpec) -> QWidget:
@@ -142,6 +145,7 @@ class MainWindow(QMainWindow):
         self._markdown_tab: MarkdownConvertTab | None = None
         self._update_tab: UpdateTab | None = None
         self._about_tab: AboutTab | None = None
+        self._settings_page: SettingsPage | None = None
         # 登记驱动的实例槽:每个登记属性先置 None(含 fixture/新增工具),业务
         # 检查/关闭收尾按登记遍历时,未构造页面不会因缺属性抛 AttributeError;
         # 已知属性保留上方静态类型声明。
@@ -224,6 +228,7 @@ class MainWindow(QMainWindow):
         self._navigation.tool_requested.connect(self._navigate_from_sidebar)
         self._navigation.home_requested.connect(lambda: self._navigate_from_sidebar(None))
         self._navigation.tasks_requested.connect(self._open_tasks_from_sidebar)
+        self._navigation.settings_requested.connect(self._open_settings_from_sidebar)
         layout.addWidget(self._navigation)
 
         workspace = QWidget()
@@ -369,6 +374,10 @@ class MainWindow(QMainWindow):
         if self.navigate_to(tool_id):
             self._navigation.dismiss_on_narrow()
 
+    def _open_settings_from_sidebar(self) -> None:
+        if self.navigate_to(_SETTINGS_ID):
+            self._navigation.dismiss_on_narrow()
+
     def _on_session_task(self, snapshot: TaskSnapshot) -> None:
         previous = self._session_tasks.get(snapshot.sequence)
         self._session_tasks[snapshot.sequence] = snapshot
@@ -406,6 +415,7 @@ class MainWindow(QMainWindow):
         select_recent = self._stack.currentWidget() is not center and not return_from_search
         if select_recent:
             self._tasks_return_tool_id = self._current_tool_id
+        self._leave_settings()
         self._current_tool_id = self._search_return_tool_id = None
         self._search_return_to_tasks = False
         self._stack.setCurrentWidget(center)
@@ -458,8 +468,7 @@ class MainWindow(QMainWindow):
     def _update_home_preferences(self, preferences: HomePreferences) -> None:
         if preferences == self._home_preferences:
             return
-        self._home_preferences = preferences
-        self._home.update_preferences(preferences)
+        self._apply_home_preferences(preferences)
         if not self._home_preferences_writable:
             return  # 读取失败后只在内存中使用本会话偏好，不能写默认值覆盖旧记录。
         try:
@@ -469,6 +478,19 @@ class MainWindow(QMainWindow):
             self._home.show_preference_warning("无法保存首页偏好，本次更改仅在当前窗口生效。")
         else:
             self._home.show_preference_warning("")
+
+    def _apply_home_preferences(self, preferences: HomePreferences) -> None:
+        """只同步内存、首页与设置页（不落盘）；设置页保存后用它避免重复写一次。"""
+        if preferences == self._home_preferences:
+            return
+        restore_changed = preferences.restore_last != self._home_preferences.restore_last
+        self._home_preferences = preferences
+        self._home.update_preferences(preferences)
+        if restore_changed and self._settings_page is not None:
+            self._settings_page.display_preferences(preferences.restore_last)
+
+    def _apply_restore_preference(self, enabled: bool) -> None:
+        self._apply_home_preferences(replace(self._home_preferences, restore_last=enabled))
 
     def _toggle_favorite(self, tool_id: str) -> None:
         if not self._close_requested and tool_id in self._business_ids:
@@ -488,6 +510,7 @@ class MainWindow(QMainWindow):
         if self._close_requested or self._navigating:
             return False
         if tool_id is None:
+            self._leave_settings()
             self._current_tool_id = self._search_return_tool_id = None
             self._search_return_to_tasks = False
             self._stack.setCurrentWidget(self._home)
@@ -502,6 +525,8 @@ class MainWindow(QMainWindow):
             return True
         spec = self._spec_by_id.get(tool_id)
         if spec is None:
+            if tool_id == _SETTINGS_ID:
+                return self._open_settings()
             return False
         self._navigating = True
         try:
@@ -526,6 +551,7 @@ class MainWindow(QMainWindow):
                 self._schedule_close_retry()
 
     def _show_tool_page(self, spec: ToolSpec, container: QWidget) -> None:
+        self._leave_settings()
         self._current_tool_id = spec.tool_id
         self._search_return_tool_id = None
         self._search_return_to_tasks = False
@@ -537,6 +563,58 @@ class MainWindow(QMainWindow):
         self._page_description.setVisible(bool(spec.description))
         self._sync_history_button()
         self._clear_tab_error()
+
+    def _leave_settings(self) -> None:
+        """离开设置页成功时调用：在途连接测试取消，过时结果不再回显。"""
+        if self._settings_page is not None and self._current_tool_id == _SETTINGS_ID:
+            self._settings_page.leave()
+
+    def _open_settings(self) -> bool:
+        """设置页不是业务工具：懒构造、不记历史、不参与启动恢复，打开时也不发请求。"""
+        if self._settings_page is None:
+            self._navigating = True
+            try:
+                page = self._create_settings_page()
+            except Exception as error:
+                _logger.exception("设置页加载失败")
+                if self.statusBar().currentMessage() != self._tab_error_message:
+                    self._status_before_tab_error = self.statusBar().currentMessage()
+                self._tab_error_message = (
+                    f"无法打开“设置”（{type(error).__name__}），请再次选择重试"
+                )
+                self.statusBar().showMessage(self._tab_error_message)
+                return False
+            finally:
+                self._navigating = False
+                if self._close_requested:
+                    self._schedule_close_retry()
+            if self._close_requested:
+                return False
+            self._settings_page = page
+        page = self._settings_page
+        assert page is not None
+        self._current_tool_id = _SETTINGS_ID
+        self._search_return_tool_id = None
+        self._search_return_to_tasks = False
+        self._escape_home.setEnabled(False)
+        self._stack.setCurrentWidget(page)
+        self._navigation.select_settings()
+        self._page_title.setText("设置")
+        self._page_description.setText("启动偏好、环境信息与文档 AI 服务配置；保存后重新启动生效。")
+        self._page_description.show()
+        self._sync_history_button()
+        self._clear_tab_error()
+        return True
+
+    def _create_settings_page(self) -> SettingsPage:
+        from file_toolbox.gui.settings_page import SettingsPage
+
+        page = SettingsPage()
+        page.about_requested.connect(self._open_update_page)
+        page.preferences_changed.connect(self._apply_restore_preference)
+        page.display_preferences(self._home_preferences.restore_last)
+        self._stack.addWidget(page)
+        return page
 
     def _open_pdf_output_in_sort(self) -> None:
         source = self._pdf_tab
@@ -1044,7 +1122,14 @@ class MainWindow(QMainWindow):
                 self._cancelling_download = request
             managed.add(self._update_worker)
             waiting = True
-        for worker in (*self._running_business_workers(), self._update_worker):
+        settings_worker = (
+            self._settings_page.begin_close() if self._settings_page is not None else None
+        )
+        for worker in (
+            *self._running_business_workers(),
+            self._update_worker,
+            *([settings_worker] if settings_worker is not None else []),
+        ):
             if worker in managed or worker in self._closing_workers or not worker.isRunning():
                 continue
             worker.finished.connect(self._on_closing_worker_finished)

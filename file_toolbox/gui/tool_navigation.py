@@ -107,6 +107,42 @@ _ICONS = {
         ((8, 8), (8, 11.5)),
         ((8, 5), (8, 5.2)),
     ),
+    "settings": (
+        (
+            (8, 1),
+            (9.5, 3),
+            (12, 2.5),
+            (13, 5),
+            (15, 6),
+            (14, 8),
+            (15, 10),
+            (13, 11),
+            (12, 13.5),
+            (9.5, 13),
+            (8, 15),
+            (6.5, 13),
+            (4, 13.5),
+            (3, 11),
+            (1, 10),
+            (2, 8),
+            (1, 6),
+            (3, 5),
+            (4, 2.5),
+            (6.5, 3),
+            (8, 1),
+        ),
+        (
+            (10.5, 8),
+            (10, 9.8),
+            (8, 10.5),
+            (6, 9.8),
+            (5.5, 8),
+            (6, 6.2),
+            (8, 5.5),
+            (10, 6.2),
+            (10.5, 8),
+        ),
+    ),
 }
 
 
@@ -172,6 +208,7 @@ class ToolNavigation(QWidget):
     tool_requested = Signal(str)
     home_requested = Signal()
     tasks_requested = Signal()
+    settings_requested = Signal()
     _COMPACT_BELOW = 1020  # Qt 逻辑像素；950 宽度仍需给工作区留足空间。
 
     def __init__(self, specs: Sequence[ToolSpec]) -> None:
@@ -254,6 +291,17 @@ class ToolNavigation(QWidget):
         self._rail_space = QWidget()
         layout.addWidget(self._rail_space, stretch=1)
 
+        # 设置入口与「关于」并列在底部：不是业务工具，不进分组树，也不记历史。
+        self._settings = _DestinationButton("设置")
+        self._settings.setObjectName("settingsNavigation")
+        self._settings.setAccessibleName("设置")
+        self._settings.setToolTip("设置")
+        self._settings.setMinimumHeight(36)
+        self._settings.setCheckable(True)
+        self._settings.setIcon(tool_icon("settings", self.palette()))
+        self._settings.clicked.connect(self.settings_requested.emit)
+        layout.addWidget(self._settings)
+
         self._about = _DestinationButton("关于与更新")
         self._about.setObjectName("aboutNavigation")
         self._about.setAccessibleName("关于与更新")
@@ -282,20 +330,22 @@ class ToolNavigation(QWidget):
             }
             QTreeWidget#toolTree::branch:!has-children:selected { background: palette(highlight); }
             QTreeWidget#toolTree::item:focus:!selected { border-color: palette(window-text); }
-            QPushButton#homeNavigation, QPushButton#taskNavigation, QPushButton#aboutNavigation {
+            QPushButton#homeNavigation, QPushButton#taskNavigation, QPushButton#aboutNavigation,
+            QPushButton#settingsNavigation {
                 background: palette(base); border: 2px solid palette(midlight); border-radius: 6px;
             }
             QPushButton#homeNavigation:checked, QPushButton#taskNavigation:checked,
-            QPushButton#aboutNavigation:checked {
+            QPushButton#aboutNavigation:checked, QPushButton#settingsNavigation:checked {
                 background: palette(highlight); color: palette(highlighted-text);
             }
             QPushButton#homeNavigation:hover, QPushButton#taskNavigation:hover,
-            QPushButton#aboutNavigation:hover {
+            QPushButton#aboutNavigation:hover, QPushButton#settingsNavigation:hover {
                 border-color: palette(mid);
             }
             QPushButton#homeNavigation:focus, QPushButton#taskNavigation:focus,
-            QPushButton#aboutNavigation:focus, QPushButton#homeNavigation:checked:focus,
-            QPushButton#taskNavigation:checked:focus, QPushButton#aboutNavigation:checked:focus {
+            QPushButton#aboutNavigation:focus, QPushButton#settingsNavigation:focus,
+            QPushButton#homeNavigation:checked:focus, QPushButton#taskNavigation:checked:focus,
+            QPushButton#aboutNavigation:checked:focus, QPushButton#settingsNavigation:checked:focus {
                 border-color: palette(window-text);
             }
         """)
@@ -314,15 +364,26 @@ class ToolNavigation(QWidget):
         self._home.setChecked(tool_id is None)
         self._tasks.setChecked(False)
         self._about.setChecked(tool_id == ABOUT_TOOL_ID)
+        self._settings.setChecked(False)
         item = self._items.get(tool_id) if tool_id is not None else None
         if item is not None:
             tree.setCurrentItem(item, 0, QItemSelectionModel.SelectionFlag.ClearAndSelect)
             tree.scrollToItem(item)
 
+    def select_settings(self) -> None:
+        """仅由主窗口在设置页切换成功后调用。"""
+        tree = self._tree
+        tree.clearSelection()
+        self._home.setChecked(False)
+        self._tasks.setChecked(False)
+        self._about.setChecked(False)
+        self._settings.setChecked(True)
+
     def select_tasks(self) -> None:
         self._tree.clearSelection()
         self._home.setChecked(False)
         self._about.setChecked(False)
+        self._settings.setChecked(False)
         self._tasks.setChecked(True)
 
     def set_task_status(self, active: int, cancelling: int) -> None:
@@ -364,6 +425,7 @@ class ToolNavigation(QWidget):
         self._home.setText("首页" if expanded else "")
         self._render_task_button()
         self._about.setText("关于与更新" if expanded else "")
+        self._settings.setText("设置" if expanded else "")
         self.setFixedWidth(204 if expanded else 54)
         action = "收起工具导航" if expanded else "展开工具导航"
         self._toggle.setToolTip(action)
