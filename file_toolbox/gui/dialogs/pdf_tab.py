@@ -5,7 +5,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -44,7 +44,7 @@ from file_toolbox.gui.batch_mixin import BatchDialogMixin
 from file_toolbox.gui.controllers.pdf_controller import PDFConfigState, PDFController
 from file_toolbox.gui.file_models import table_model
 from file_toolbox.gui.generated.ui_pdf_dialog import Ui_PDFGeneratorDialog
-from file_toolbox.gui.task_lifecycle import TaskLifecycle
+from file_toolbox.gui.task_lifecycle import TaskLifecycle, cancellation_observed
 from file_toolbox.gui.workers.file_scan_worker import FileScanWorker, ScannedFile
 
 # 下拉框显示文本 -> 服务层期望的常量值
@@ -100,7 +100,6 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        # 生命周期句柄先建:_init_batch_dialog 里 self.worker = None 经下方属性转发写入 task
         self._task = TaskLifecycle(self)
         self._init_batch_dialog()
         self.ui = Ui_PDFGeneratorDialog()
@@ -125,16 +124,6 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         self._engine_echo_token = 0
         self._engine_detected.connect(self._on_engine_detected)
         self._init_engine_info()
-
-    # 兼容旧 worker 字段:单一事实在 TaskLifecycle,读写均转发;只有真实
-    # finished(task.finish 精确身份校验)才清空,结果信号不提前释放引用。
-    @property
-    def worker(self) -> QThread | None:
-        return self._task.worker
-
-    @worker.setter
-    def worker(self, value: QThread | None) -> None:
-        self._task.worker = value
 
     # ---------- 初始化 ----------
 
@@ -382,6 +371,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
             return
 
         config = self._build_config()
+        self._reset_preview_rows()  # 每轮从待转换开始；取消不能留下上一轮的成功行。
         self.ui.label_progress.setText("处理中...")
         self.ui.progress_bar.setValue(0)
         # 生成开始时刷新引擎摘要:不依赖套件级检测是否完成,生成期间 label 不会
@@ -394,14 +384,16 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         worker.progress.connect(self._on_progress)
         worker.finished_ok.connect(self._on_generate_ok)
         worker.failed.connect(self._on_generate_failed)
+        worker.warning.connect(self._on_history_warning)
         worker.cleanup_warning.connect(self._on_cleanup_warning)
         worker.finished.connect(self._on_worker_finished)
         self._business_generation = self._import_generation
-        self._task.track(worker)
+        self._task.track(worker, "生成 PDF", cancel_action=self._on_cancel)
         self._set_ui_enabled(False)
         worker.start()
 
     def _on_progress(self, cur: int, total: int, msg: str) -> None:
+        self._task.report_progress(self.sender(), cur, total, msg)
         if not self._accept_business_result():
             return
         self.ui.label_progress.setText(self._controller.format_progress(cur, total, msg))
@@ -410,11 +402,24 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
 
     def _on_generate_ok(self, results: list[dict[str, Any]]) -> None:
         """结果槽:只渲染结果;引用释放与控件恢复等真实 finished。"""
+        if not self._task.accepts(self.sender()):
+            return
+        ok, fail = self._controller.summarize_results(results)
+        cancelled = cancellation_observed(self.sender())
+        summary = f"成功 {ok}, 失败 {fail}" if results else "未生成 PDF。"
+        self._task.report_result(
+            self.sender(),
+            summary,
+            success=ok > 0,
+            partial=fail > 0,
+            cancelled=cancelled,
+        )
         if not self._accept_business_result():
             return
-        self._render_results(results)
-        ok, fail = self._controller.summarize_results(results)
-        self.ui.label_progress.setText(f"完成: 成功 {ok}, 失败 {fail}")
+        self.ui.btn_cancel.setEnabled(False)
+        self._render_results(results, cancelled=cancelled)
+        status = "已取消" if cancelled else "完成"
+        self.ui.label_progress.setText(f"{status}: {summary}")
         # 历史记录已下沉 PDFGeneratorService.batch_generate(注入了 history_store,
         # 在 worker 线程内由 JsonHistoryStore 的锁保护写入)
         # 真实转换成功已写入"已验证"证据(若含 Office 文档),刷新摘要反映实际套件。
@@ -423,14 +428,22 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
             QMessageBox.warning(self, "部分失败", f"{fail} 个文件转换失败,详见预览表。")
 
     def _on_generate_failed(self, msg: str) -> None:
+        self._task.report_result(self.sender(), msg, success=False)
         if not self._accept_business_result():
             return
+        self.ui.btn_cancel.setEnabled(False)
         self.ui.label_progress.setText("生成失败")
         self._refresh_engine_info_label()
         if not self._task.close_pending:
             QMessageBox.critical(self, "生成失败", msg)
 
+    def _on_history_warning(self, msg: str) -> None:
+        self._task.report_warning(self.sender(), msg)
+        if self._accept_business_result() and not self._task.close_pending:
+            QMessageBox.warning(self, "历史保存失败", f"{msg}\n已完成的输出保留。")
+
     def _on_cleanup_warning(self, msg: str) -> None:
+        self._task.report_warning(self.sender(), msg)
         if not self._accept_business_result():
             return
         self.ui.label_progress.setText("任务结果已保留，资源清理失败")
@@ -447,10 +460,11 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
             self._do_refresh_preview()
 
     def _on_cancel(self) -> None:
+        if not self._cancel_active():
+            return
         self._pdf_preview_pending = False
         self._preview_timer.stop()
-        if not self._cancel_import():
-            self._task.cancel()
+        self.ui.btn_cancel.setEnabled(False)
         self.ui.label_progress.setText("正在取消...")
 
     # ---------- 预览 ----------
@@ -488,11 +502,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         super()._import_cancelled()
         self._pdf_preview_pending = False
 
-    def _do_refresh_preview(self) -> None:
-        self._preview_timer.stop()
-        if self._task.busy:
-            self._pdf_preview_pending = True
-            return
+    def _reset_preview_rows(self) -> None:
         model = table_model(self.ui.table_files)
         rows = self._pdf_preview_rows(self.selected_files)
         if self._pdf_display_files == self.selected_files and model.rowCount() == len(rows):
@@ -500,6 +510,13 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         else:
             model.replace_rows(rows)
             self._pdf_display_files = list(self.selected_files)
+
+    def _do_refresh_preview(self) -> None:
+        self._preview_timer.stop()
+        if self._task.busy:
+            self._pdf_preview_pending = True
+            return
+        self._reset_preview_rows()
         missing = [p for p in self.selected_files if p not in self._file_metadata]
         if not missing or self._task.close_pending:
             return
@@ -519,7 +536,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         worker.batch.connect(self._on_pdf_metadata)
         worker.failed.connect(self._on_import_error)
         worker.finished.connect(self._on_pdf_metadata_finished)
-        self._task.track(worker)
+        self._task.track(worker, "读取预览文件信息", cancel_action=self._on_cancel)
         self._import_busy(True)
         worker.start()
 
@@ -544,7 +561,10 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
 
     def _on_pdf_metadata_finished(self) -> None:
         worker = self.worker
-        cancelled = isinstance(worker, FileScanWorker) and worker.cancel_requested
+        if not isinstance(worker, FileScanWorker):
+            return
+        cancelled = worker.cancel_requested and worker.generation == self._import_generation
+        self._report_scan_result(self.sender(), worker)
         if not self._task.finish(self.sender()):
             return
         self._import_busy(False)
@@ -554,7 +574,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
             self._pdf_preview_pending = False
             self._do_refresh_preview()
 
-    def _render_results(self, results: list[dict[str, Any]]) -> None:
+    def _render_results(self, results: list[dict[str, Any]], *, cancelled: bool = False) -> None:
         model = table_model(self.ui.table_files)
         rows = []
         for row, result in enumerate(results):
@@ -565,6 +585,11 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
             values[1] = result["output"].name
             values[3] = "成功" if result["success"] else f"失败: {result['error']}"
             rows.append((values, None))
+        if cancelled:
+            for remaining, _ in model.rows[len(rows) :]:
+                values = list(remaining)
+                values[3] = "未处理（已取消）"
+                rows.append((values, None))
         model.update_rows(rows)
 
     def _set_ui_enabled(self, enabled: bool) -> None:
@@ -575,6 +600,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         self.ui.btn_generate.setEnabled(enabled)
         self.ui.btn_refresh.setEnabled(enabled)
         self.ui.btn_cancel.setVisible(not enabled)
+        self.ui.btn_cancel.setEnabled(not enabled)
 
     def _update_status(self) -> None:
         self.ui.label_status.setText(f"已选择 {len(self.selected_files)} 个文件")

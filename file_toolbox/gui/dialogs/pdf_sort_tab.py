@@ -176,21 +176,31 @@ class PdfSortTab(QWidget, FileImportMixin):
         worker.warning.connect(self._on_history_warning)
         worker.finished.connect(self._on_worker_finished)
         self._business_generation = self._import_generation
-        self._task.track(worker)  # 持有引用防 GC;在 start 前登记
+        self._task.track(worker, "排序 PDF")
         self.ui.btn_sort.setEnabled(False)
         self.ui.lbl_status.setText("排序中…")
         worker.start()
 
     def _on_progress(self, current: int, total: int, msg: str) -> None:
+        self._task.report_progress(self.sender(), current, total, msg)
         if not self._accept_business_result():
             return
         self.ui.lbl_status.setText(self._controller.format_progress(current, total, msg))
 
     def _on_sort_ok(self, result: SortResult) -> None:
+        if not self._task.accepts(self.sender()):
+            return
+        summary = self._controller.summarize(result)
+        self._task.report_result(
+            self.sender(),
+            summary,
+            success=result.success,
+            partial=bool(result.failed),
+            cancelled=result.cancelled,
+        )
         if not self._accept_business_result():
             return
         self._populate_table(result)
-        summary = self._controller.summarize(result)
         self.ui.lbl_status.setText(summary)
         outputs = [Path(f.output) for f in result.sorted_files if f.output is not None]
         preference_warning = ""
@@ -200,6 +210,7 @@ class PdfSortTab(QWidget, FileImportMixin):
             except Exception as error:
                 _logger.warning("PDF 排序输出目录偏好保存失败: %s", error)
                 preference_warning = f"输出文件已保留,但未能记住上次输出目录: {error}"
+                self._task.report_warning(self.sender(), preference_warning)
         if self._task.close_pending:
             return
         if result.cancelled:
@@ -216,12 +227,12 @@ class PdfSortTab(QWidget, FileImportMixin):
             QMessageBox.warning(self, "偏好保存失败", preference_warning)
 
     def _on_history_warning(self, msg: str) -> None:
-        if not self._accept_business_result():
-            return
-        if not self._task.close_pending:
+        self._task.report_warning(self.sender(), msg)
+        if self._accept_business_result() and not self._task.close_pending:
             QMessageBox.warning(self, "历史保存失败", msg)
 
     def _on_sort_failed(self, msg: str) -> None:
+        self._task.report_result(self.sender(), msg, success=False)
         if not self._accept_business_result():
             return
         self.ui.lbl_status.setText("排序失败")

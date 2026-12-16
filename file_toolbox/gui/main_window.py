@@ -48,7 +48,7 @@ from file_toolbox.gui.freeze_watchdog import FreezeWatchdog
 from file_toolbox.gui.home_page import HomePage
 from file_toolbox.gui.home_preferences import HomePreferences
 from file_toolbox.gui.tab_factory import create_tab
-from file_toolbox.gui.task_lifecycle import TaskLifecycle
+from file_toolbox.gui.task_lifecycle import TaskLifecycle, TaskSnapshot
 from file_toolbox.gui.tool_navigation import ToolNavigation
 from file_toolbox.gui.updater_widget import UpdateBanner, UpdateWorker
 from file_toolbox.updater import create_update_coordinator
@@ -78,6 +78,7 @@ if TYPE_CHECKING:
     from file_toolbox.gui.dialogs.rename_tab import FileRenamerDialog
     from file_toolbox.gui.dialogs.replace_tab import ContentReplaceDialog
     from file_toolbox.gui.dialogs.update_tab import UpdateTab
+    from file_toolbox.gui.task_center import TaskCenter
 
 _logger = logging.getLogger(__name__)
 
@@ -115,6 +116,11 @@ class MainWindow(QMainWindow):
         self._page_containers: dict[str, QWidget] = {}
         self._current_tool_id: str | None = None
         self._search_return_tool_id: str | None = None
+        self._search_return_to_tasks = False
+        self._tasks_return_tool_id: str | None = None
+        self._task_center: TaskCenter | None = None
+        self._session_tasks: dict[int, TaskSnapshot] = {}
+        self._active_session_tasks: dict[int, TaskSnapshot] = {}
         self._home_preferences = HomePreferences()
         self._home_preferences_writable = False
         self._navigating = False
@@ -214,6 +220,7 @@ class MainWindow(QMainWindow):
         self._navigation = ToolNavigation(self._specs)
         self._navigation.tool_requested.connect(self._navigate_from_sidebar)
         self._navigation.home_requested.connect(lambda: self._navigate_from_sidebar(None))
+        self._navigation.tasks_requested.connect(self._open_tasks_from_sidebar)
         layout.addWidget(self._navigation)
 
         workspace = QWidget()
@@ -261,6 +268,7 @@ class MainWindow(QMainWindow):
         self._home.tool_requested.connect(self.navigate_to)
         self._home.favorite_requested.connect(self._toggle_favorite)
         self._home.restore_requested.connect(self._set_restore_last)
+        self._home.tasks_requested.connect(self._open_task_center)
         self._stack.addWidget(self._home)
         search = QShortcut(QKeySequence("Ctrl+K"), self)
         search.activated.connect(self._open_search)
@@ -303,6 +311,9 @@ class MainWindow(QMainWindow):
             if spec.category is ToolCategory.BUSINESS:
                 # 下载期间仍允许浏览；首次打开的页面也不能启动业务写入。
                 page.setEnabled(not self._business_tabs_locked)
+                task = getattr(page, "_task", None)
+                if isinstance(task, TaskLifecycle):
+                    task.observe_session(tool_id, self._on_session_task)
                 # 小屏不由最大页面的最小尺寸撑开；内容超出时仍可滚动及键盘到达。
                 scroll = QScrollArea()
                 scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -350,16 +361,81 @@ class MainWindow(QMainWindow):
         if self.navigate_to(tool_id):
             self._navigation.dismiss_on_narrow()
 
+    def _on_session_task(self, snapshot: TaskSnapshot) -> None:
+        previous = self._session_tasks.get(snapshot.sequence)
+        self._session_tasks[snapshot.sequence] = snapshot
+        if snapshot.finished:
+            self._active_session_tasks.pop(snapshot.sequence, None)
+        else:
+            self._active_session_tasks[snapshot.sequence] = snapshot
+        if previous is None or snapshot.finished or previous.cancelling != snapshot.cancelling:
+            active = self._active_session_tasks.values()
+            self._navigation.set_task_status(len(active), sum(run.cancelling for run in active))
+            self._home.show_running_tasks(
+                [f"{self._spec_by_id[run.tool_id].label}（{run.operation}）" for run in active]
+            )
+        if self._task_center is not None:
+            self._task_center.display(snapshot)
+
+    def _open_tasks_from_sidebar(self) -> None:
+        if self._open_task_center():
+            self._navigation.dismiss_on_narrow()
+
+    def _open_task_center(self, *, return_from_search: bool = False) -> bool:
+        if self._close_requested or self._navigating:
+            return False
+        if self._task_center is None:
+            from file_toolbox.gui.task_center import TaskCenter
+
+            center = self._task_center = TaskCenter(self._spec_by_id)
+            center.tool_requested.connect(self.navigate_to)
+            center.history_requested.connect(self._open_history_for_tool)
+            center.cancel_requested.connect(self._cancel_session_task)
+            for snapshot in self._session_tasks.values():
+                center.display(snapshot)
+            self._stack.addWidget(center)
+        center = self._task_center
+        select_recent = self._stack.currentWidget() is not center and not return_from_search
+        if select_recent:
+            self._tasks_return_tool_id = self._current_tool_id
+        self._current_tool_id = self._search_return_tool_id = None
+        self._search_return_to_tasks = False
+        self._stack.setCurrentWidget(center)
+        self._navigation.select_tasks()
+        self._escape_home.setEnabled(True)
+        self._page_title.setText("任务中心")
+        self._page_description.setText("查看本次会话的后台任务。Esc 返回原页。")
+        self._page_description.show()
+        self._sync_history_button()
+        self._clear_tab_error()
+        center.focus_tasks(select_recent=select_recent)
+        return True
+
+    def _cancel_session_task(self, snapshot: TaskSnapshot) -> None:
+        if self._business_actions_blocked():
+            return
+        spec = self._spec_by_id[snapshot.tool_id]
+        task = getattr(getattr(self, spec.attr, None), "_task", None)
+        if isinstance(task, TaskLifecycle):
+            task.cancel_from_session(snapshot.sequence)
+
     def _open_search(self) -> None:
         if self._close_requested or self._navigating:
             return
         previous = self._current_tool_id
-        if previous is not None and self.navigate_to(None):
+        from_tasks = self._stack.currentWidget() is self._task_center
+        if (previous is not None or from_tasks) and self.navigate_to(None):
             self._search_return_tool_id = previous
+            self._search_return_to_tasks = from_tasks
         self._home.focus_search()
 
     def _exit_search(self) -> None:
-        self.navigate_to(self._search_return_tool_id)
+        if self._stack.currentWidget() is self._task_center:
+            self.navigate_to(self._tasks_return_tool_id)
+        elif self._search_return_to_tasks:
+            self._open_task_center(return_from_search=True)
+        else:
+            self.navigate_to(self._search_return_tool_id)
 
     def _load_home_preferences(self) -> None:
         try:
@@ -405,6 +481,7 @@ class MainWindow(QMainWindow):
             return False
         if tool_id is None:
             self._current_tool_id = self._search_return_tool_id = None
+            self._search_return_to_tasks = False
             self._stack.setCurrentWidget(self._home)
             self._escape_home.setEnabled(True)
             self._navigation.select_tool(None)
@@ -433,6 +510,7 @@ class MainWindow(QMainWindow):
                 return False
             self._current_tool_id = tool_id
             self._search_return_tool_id = None
+            self._search_return_to_tasks = False
             self._escape_home.setEnabled(False)
             self._stack.setCurrentWidget(container)
             self._navigation.select_tool(tool_id)
@@ -449,22 +527,33 @@ class MainWindow(QMainWindow):
             if self._close_requested:
                 self._schedule_close_retry()
 
-    def _history_key(self) -> str | None:
-        if (
+    def _business_actions_blocked(self) -> bool:
+        return (
             self._business_tabs_locked
             or self._download_request is not None
             or self._close_requested
-        ):
+        )
+
+    def _history_key(self) -> str | None:
+        return self._history_key_for(self._current_tool_id)
+
+    def _history_key_for(self, tool_id: str | None) -> str | None:
+        if self._business_actions_blocked():
             return None
-        spec = self._spec_by_id.get(self._current_tool_id or "")
+        spec = self._spec_by_id.get(tool_id or "")
         return spec.history_key if spec is not None else None
 
     def _sync_history_button(self) -> None:
         self.btn_history.setEnabled(self._history_key() is not None)
+        if self._task_center is not None:
+            self._task_center.set_business_locked(self._business_actions_blocked())
 
     def _open_history_for_current_tab(self) -> None:
-        """直接打开当前工具的历史；更新、关闭与系统页都没有可用入口。"""
-        tool = self._history_key()
+        self._open_history_for_tool(self._current_tool_id)
+
+    def _open_history_for_tool(self, tool_id: str | None) -> None:
+        """工作区和任务中心复用按工具过滤的历史；更新及关闭期间不能打开。"""
+        tool = self._history_key_for(tool_id)
         if tool is None:
             return
         from file_toolbox.gui.dialogs.history_dialog import HistoryDialog

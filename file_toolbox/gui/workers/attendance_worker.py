@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QWidget
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.logging_config import format_user_error, new_error_reference
 from file_toolbox.core.attendance import (
+    AttendanceCancelled,
     AttendanceError,
     AttendancePreview,
     AttendanceRequest,
@@ -36,6 +37,7 @@ class AttendanceWorker(QThread, LoggableMixin):
         self._request = request
         self._mode = mode
         self._cancel_requested = False
+        self.cancellation_observed = False
 
     def cancel(self) -> None:
         """请求在下一个安全检查点取消。"""
@@ -61,6 +63,7 @@ class AttendanceWorker(QThread, LoggableMixin):
             self.logger.info("考勤 worker 完成 mode=%s", self._mode)
             self.finished_ok.emit(result)
         except Exception as exc:  # noqa: BLE001 - 跨线程统一转换为失败信号
+            self.cancellation_observed = isinstance(exc, AttendanceCancelled)
             reference = new_error_reference()
             self.logger.exception(
                 "考勤 worker 异常 error_id=%s mode=%s source=%s template=%s output=%s",

@@ -1,10 +1,10 @@
 """内容替换 Tab:批量替换 Word/Excel/txt 文档内容(简单+正则),自动备份。"""
 
 import contextlib
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QThread
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QDialog,
@@ -21,7 +21,7 @@ from file_toolbox.gui.controllers.qt_prompter import QInputDialogPrompter
 from file_toolbox.gui.controllers.replace_controller import ReplaceController
 from file_toolbox.gui.file_models import table_model
 from file_toolbox.gui.generated.ui_replace_dialog import Ui_ContentReplaceDialog
-from file_toolbox.gui.task_lifecycle import TaskLifecycle
+from file_toolbox.gui.task_lifecycle import TaskLifecycle, cancellation_observed
 
 
 class ContentReplaceDialog(QDialog, BatchDialogMixin):
@@ -31,7 +31,6 @@ class ContentReplaceDialog(QDialog, BatchDialogMixin):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        # 生命周期句柄先建:_init_batch_dialog 里 self.worker = None 经下方属性转发写入 task
         self._task = TaskLifecycle(self)
         self._init_batch_dialog()
         self.ui = Ui_ContentReplaceDialog()
@@ -46,6 +45,7 @@ class ContentReplaceDialog(QDialog, BatchDialogMixin):
         self.operations: list[dict[str, Any]] = []
         # 预览运行期间的变更(增删改操作/文件)挂起于此,worker 结束后自动重跑
         self._preview_pending = False
+        self._active_preview_input: tuple[list[Path], list[dict[str, Any]]] | None = None
         self.ui.btn_cancel.setVisible(False)
         self._connect_signals()
         self._refresh_capability_hint()
@@ -65,17 +65,9 @@ class ContentReplaceDialog(QDialog, BatchDialogMixin):
             f"支持格式: docx, doc, xlsx, xls, txt, md；txt/md 纯文件处理；{statuses}"
         )
 
-    # 兼容旧 worker 字段:单一事实在 TaskLifecycle,读写均转发;只有真实
-    # finished(task.finish 精确身份校验)才清空,结果信号不提前释放引用。
-    @property
-    def worker(self) -> QThread | None:
-        return self._task.worker
-
-    @worker.setter
-    def worker(self, value: QThread | None) -> None:
-        self._task.worker = value
-
     def _connect_signals(self) -> None:
+        self._file_model.modelReset.connect(self._clear_preview)
+        self._file_model.rowsInserted.connect(self._clear_preview)
         self.ui.btn_select_files.clicked.connect(lambda: self._select_files(self.ui.list_files))
         self.ui.btn_select_folder.clicked.connect(lambda: self._select_folder(self.ui.list_files))
         self.ui.btn_clear_files.clicked.connect(lambda: self._clear_files(self.ui.list_files))
@@ -165,11 +157,12 @@ class ContentReplaceDialog(QDialog, BatchDialogMixin):
             return
         from file_toolbox.gui.workers.replace_worker import ReplacePreviewWorker
 
-        worker = ReplacePreviewWorker(
-            self._svc, list(self.selected_files), self.operations, parent=self
-        )
+        snapshot = (list(self.selected_files), deepcopy(self.operations))
+        self._active_preview_input = snapshot
+        worker = ReplacePreviewWorker(self._svc, *snapshot, parent=self)
         worker.preview_ok.connect(self._on_preview_ok)
         worker.failed.connect(self._on_worker_failed)
+        worker.cleanup_warning.connect(self._on_cleanup_warning)
         worker.finished.connect(self._on_worker_finished)
         # 启动即清挂起标记:本次启动就是最新状态的消费
         self._preview_pending = False
@@ -178,7 +171,7 @@ class ContentReplaceDialog(QDialog, BatchDialogMixin):
         self.ui.progress_bar.setRange(0, 0)  # 不定态:预览无逐文件进度回调
         self.ui.progress_bar.setVisible(True)
         self._business_generation = self._import_generation
-        self._task.track(worker)
+        self._task.track(worker, "预览匹配", cancel_action=self._on_cancel)
         worker.start()
 
     def _rerun_pending_preview(self) -> None:
@@ -188,13 +181,32 @@ class ContentReplaceDialog(QDialog, BatchDialogMixin):
             self._refresh_preview()
 
     def _on_preview_ok(self, result: dict[Path, dict[str, Any]]) -> None:
-        if not self._accept_business_result():
+        sender = self.sender()
+        if not self._task.accepts(sender):
             return
-        if self._preview_pending:
-            # 运行期间操作/文件已变:这份结果过期,丢弃;真实 finished 后用
-            # 最新状态重跑(含清空后的空表),空表不被旧结果覆盖
-            return
-        self._render_preview(result)
+        # 待刷新只是调度标记，取消可清它，但不能让过期的文件/规则快照重新有效。
+        apply_result = (
+            self._accept_business_result()
+            and not self._preview_pending
+            and (
+                sender is None
+                or self._active_preview_input == (self.selected_files, self.operations)
+            )
+        )
+        failed = sum(1 for info in result.values() if info["status"].startswith("❌"))
+        summary = f"预览 {len(result)} 个文件，失败 {failed} 个。"
+        if not apply_result:
+            summary += "未应用到当前预览。"
+        self._task.report_result(
+            sender,
+            summary,
+            success=len(result) > failed,
+            partial=failed > 0,
+            cancelled=cancellation_observed(sender),
+        )
+        self.ui.btn_cancel.setEnabled(False)
+        if apply_result:
+            self._render_preview(result)
 
     def _render_preview(self, result: dict[Path, dict[str, Any]]) -> None:
         table_model(self.ui.table_preview).replace_rows(
@@ -204,7 +216,14 @@ class ContentReplaceDialog(QDialog, BatchDialogMixin):
             ]
         )
 
+    def _clear_preview(self) -> None:
+        # 文件/规则变化就废弃显示，不依赖扫描结束后是否还有自动预览。
+        model = table_model(self.ui.table_preview)
+        if model.rowCount():
+            model.replace_rows([])
+
     def _refresh_preview(self) -> None:
+        self._clear_preview()
         if self._task.busy:
             self._preview_pending = True
         super()._refresh_preview()
@@ -215,31 +234,40 @@ class ContentReplaceDialog(QDialog, BatchDialogMixin):
             return
         # 任务未在真实 finished 中释放(或预览仍在跑/延迟关闭中)时拒绝重复启动,
         # 不以 isRunning() 为准——排队的 finished 尚未消费时同样不能开下一轮
-        if self._task.busy:
+        if self._task.busy or not self.isEnabled():
             return
+        files, operations = list(self.selected_files), deepcopy(self.operations)
+        keep_new_format = self.ui.chk_keep_new_format.isChecked()
         reply = QMessageBox.question(
             self,
             "确认执行",
-            f"将对 {len(self.selected_files)} 个文件执行替换,执行前自动备份。是否继续?",
+            f"将对 {len(files)} 个文件执行替换,执行前自动备份。是否继续?",
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
         # 确认框的嵌套事件循环期间,防抖预览可能已启动:Yes 返回后必须复查,
         # 否则 track 拋错或与预览 worker 并发改写文件
-        if self._task.busy:
+        if (
+            self._task.busy
+            or not self.isEnabled()
+            or (files, operations) != (self.selected_files, self.operations)
+            or keep_new_format != self.ui.chk_keep_new_format.isChecked()
+        ):
             return
         from file_toolbox.gui.workers.replace_worker import ReplaceExecuteWorker
 
         worker = ReplaceExecuteWorker(
             self._svc,
-            list(self.selected_files),
-            self.operations,
-            keep_new_format=self.ui.chk_keep_new_format.isChecked(),
+            files,
+            operations,
+            keep_new_format=keep_new_format,
             parent=self,
         )
         worker.progress.connect(self._on_execute_progress)
         worker.execute_ok.connect(self._on_execute_ok)
         worker.failed.connect(self._on_worker_failed)
+        worker.warning.connect(self._on_history_warning)
+        worker.cleanup_warning.connect(self._on_cleanup_warning)
         worker.finished.connect(self._on_worker_finished)
         self._set_ui_enabled(False)
         self.ui.label_status.setText("正在执行替换...")
@@ -247,10 +275,11 @@ class ContentReplaceDialog(QDialog, BatchDialogMixin):
         self.ui.progress_bar.setValue(0)
         self.ui.progress_bar.setVisible(True)
         self._business_generation = self._import_generation
-        self._task.track(worker)
+        self._task.track(worker, "执行内容替换", cancel_action=self._on_cancel)
         worker.start()
 
     def _on_execute_progress(self, processed: int, total: int) -> None:
+        self._task.report_progress(self.sender(), processed, total, "处理文件")
         if not self._accept_business_result():
             return
         self.ui.progress_bar.setMaximum(total)
@@ -258,26 +287,64 @@ class ContentReplaceDialog(QDialog, BatchDialogMixin):
 
     def _on_execute_ok(self, success: int, total: int, errors: list[str]) -> None:
         """结果槽:只展示结果;引用释放/控件恢复/预览重跑等真实 finished。"""
+        # 历史记录已下沉 ContentReplaceService.execute_replace(注入了 history_store)
+        sender = self.sender()
+        # 只按本批次已确认的写入数判断，不解析或丢弃附带错误。
+        written_with_warnings = (
+            bool(errors) and getattr(sender, "all_inputs_written", False) is True
+        )
+        summary = f"处理 {success} 个文件, 替换 {total} 处。"
+        warning = ""
+        if written_with_warnings:
+            warning = "\n".join(errors) + "\n全部输入已写入，请勿重复执行。"
+        elif errors:
+            summary += "\n" + "\n".join(errors)
+        cancelled = cancellation_observed(sender)
+        uncertain = getattr(sender, "cancellation_uncertain", False) is True
+        if uncertain:
+            summary += (
+                "\n取消已被检查点接收，但未能确认是否跳过文件。请核对已完成的替换，不要直接重试。"
+            )
+        self._task.report_result(
+            sender,
+            summary,
+            success=success > 0 or not errors,
+            partial=bool(errors) and not written_with_warnings,
+            cancelled=cancelled,
+            cancel_uncertain=uncertain,
+        )
+        if warning:
+            self._task.report_warning(sender, warning)
         if not self._accept_business_result():
             return
-        # 执行改写了文件:预览已过期,标记待刷新,真实 finished 后重跑。
-        # 必须先于下方模态框设置——information 的嵌套事件循环可能先投递并消费
-        # finished(_on_worker_finished 读 _preview_pending),迟设会漏掉自动刷新。
+        # 先标记预览过期，再开模态框；嵌套事件循环可能先消费 finished。
+        self.ui.btn_cancel.setEnabled(False)
         self._preview_pending = True
-        # 历史记录已下沉 ContentReplaceService.execute_replace(注入了 history_store)
         if not self._task.close_pending:
-            QMessageBox.information(
-                self,
-                "完成",
-                f"处理 {success} 个文件, 替换 {total} 处。"
-                + ("\n" + "\n".join(errors) if errors else ""),
-            )
+            if written_with_warnings:
+                QMessageBox.warning(self, "替换完成（有警告）", f"{summary}\n{warning}")
+            elif uncertain:
+                QMessageBox.warning(self, "取消影响未确认", summary)
+            else:
+                title = "已取消" if cancelled else "替换有错误" if errors else "完成"
+                QMessageBox.information(self, title, summary)
+
+    def _on_history_warning(self, msg: str) -> None:
+        self._task.report_warning(self.sender(), msg)
+        if self._accept_business_result() and not self._task.close_pending:
+            QMessageBox.warning(self, "历史保存失败", f"{msg}\n已完成的替换保留，请勿重复执行。")
+
+    def _on_cleanup_warning(self, msg: str) -> None:
+        self._task.report_warning(self.sender(), msg)
+        if self._accept_business_result() and not self._task.close_pending:
+            QMessageBox.warning(self, "资源释放警告", msg)
 
     def _on_worker_failed(self, msg: str) -> None:
-        if not self._accept_business_result():
-            return
-        if not self._task.close_pending:
-            QMessageBox.critical(self, "替换失败", msg)
+        self._task.report_result(self.sender(), msg, success=False)
+        if self._accept_business_result():
+            self.ui.btn_cancel.setEnabled(False)
+            if not self._task.close_pending:
+                QMessageBox.critical(self, "替换失败", msg)
         # 失败后控件恢复与挂起标记的消费均在真实 finished(_on_worker_finished)
 
     def _on_worker_finished(self) -> None:
@@ -288,6 +355,7 @@ class ContentReplaceDialog(QDialog, BatchDialogMixin):
         """
         if not self._task.finish(self.sender()):
             return
+        self._active_preview_input = None
         self._restore_ui()
         self._refresh_capability_hint()
         if self._task.close_pending:
@@ -296,10 +364,11 @@ class ContentReplaceDialog(QDialog, BatchDialogMixin):
             self._rerun_pending_preview()
 
     def _on_cancel(self) -> None:
+        if not self._cancel_active():
+            return
         self._preview_pending = False
         self._preview_timer.stop()
-        if not self._cancel_import():
-            self._task.cancel()
+        self.ui.btn_cancel.setEnabled(False)
         self.ui.label_status.setText("正在取消(当前文件完成后停止)...")
 
     def _set_ui_enabled(self, enabled: bool) -> None:
@@ -322,6 +391,7 @@ class ContentReplaceDialog(QDialog, BatchDialogMixin):
         ):
             btn.setEnabled(enabled)
         self.ui.btn_cancel.setVisible(not enabled)
+        self.ui.btn_cancel.setEnabled(not enabled)
 
     def _set_preview_busy(self, busy: bool) -> None:
         """预览进行中只禁用会并发启动 worker 的入口(执行/手动刷新)。
@@ -333,6 +403,7 @@ class ContentReplaceDialog(QDialog, BatchDialogMixin):
         self.ui.btn_execute.setEnabled(not busy)
         self.ui.btn_refresh_preview.setEnabled(not busy)
         self.ui.btn_cancel.setVisible(busy)
+        self.ui.btn_cancel.setEnabled(busy)
 
     def _restore_ui(self) -> None:
         """worker 结束(成功/失败/取消)后恢复控件状态。"""

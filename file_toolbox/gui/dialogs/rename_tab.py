@@ -4,7 +4,6 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QThread
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QDialog,
@@ -24,7 +23,7 @@ from file_toolbox.gui.controllers.qt_prompter import QInputDialogPrompter
 from file_toolbox.gui.controllers.rename_controller import RenameController
 from file_toolbox.gui.file_models import table_model
 from file_toolbox.gui.generated.ui_rename_dialog import Ui_FileRenamerDialog
-from file_toolbox.gui.task_lifecycle import TaskLifecycle
+from file_toolbox.gui.task_lifecycle import TaskLifecycle, cancellation_observed
 from file_toolbox.gui.workers.file_scan_worker import ScannedFile
 from file_toolbox.gui.workers.rename_worker import RenameExecuteWorker, RenamePreviewWorker
 
@@ -142,14 +141,6 @@ class FileRenamerDialog(QDialog, BatchDialogMixin):
         return collector.collect(op_type, existing)
 
     # ---------- 预览 / 执行 ----------
-    @property
-    def worker(self) -> QThread | None:
-        return self._task.worker
-
-    @worker.setter
-    def worker(self, worker: QThread | None) -> None:
-        self._task.worker = worker
-
     def _refresh_preview(self) -> None:
         self._preview_snapshot = None
         self._preview_plan = {}
@@ -178,7 +169,7 @@ class FileRenamerDialog(QDialog, BatchDialogMixin):
         worker.failed.connect(self._on_worker_failed)
         worker.finished.connect(self._on_worker_finished)
         self._business_generation = self._import_generation
-        self._task.track(worker)
+        self._task.track(worker, "预览重命名", cancel_action=self._on_cancel)
         self._set_busy(True)
         self.ui.label_status.setText("正在计算预览…")
         worker.start()
@@ -186,15 +177,25 @@ class FileRenamerDialog(QDialog, BatchDialogMixin):
     def _on_preview_ok(
         self, plan: dict[Path, PlanEntry], rows: list[tuple[list[str], None]]
     ) -> None:
-        if (
-            self.sender() is not self.worker
-            or not self._accept_business_result()
-            or self._preview_pending
-            or self._task.close_pending
-        ):
+        sender = self.sender()
+        if sender is None or sender is not self.worker:
             return
-        if self._requested_snapshot != (self.selected_files, self.operations):
+        apply = self._accept_business_result() and not (
+            self._preview_pending or self._task.close_pending
+        )
+        if apply and self._requested_snapshot != (self.selected_files, self.operations):
             self._preview_pending = True
+            apply = False
+        ready = sum(entry.state == PlanState.READY for entry in plan.values())
+        invalid = sum(
+            entry.state in (PlanState.CONFLICT, PlanState.INVALID) for entry in plan.values()
+        )
+        summary = f"预览 {len(rows)} 个文件；就绪 {ready} 个，冲突或错误 {invalid} 个。"
+        if not apply:
+            summary += "未应用到当前预览。"
+        self._task.report_result(sender, summary, success=len(rows) > invalid, partial=invalid > 0)
+        self.ui.btn_cancel.setEnabled(False)
+        if not apply:
             return
         self._preview_snapshot = deepcopy(self._requested_snapshot)
         self._preview_plan = plan
@@ -250,7 +251,7 @@ class FileRenamerDialog(QDialog, BatchDialogMixin):
         worker.execute_ok.connect(self._on_execute_ok)
         worker.failed.connect(self._on_worker_failed)
         worker.finished.connect(self._on_worker_finished)
-        self._task.track(worker)
+        self._task.track(worker, "执行重命名", cancel_action=self._on_cancel)
         self._set_busy(True, executing=True)
         self.ui.label_status.setText("正在重命名…")
         worker.start()
@@ -258,20 +259,32 @@ class FileRenamerDialog(QDialog, BatchDialogMixin):
     def _on_execute_ok(self, outcome: RenameResult) -> None:
         if self.sender() is not self.worker:
             return
+        self.ui.btn_cancel.setEnabled(False)
         self._sync_selected_paths_after_rename(outcome.successful)
         self._preview_pending = not (
             outcome.cancelled or bool(self.worker and self.worker.isInterruptionRequested())
         )
+        summary = f"已重命名 {outcome.count} 个文件。"
+        if outcome.messages:
+            summary += "\n" + "\n".join(outcome.messages)
+        self._task.report_result(
+            self.sender(),
+            summary,
+            success=outcome.count > 0,
+            partial=bool(outcome.errors),
+            cancelled=outcome.cancelled,
+        )
+        if outcome.history_error:
+            self._task.report_warning(self.sender(), outcome.history_error)
         if not self._task.close_pending:
-            QMessageBox.information(
-                self,
-                "已取消" if outcome.cancelled else "完成",
-                f"已重命名 {outcome.count} 个文件。"
-                + ("\n" + "\n".join(outcome.messages) if outcome.messages else ""),
-            )
+            QMessageBox.information(self, "已取消" if outcome.cancelled else "完成", summary)
 
     def _on_worker_failed(self, message: str) -> None:
-        if self.sender() is not self.worker or self._task.close_pending:
+        if self.sender() is not self.worker:
+            return
+        self._task.report_result(self.sender(), message, success=False)
+        self.ui.btn_cancel.setEnabled(False)
+        if self._task.close_pending:
             return
         if isinstance(self.worker, RenamePreviewWorker) and (
             self.worker.isInterruptionRequested()
@@ -283,6 +296,8 @@ class FileRenamerDialog(QDialog, BatchDialogMixin):
         QMessageBox.warning(self, "重命名失败", message)
 
     def _on_worker_finished(self) -> None:
+        if isinstance(self.worker, RenamePreviewWorker) and cancellation_observed(self.sender()):
+            self._task.report_result(self.sender(), "预览在安全检查点停止。", cancelled=True)
         if not self._task.finish(self.sender()):
             return
         self._set_busy(False)
@@ -296,6 +311,7 @@ class FileRenamerDialog(QDialog, BatchDialogMixin):
     def _set_busy(self, busy: bool, executing: bool = False) -> None:
         self.ui.btn_execute.setEnabled(not busy)
         self.ui.btn_cancel.setVisible(busy)
+        self.ui.btn_cancel.setEnabled(busy)
         for button in (
             self.ui.btn_select_files,
             self.ui.btn_select_folder,
@@ -314,10 +330,11 @@ class FileRenamerDialog(QDialog, BatchDialogMixin):
             button.setEnabled(not (busy and executing))
 
     def _on_cancel(self) -> None:
+        if not self._cancel_active():
+            return
         self._preview_pending = False
         self._preview_timer.stop()
-        if not self._cancel_import():
-            self._task.cancel()
+        self.ui.btn_cancel.setEnabled(False)
         self.ui.label_status.setText("正在取消，等待当前操作安全结束…")
 
     def _sync_selected_paths_after_rename(self, rename_map: dict[Path, Path]) -> None:

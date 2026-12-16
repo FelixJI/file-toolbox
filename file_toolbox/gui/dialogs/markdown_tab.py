@@ -184,7 +184,7 @@ class MarkdownConvertTab(QWidget, FileImportMixin):
         worker.warning.connect(self._on_history_warning)
         worker.finished.connect(self._on_worker_finished)
         self._business_generation = self._import_generation
-        self._task.track(worker)  # 持有引用防 GC;在 start 前登记
+        self._task.track(worker, "转换 Markdown", cancel_action=self._cancel_run)
         self._set_running(True)
         self.ui.lbl_status.setText("转换中…")
         worker.start()
@@ -205,24 +205,32 @@ class MarkdownConvertTab(QWidget, FileImportMixin):
         self.ui.btn_cancel.setEnabled(running)
 
     def _cancel_run(self) -> None:
-        worker = self._task.worker
-        if worker is None:
+        if not self._cancel_active():
             return
-        if not self._cancel_import():
-            self._task.cancel()
         self.ui.btn_cancel.setEnabled(False)
         self.ui.lbl_status.setText("正在取消,等待当前文件安全结束…")
 
     def _on_progress(self, current: int, total: int, msg: str) -> None:
+        self._task.report_progress(self.sender(), current, total, msg)
         if not self._accept_business_result():
             return
         self.ui.lbl_status.setText(f"[{current}/{total}] {msg}")
 
     def _on_convert_ok(self, result: ConversionResult) -> None:
+        if not self._task.accepts(self.sender()):
+            return
+        summary = self._summarize(result)
+        self._task.report_result(
+            self.sender(),
+            summary,
+            success=result.success,
+            cancelled=result.cancelled,
+            partial=any(i.output is None and not i.skipped for i in result.items),
+        )
         if not self._accept_business_result():
             return
+        self.ui.btn_cancel.setEnabled(False)
         self._populate_table(result)
-        summary = self._summarize(result)
         self.ui.lbl_status.setText(summary)
         outputs = [item.output for item in result.items if item.output is not None]
         if self._task.close_pending:
@@ -265,14 +273,15 @@ class MarkdownConvertTab(QWidget, FileImportMixin):
         )
 
     def _on_history_warning(self, msg: str) -> None:
-        if not self._accept_business_result():
-            return
-        if not self._task.close_pending:
+        self._task.report_warning(self.sender(), msg)
+        if self._accept_business_result() and not self._task.close_pending:
             QMessageBox.warning(self, "历史保存失败", msg)
 
     def _on_convert_failed(self, msg: str) -> None:
+        self._task.report_result(self.sender(), msg, success=False)
         if not self._accept_business_result():
             return
+        self.ui.btn_cancel.setEnabled(False)
         self.ui.lbl_status.setText("转换失败")
         if not self._task.close_pending:
             QMessageBox.critical(self, "转换失败", msg)
