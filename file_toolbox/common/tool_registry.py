@@ -167,6 +167,15 @@ def _markdown_summary(data: Mapping[str, object]) -> str:
     return f"{ok}/{files} 个文件{suffix} → {target}"
 
 
+def _document_batch_summary(data: Mapping[str, object]) -> str:
+    published = data.get("published", 0)
+    same = data.get("exists_same", 0)
+    conflicts = data.get("conflict", 0)
+    failed = data.get("failed", 0)
+    export = Path(str(data.get("export_dir", ""))).name or "?"
+    return f"新增 {published} / 同哈希 {same} / 冲突 {conflicts} / 失败 {failed} → {export}"
+
+
 def _plan_schedule_summary(data: Mapping[str, object]) -> str:
     items = data.get("item_count", 0)
     months = data.get("month_count", 0)
@@ -176,7 +185,7 @@ def _plan_schedule_summary(data: Mapping[str, object]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 有序登记:业务能力与名称的唯一来源(10 个业务页 + 关于内嵌更新)。
+# 有序登记:业务能力与名称的唯一来源(11 个业务页 + 关于内嵌更新)。
 # ---------------------------------------------------------------------------
 
 TOOL_SPECS: tuple[ToolSpec, ...] = (
@@ -357,6 +366,23 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         description="将 Markdown 批量转换为 Word 或 Excel。",
         keywords=("Markdown", "Pandoc", "Word", "Excel"),
         requires_pandoc=True,  # 仅 docx 目标;xlsx 两种模式为纯库转换
+    ),
+    ToolSpec(
+        tool_id="document_batch",
+        label="文档整理",
+        capability="文档整理与导出",
+        gui_module="file_toolbox.gui.dialogs.document_batch_tab",
+        gui_class="DocumentBatchTab",
+        attr="_document_batch_tab",
+        category=ToolCategory.BUSINESS,
+        history_key="document_batch",
+        cli_command="document-batch",
+        summary=_document_batch_summary,
+        group=NavigationGroup.DOCUMENTS,
+        order=50,
+        icon_name="sort",
+        description="扫描命名与版本，人工确认代表后只复制、不覆盖地整理到 publish/。",
+        keywords=("文档", "归组", "版本", "代表", "导出", "publish"),
     ),
     ToolSpec(
         tool_id=ABOUT_TOOL_ID,

@@ -99,6 +99,7 @@ def test_navigation_history_mapping(win):
         "pdf_sort",
         "plan_schedule",
         "markdown_convert",
+        "document_batch",
         None,
     ]
 
@@ -125,6 +126,7 @@ def test_only_home_constructed_initially(win):
         "PDF排序",
         "计划排布",
         "Markdown转换",
+        "文档整理",
     }
     assert win._navigation._about.accessibleName() == "关于与更新"
 
@@ -258,6 +260,7 @@ def test_close_event_stops_update_worker(win, monkeypatch):
         win._pdf_sort_tab,
         win._plan_schedule_tab,
         win._markdown_tab,
+        win._document_batch_tab,
         win._about_tab,
     ):
         monkeypatch.setattr(type(tab), "closeEvent", lambda self, event: None, raising=False)
@@ -278,6 +281,7 @@ def test_close_event_respects_attendance_pending_state(win, monkeypatch):
         win._pdf_sort_tab,
         win._plan_schedule_tab,
         win._markdown_tab,
+        win._document_batch_tab,
         win._invoice_tab,
         win._about_tab,
     ):
@@ -965,7 +969,7 @@ def test_fixture_insertion_keeps_update_navigation_by_stable_id(app, monkeypatch
     specs.insert(3, _fixture_spec())
     win = MainWindow(LatestCoordinator(), specs=specs)
 
-    assert len(win._navigation._items) == 11
+    assert len(win._navigation._items) == 12
     assert win._navigation._items["fixture_tool"].text(0) == "夹具工具"
     assert win._spec_by_id["fixture_tool"].history_key == "fixture_tool"
     # 关于页被顺延，导航仍按 ID 命中。

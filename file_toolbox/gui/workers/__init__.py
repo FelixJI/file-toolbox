@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .attendance_worker import AttendanceWorker
+    from .document_batch_worker import DocumentBatchWorker
     from .excel_merge_worker import ExcelMergeWorker
     from .invoice_worker import InvoiceParseWorker
     from .pdf_sort_worker import PdfSortWorker
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AttendanceWorker",
+    "DocumentBatchWorker",
     "ExcelMergeWorker",
     "InvoiceParseWorker",
     "PdfGenerateWorker",
@@ -26,6 +28,7 @@ __all__ = [
 
 _WORKER_MODULES = {
     "AttendanceWorker": "attendance_worker",
+    "DocumentBatchWorker": "document_batch_worker",
     "ExcelMergeWorker": "excel_merge_worker",
     "InvoiceParseWorker": "invoice_worker",
     "PdfGenerateWorker": "pdf_worker",
