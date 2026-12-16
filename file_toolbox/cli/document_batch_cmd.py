@@ -1,10 +1,11 @@
 """CLI 专用文档清单入口；默认为无日志、无历史的只读预览。"""
 
-import json
 from pathlib import Path
 
 import typer
 
+from file_toolbox.cli.document_batch_review import run_review
+from file_toolbox.cli.document_batch_review import visible_json as _visible_json
 from file_toolbox.core.document_batch import (
     RootMap,
     ScanCancelled,
@@ -29,10 +30,6 @@ def _roots(args: list[str]) -> RootMap:
             raise ValueError("--root 的 ID 不得重复")
         roots[root_id] = Path(path)
     return RootMap(roots)
-
-
-def _visible_json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False).encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def _print_record(record: ScanRecord) -> None:
@@ -63,16 +60,46 @@ def document_batch(
     roots: list[str] | None = typer.Option(None, "--root", help="显式根，格式 ID=目录，可重复"),
     rules_path: Path | None = typer.Option(None, "--rules", help="显式 UTF-8 JSON 命名规则"),
     exclude: list[Path] | None = typer.Option(None, "--exclude", help="排除文件或目录，可重复"),
-    output: Path | None = typer.Option(None, "--output", "-o", help="清单路径，须为新 .jsonl 文件"),
-    yes: bool = typer.Option(False, "--yes", help="确认写清单，须同时指定 --output"),
+    output: Path | None = typer.Option(
+        None, "--output", "-o", help="清单 .jsonl 或审阅报告 .json 新路径"
+    ),
+    yes: bool = typer.Option(False, "--yes", help="确认写入，须同时指定输出路径"),
+    review: bool = typer.Option(False, "--review", help="按需提取正文并比较候选（离线）"),
+    decisions: Path | None = typer.Option(
+        None, "--decisions", help="在审阅中加载并校验已有人工决定 JSON"
+    ),
+    decision_output: Path | None = typer.Option(
+        None, "--decision-output", help="人工决定草稿的新 .json 路径"
+    ),
+    compare: list[str] | None = typer.Option(
+        None, "--compare", help="显式 A/B，按顺序传入两次 ROOT_ID:相对路径"
+    ),
 ) -> None:
     """按来源扫描文档、捕获命名字段并按字节归组；默认仅预览。"""
     try:
         root_map = _roots(roots or [])
-        if yes and output is None:
-            raise ValueError("--yes 须同时指定 --output")
+        if not review:
+            if decisions is not None or decision_output is not None or compare:
+                raise ValueError("人工决定或显式 A/B 须指定 --review")
+            if yes and output is None:
+                raise ValueError("--yes 须同时指定 --output")
         rules = load_rules(rules_path) if rules_path is not None else None
-        excluded = [*(exclude or []), *(p for p in (rules_path, output) if p is not None)]
+        excluded = [
+            *(exclude or []),
+            *(p for p in (rules_path, output, decisions, decision_output) if p is not None),
+        ]
+        if review:
+            run_review(
+                root_map,
+                rules=rules,
+                exclude=excluded,
+                output=output,
+                decision_output=decision_output,
+                decision_input=decisions,
+                requested=compare or [],
+                yes=yes,
+            )
+            return
         records = iter_scan(root_map, rules=rules, exclude=excluded)
         if yes and output is not None:
 

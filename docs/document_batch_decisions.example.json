@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "type": "document_review_decisions",
+  "binding": {
+    "rule_version": "document-review/1",
+    "root_ids": [
+      "demo"
+    ],
+    "naming_rules": [],
+    "naming_overrides": [],
+    "documents": [
+      {
+        "source": {
+          "root_id": "demo",
+          "relative_path": "contract-v1.txt"
+        },
+        "sha256": "08eae6a90bf23f0d7b0188b632041489c359052dc41200cd5f53266672980e89",
+        "format": "txt",
+        "status": "ok",
+        "fields": {}
+      },
+      {
+        "source": {
+          "root_id": "demo",
+          "relative_path": "contract-v2.txt"
+        },
+        "sha256": "66da799953fcfca5ba47e7f8bcb66fd1ab7d70d739c292c704e55aad10e50b9b",
+        "format": "txt",
+        "status": "ok",
+        "fields": {}
+      },
+      {
+        "source": {
+          "root_id": "demo",
+          "relative_path": "supplement.txt"
+        },
+        "sha256": "5f7810e3f6566255d1567d1396ad57f52039fc2ce1972f30e8210964f5808ad2",
+        "format": "txt",
+        "status": "ok",
+        "fields": {}
+      }
+    ],
+    "scan_coverage_issues": []
+  },
+  "groups": [
+    {
+      "members": [
+        {
+          "root_id": "demo",
+          "relative_path": "contract-v1.txt"
+        },
+        {
+          "root_id": "demo",
+          "relative_path": "contract-v2.txt"
+        }
+      ],
+      "state": "reviewed",
+      "representative": {
+        "root_id": "demo",
+        "relative_path": "contract-v1.txt"
+      }
+    },
+    {
+      "members": [
+        {
+          "root_id": "demo",
+          "relative_path": "supplement.txt"
+        }
+      ],
+      "state": "supplement",
+      "representative": null
+    }
+  ],
+  "manual_reviews": [
+    {
+      "source": {
+        "root_id": "demo",
+        "relative_path": "contract-v1.txt"
+      },
+      "signature": "unconfirmed",
+      "approval": "unconfirmed",
+      "validity": "unconfirmed"
+    }
+  ]
+}

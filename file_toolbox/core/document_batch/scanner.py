@@ -152,6 +152,8 @@ def _fingerprint(
     before: os.stat_result,
     parents: _DirectoryChain,
     cancel_check: Callable[[], bool] | None,
+    *,
+    capture: bytearray | None = None,
 ) -> str:
     digest = hashlib.sha256()
     total = 0
@@ -170,12 +172,71 @@ def _fingerprint(
             if total > before.st_size:
                 raise _FileChanged
             digest.update(block)
+            if capture is not None:
+                capture.extend(block)
         if total != before.st_size or not _same_file(handle_before, os.fstat(stream.fileno())):
             raise _FileChanged
         _check_directories(parents, cancel_check)
         if not _same_file(before, path.lstat()):
             raise _FileChanged
     return digest.hexdigest()
+
+
+class ScanInputChanged(Exception):
+    """A later read could not be bound to the successful #187 scan record."""
+
+
+def read_scan_bytes(
+    roots: RootMap,
+    record: ScanRecord,
+    *,
+    max_bytes: int,
+    cancel_check: Callable[[], bool] | None = None,
+) -> bytearray:
+    """Read bounded bytes using the scanner's own fingerprint and link checks."""
+    if record.size is not None and record.size > max_bytes:
+        raise ValueError("输入超过提取大小上限")
+    capture = bytearray()
+    _verify_scan_input(roots, record, cancel_check, capture=capture)
+    return capture
+
+
+def verify_scan_fingerprint(
+    roots: RootMap, record: ScanRecord, *, cancel_check: Callable[[], bool] | None = None
+) -> None:
+    """Recheck a #187 fingerprint without retaining bytes, including unparsed formats."""
+    _verify_scan_input(roots, record, cancel_check)
+
+
+def _verify_scan_input(
+    roots: RootMap,
+    record: ScanRecord,
+    cancel_check: Callable[[], bool] | None,
+    *,
+    capture: bytearray | None = None,
+) -> None:
+    if record.status != "ok" or record.sha256 is None or record.size is None:
+        raise ValueError("只能读取已扫描并取得指纹的普通文件")
+    path = roots.path_for(record.source)
+    root = roots.paths[record.source.root_id]
+    chain: _DirectoryChain = ()
+    try:
+        for parent in reversed(path.parents):
+            if parent == root or parent.is_relative_to(root):
+                check_cancel(cancel_check)
+                info = parent.lstat()
+                if not stat.S_ISDIR(info.st_mode) or _is_link(info):
+                    raise _DirectoryChanged
+                chain += ((parent, info),)
+        before = path.lstat()
+        if (
+            not _is_regular(before)
+            or before.st_size != record.size
+            or _fingerprint(path, before, chain, cancel_check, capture=capture) != record.sha256
+        ):
+            raise _FileChanged
+    except (_DirectoryChanged, _FileChanged, FileNotFoundError, NotADirectoryError) as error:
+        raise ScanInputChanged from error
 
 
 def _scan_file(
