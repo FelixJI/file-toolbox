@@ -64,7 +64,11 @@ def _generate(window, monkeypatch, *paths, merge=False, merge_name="joined.pdf")
 
 
 def _pick(source, row):
-    source.ui.table_files.selectRow(row)
+    table = source.ui.table_files
+    table.selectionModel().select(
+        table.model().index(row, 0),
+        QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+    )
     return source.ui.btn_open_sort
 
 
