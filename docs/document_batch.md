@@ -1,8 +1,8 @@
 # 文档批量扫描与清单（#187）
 
-`document-batch` 是独立的 CLI 工作流。它从显式根递归扫描文件，用标准库分块计算 SHA-256，
-按字节归组；格式只由扩展名标记，不解析正文、Office 或 PDF 结构，不运行 AI，不删除或改写文档。
-核心和该 CLI 无需 Qt 或 Office COM，也不读取应用设置或写应用日志、历史。
+`document-batch` 默认从显式根递归扫描文件，用标准库分块计算 SHA-256，按字节归组；
+格式只由扩展名标记，不解析正文。需要解析和比较候选时，请显式使用[离线审阅模式（#188）](document_batch_review.md)。
+两种模式都不运行 AI，不删除或改写文档，无需 Qt 或 Office COM，也不读取应用设置或写应用日志、历史。
 
 ## CLI
 
@@ -88,5 +88,5 @@ except ScanCancelled:
 
 `RootMap` 可在新环境按同一组根 ID 重绑；`path_for` 只恢复相对定位，不验证当前文件的内容或链接。
 调用方可以用 `group_by_content(records)` 保留组内所有 `ScanRecord`，或自行消费迭代器。
-后续决策失效检查或导出校验应重读同一来源，对照成功记录的 SHA-256，不得用时间戳或同组其他项目的来源代替。
-`write_manifest(output, roots, records)` 是显式写操作；CLI 在 `--yes` 后才调用它。
+后续决策失效检查应从显式根重新扫描并对照成功记录的 SHA-256，不得用时间戳或同组其他项目的来源代替；
+正文提取重用同一指纹契约。`write_manifest(output, roots, records)` 是显式写操作；CLI 在 `--yes` 后才调用它。
