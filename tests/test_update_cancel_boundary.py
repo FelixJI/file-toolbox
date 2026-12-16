@@ -209,7 +209,7 @@ def win(app, monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     manager = Manager()
     window = MainWindow(coordinator(manager))
-    window._tabs.setCurrentIndex(10)  # 下载只能从关于页更新面板发起(#129)
+    window.navigate_to("about")  # 下载只能从关于页更新面板发起(#129)
     window._pending_update = window._update_worker._coordinator.check()
     return window
 
@@ -312,7 +312,7 @@ def test_gui_refuses_update_while_business_thread_runs(
     monkeypatch.chdir(tmp_path)
     manager = Manager()
     window = MainWindow(coordinator(manager))
-    window._ensure_tab(7)
+    window.navigate_to("pdf_sort")
     window._pending_update = window._update_worker._coordinator.check()
     release, entered = Event(), Event()
 
@@ -345,7 +345,7 @@ def test_gui_refuses_update_while_business_thread_runs(
         assert window._download_request is None, "运行中业务不能进入 SDK 更新提交链"
         assert manager.downloads == manager.applies == 0
         assert warnings == ["后台任务尚未结束"]
-        assert window._tabs.isEnabled()
+        assert window._stack.isEnabled()
     finally:
         release.set()
         assert business.wait(5000)
@@ -355,7 +355,95 @@ def test_gui_refuses_update_while_business_thread_runs(
         window.close()
 
 
-@pytest.mark.parametrize("outcome", ["cancel", "failure", "apply", "closing-cancel"])
+@pytest.mark.parametrize("duplicate_scan", [False, True])
+def test_debounced_preview_waits_for_update_unlock(app, monkeypatch, tmp_path, duplicate_scan):
+    from PySide6.QtCore import QEventLoop, QTimer
+
+    from file_toolbox.gui.workers.file_scan_worker import FileScanWorker
+
+    def until(predicate):
+        if predicate():
+            return
+        loop = QEventLoop()
+        poll = QTimer()
+        poll.timeout.connect(lambda: loop.quit() if predicate() else None)
+        poll.start(5)
+        QTimer.singleShot(5000, loop.quit)
+        loop.exec()
+        assert predicate()
+
+    monkeypatch.chdir(tmp_path)
+    manager = Manager()
+    service = coordinator(manager)
+    window = MainWindow(service)
+    page = window._rename_tab
+    source = tmp_path / "synthetic.txt"
+    source.write_text("fixture")
+    page.selected_files = [source]
+    page.operations = [{"type": "add_prefix", "params": {"text": "preview_"}}]
+    page.PREVIEW_DEBOUNCE_MS = 1
+    tracked, elapsed = [], []
+    page._task.on_worker_tracked = lambda worker: tracked.append(type(worker).__name__)
+    page._preview_timer.timeout.connect(lambda: elapsed.append(True))
+    entered, release = Event(), Event()
+    scan_entered, scan_release = Event(), Event()
+    scan_run = FileScanWorker.run
+
+    def held_scan(worker):
+        scan_entered.set()
+        assert scan_release.wait(10)
+        scan_run(worker)
+
+    if duplicate_scan:
+        monkeypatch.setattr(FileScanWorker, "run", held_scan)
+
+    def held_download():
+        entered.set()
+        assert release.wait(10)
+
+    manager.after_progress = held_download
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Apply)
+    window._on_update_checked(service.check())
+    window._open_update_page()
+    update = window._update_worker
+    update.start()
+    try:
+        page._refresh_preview()
+        assert page._preview_timer.isActive()
+        window._update_tab.btn_download_update.click()
+        assert entered.wait(5) and not page.isEnabled()
+        until(lambda: bool(elapsed))  # 再现计时器在更新已经加锁时到期。
+        assert tracked == [] and page.worker is None
+        if duplicate_scan:
+            # 在解锁处理本身插入扫描，确定性抢在恢复计时器到期前。
+            restore = window._restore_retry_affordances
+
+            def restore_then_scan():
+                restore()
+                page._queue_import([source], page._is_file_supported)
+
+            monkeypatch.setattr(window, "_restore_retry_affordances", restore_then_scan)
+        window._update_tab.btn_cancel_update.click()
+        release.set()
+        if duplicate_scan:
+            until(lambda: scan_entered.is_set() and len(elapsed) >= 2)
+            assert tracked == ["FileScanWorker"] and page._preview_snapshot is None
+            scan_release.set()
+        until(lambda: window._download_request is None and page._preview_snapshot is not None)
+        expected = ["FileScanWorker"] if duplicate_scan else []
+        assert page.isEnabled() and tracked == [*expected, "RenamePreviewWorker"]
+        assert page.selected_files == [source] and source.read_text() == "fixture"
+        assert not (tmp_path / "preview_synthetic.txt").exists()
+    finally:
+        scan_release.set()
+        release.set()
+        window.close()
+        until(lambda: window._close_finished)
+
+
+@pytest.mark.parametrize(
+    "outcome", ["cancel", "failure", "apply", "closing-cancel", "closing-apply"]
+)
 def test_gui_update_excludes_new_business_until_result(app, monkeypatch, tmp_path, outcome):
     from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtTest import QTest
@@ -363,8 +451,8 @@ def test_gui_update_excludes_new_business_until_result(app, monkeypatch, tmp_pat
     monkeypatch.chdir(tmp_path)
     manager = Manager()
     window = MainWindow(coordinator(manager))
-    window._tabs.setCurrentIndex(6)
-    window._tabs.setCurrentIndex(10)  # 构造关于页更新面板:下载的唯一发起入口
+    window.navigate_to("excel_merge")
+    window.navigate_to("about")  # 构造关于页更新面板:下载的唯一发起入口
     window._pending_update = window._update_worker._coordinator.check()
     entered, release = Event(), Event()
 
@@ -374,7 +462,10 @@ def test_gui_update_excludes_new_business_until_result(app, monkeypatch, tmp_pat
         if outcome == "failure":
             raise OSError("fake download failed")
 
-    manager.after_progress = download_boundary
+    if outcome == "closing-apply":
+        manager.at_apply = download_boundary
+    else:
+        manager.after_progress = download_boundary
     monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Apply)
     monkeypatch.setattr(QMessageBox, "warning", lambda *a: None)
     monkeypatch.setattr(QApplication, "quit", lambda: None)
@@ -384,18 +475,25 @@ def test_gui_update_excludes_new_business_until_result(app, monkeypatch, tmp_pat
         window._start_download()
         assert entered.wait(5)
         # 容器保持可用(可切换查看),业务页被锁定且历史按钮禁用;更新面板可操作
-        assert window._tabs.isEnabled()
+        assert window._stack.isEnabled()
         assert not window._excel_merge_tab.isEnabled() and not window.btn_history.isEnabled()
         assert window._update_tab.isEnabled()
         clicked = []
         window._excel_merge_tab.ui.btn_merge.clicked.connect(lambda: clicked.append(True))
         QTest.mouseClick(window._excel_merge_tab.ui.btn_merge, Qt.MouseButton.LeftButton)
         assert clicked == []
-        if outcome in {"cancel", "closing-cancel"}:
+        if outcome == "cancel":
             window._on_download_cancel()
             assert not window._excel_merge_tab.isEnabled(), "仅提出取消不能提前恢复业务入口"
-        if outcome == "closing-cancel":
-            assert not window.close()
+        request = window._download_request
+        if outcome in {"closing-cancel", "closing-apply"}:
+            assert request is not None and not window.close()
+            if outcome == "closing-cancel":
+                with pytest.raises(UpdateCancelled):
+                    request.check_cancelled()
+            else:
+                assert request.applying
+                request.check_cancelled()  # 已提交后关闭不能反向取消。
         release.set()
         loop = QEventLoop()
         timer = QTimer()
@@ -404,15 +502,15 @@ def test_gui_update_excludes_new_business_until_result(app, monkeypatch, tmp_pat
         QTimer.singleShot(5000, loop.quit)
         loop.exec()
         assert window._download_request is None
-        if outcome in {"apply", "closing-cancel"}:
+        if outcome in {"apply", "closing-cancel", "closing-apply"}:
             # apply 后走关窗流程/取消期间关窗:整体禁用
-            assert not window._tabs.isEnabled() and not window.btn_history.isEnabled()
+            assert not window._stack.isEnabled() and not window.btn_history.isEnabled()
         else:
-            window._tabs.setCurrentIndex(0)
-            assert window._tabs.isEnabled() and window.btn_history.isEnabled()
+            window.navigate_to("rename")
+            assert window._stack.isEnabled() and window.btn_history.isEnabled()
             assert window._excel_merge_tab.isEnabled()
         assert manager.downloads == 1
-        assert manager.applies == (1 if outcome == "apply" else 0)
+        assert manager.applies == (1 if outcome in {"apply", "closing-apply"} else 0)
     finally:
         release.set()
         update.quit()

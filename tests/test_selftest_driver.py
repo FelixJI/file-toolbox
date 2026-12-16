@@ -372,7 +372,19 @@ def _run_mode(app, monkeypatch, tmp_path, mode: str) -> tuple[int, dict]:
 
 def test_execute_selftest_pure_then_reopen_e2e(app, monkeypatch, tmp_path):
     """pure:全场景真实执行并读回;reopen:同数据根历史 + 真实 HistoryDialog 撤销。"""
+    from file_toolbox.gui.dialogs.update_tab import UpdateTab
+
+    clicked_on_about = []
+    original = UpdateTab._on_download_clicked
+
+    def observe_download(panel):
+        win = panel.window()
+        clicked_on_about.append(win._current_tool_id == "about" and panel.isVisible())
+        original(panel)
+
+    monkeypatch.setattr(UpdateTab, "_on_download_clicked", observe_download)
     code, payload = _run_mode(app, monkeypatch, tmp_path, "pure")
+    assert clicked_on_about == [True]
     assert code == 0, json.dumps(payload, ensure_ascii=False)
     statuses = {item["name"]: item["status"] for item in payload["scenarios"]}
     assert statuses == {
@@ -403,6 +415,71 @@ def test_execute_selftest_pure_then_reopen_e2e(app, monkeypatch, tmp_path):
             .with_name(Path(restored).name.replace("selftest", "ftb-renamed"))
             .exists()
         )
+
+
+def test_failed_update_scenario_stops_full_and_releases_fake_before_close(
+    app, monkeypatch, tmp_path
+):
+    """下载已锁定且取消入口不可用，不得继续执行 Office 场景。"""
+    from file_toolbox.gui import selftest_driver as driver
+    from file_toolbox.gui.dialogs.update_tab import UpdateTab
+    from file_toolbox.gui.main_window import MainWindow
+
+    releases_at_close = []
+    coordinators = []
+    office_calls = []
+    real_close = MainWindow.closeEvent
+    real_begin_download = UpdateTab.begin_download
+
+    def run_update(ctx):
+        coordinators.append(ctx.coordinator)
+        return driver._scenario_update_mutex(ctx)
+
+    def hide_cancel(panel, version):
+        real_begin_download(panel, version)
+        panel.btn_cancel_update.hide()
+
+    def office(ctx):
+        office_calls.append(ctx.window._business_tabs_locked)
+        return driver._pass("pdf_office")
+
+    def observe_close(window, event):
+        releases_at_close.append(coordinators[0].release.is_set())
+        real_close(window, event)
+
+    monkeypatch.setattr(
+        driver,
+        "_scenarios_for",
+        lambda _mode: [("update_mutex", run_update), ("pdf_office", office)],
+    )
+    monkeypatch.setattr(UpdateTab, "begin_download", hide_cancel)
+    monkeypatch.setattr(MainWindow, "closeEvent", observe_close)
+    code, payload = _run_mode(app, monkeypatch, tmp_path, "full")
+    assert code == driver.EXIT_FAIL and coordinators[0].download_calls == 1
+    assert "取消按钮不可用" in payload["scenarios"][0]["detail"]
+    assert office_calls == [] and len(payload["scenarios"]) == 1
+    assert releases_at_close and all(releases_at_close)
+
+
+def test_update_selftest_rejects_cosmetic_cancel_without_terminal_result(
+    app, monkeypatch, tmp_path
+):
+    from file_toolbox.gui import selftest_driver as driver
+    from file_toolbox.gui.main_window import MainWindow
+
+    def false_cancel(window):
+        window._download_request = None
+        window._restore_retry_affordances()
+
+    monkeypatch.setattr(driver, "_WAIT_FAST_S", 1.0)
+    monkeypatch.setattr(
+        driver, "_scenarios_for", lambda _mode: [("update_mutex", driver._scenario_update_mutex)]
+    )
+    monkeypatch.setattr(MainWindow, "_on_download_cancel", false_cancel)
+    code, payload = _run_mode(app, monkeypatch, tmp_path, "pure")
+    assert code == driver.EXIT_FAIL
+    assert [item["status"] for item in payload["scenarios"]] == ["fail"]
+    assert "等待条件超时" in payload["scenarios"][0]["detail"]
 
 
 def test_execute_selftest_full_without_office_is_evidence_missing(app, monkeypatch, tmp_path):

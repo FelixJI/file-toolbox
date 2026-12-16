@@ -14,6 +14,8 @@ class TaskLifecycle:
         self._owner = owner
         self.worker: QThread | None = None
         self.close_pending = False
+        self._owner_closing = False
+        self._on_owner_ready: Callable[[], None] | None = None
         # start 前观察缝(--selftest 驱动专用):track 是页面启动 worker 的唯一
         # 统一注册点,在此回调订阅可严格先于 worker.start(),消除"启动后才连接"
         # 的发射竞态(工作线程可能立即失败/立即清理告警)。正常 GUI 不设置
@@ -21,8 +23,12 @@ class TaskLifecycle:
         self.on_worker_tracked: Callable[[QThread], None] | None = None
 
     @property
+    def closing(self) -> bool:
+        return self.close_pending or self._owner_closing
+
+    @property
     def busy(self) -> bool:
-        return self.worker is not None or self.close_pending
+        return self.worker is not None or self.closing
 
     def track(self, worker: QThread) -> None:
         if self.busy:
@@ -51,15 +57,33 @@ class TaskLifecycle:
         if callable(cancel):
             cancel()
 
+    def begin_owner_close(self, on_ready: Callable[[], None]) -> bool:
+        """主窗口先封住新的业务入口，再等任务消费真正的 finished。"""
+        self._owner_closing = True
+        if self.worker is None and not self.close_pending:
+            return False
+        self._on_owner_ready = on_ready
+        if self.worker is not None:
+            self._request_worker_close()
+        return True
+
     def defer_close(self, event: QCloseEvent) -> bool:
         if self.worker is None:
             return False
-        if not self.close_pending:
-            self.close_pending = True
-            self.cancel()
+        self._request_worker_close()
         event.ignore()
         return True
 
+    def _request_worker_close(self) -> None:
+        if not self.close_pending:
+            self.close_pending = True
+            self.cancel()
+
     def _resume_close(self) -> None:
         self.close_pending = False
-        self._owner.window().close()
+        ready = self._on_owner_ready
+        self._on_owner_ready = None
+        if ready is not None:
+            ready()
+        elif not self._owner_closing:
+            self._owner.window().close()

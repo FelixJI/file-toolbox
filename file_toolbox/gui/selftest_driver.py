@@ -39,6 +39,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.paths import current_data_root
+from file_toolbox.common.tool_registry import ABOUT_TOOL_ID
 from file_toolbox.core.attendance import AttendancePlan
 from file_toolbox.core.batch_pdf.engine_manager import ProbeState
 from file_toolbox.core.office_capability import format_status, tool_capability_statuses
@@ -319,14 +320,10 @@ def _switch_to_tab[TabT: QWidget](
     ctx: _SelftestContext, tool_id: str, tab_type: type[TabT]
 ) -> TabT:
     """按稳定 ID 切换到登记页并返回已构造页面(按具体类型窄化)。"""
-    index = next((i for i, spec in enumerate(ctx.window._specs) if spec.tool_id == tool_id), -1)
-    if index < 0:
-        raise RuntimeError(f"登记中不存在工具: {tool_id}")
-    ctx.window._tabs.setCurrentIndex(index)
-    spec = ctx.window._specs[index]
-    widget = getattr(ctx.window, spec.attr, None)
-    if widget is None:
-        raise RuntimeError(f"页面未构造: {tool_id}")
+    if not ctx.window.navigate_to(tool_id):
+        raise RuntimeError(f"无法打开工具 {tool_id}: {ctx.window.statusBar().currentMessage()}")
+    spec = ctx.window._spec_by_id[tool_id]
+    widget = getattr(ctx.window, spec.attr)
     if not isinstance(widget, tab_type):
         raise RuntimeError(f"页面类型不符: {tool_id} → {type(widget).__name__}")
     return widget
@@ -404,15 +401,14 @@ def _observe_task_problems(
 def _scenario_pages(ctx: _SelftestContext) -> ScenarioOutcome:
     """切页:全部登记页懒构造成功,无页面加载错误。"""
     window = ctx.window
-    for index in range(window._tabs.count()):
-        window._tabs.setCurrentIndex(index)
+    for spec in window._specs:
+        if not window.navigate_to(spec.tool_id):
+            return _fail("pages", f"无法打开 {spec.tool_id}: {window.statusBar().currentMessage()}")
         _settle(ctx.app, 10)
-        if window._tab_error_message is not None:
-            return _fail("pages", f"切到第 {index} 页失败: {window._tab_error_message}")
     unfilled = [spec.tool_id for spec in window._specs if getattr(window, spec.attr, None) is None]
     if unfilled:
         return _fail("pages", f"页面未构造: {unfilled}")
-    return _pass("pages", artifacts={"tabs": window._tabs.count()})
+    return _pass("pages", artifacts={"tabs": window._stack.count()})
 
 
 def _scenario_rename(ctx: _SelftestContext) -> ScenarioOutcome:
@@ -717,21 +713,53 @@ def _scenario_update_mutex(ctx: _SelftestContext) -> ScenarioOutcome:
         _WAIT_FAST_S,
     )
     window._update_banner.click()  # 横幅 → 打开关于页更新面板(仅导航,不下载)
-    _wait_until(ctx.app, lambda: window._update_tab is not None, _WAIT_FAST_S)
-    window._start_download()  # 确认框自动 Apply
+    _settle(ctx.app)
+    update_tab = window._update_tab
+    if (
+        window._current_tool_id != ABOUT_TOOL_ID
+        or window._about_tab is None
+        or window._stack.currentWidget() is not window._about_tab
+        or update_tab is None
+    ):
+        return _fail("update_mutex", "更新横幅未打开关于页")
+    downloads_before_click = coordinator.download_calls
+    if window._download_request is not None or downloads_before_click:
+        return _fail("update_mutex", "横幅只能导航，不能直接下载")
+    if (
+        not update_tab.btn_download_update.isVisible()
+        or not update_tab.btn_download_update.isEnabled()
+    ):
+        return _fail("update_mutex", "下载按钮不可用")
+    update_tab.btn_download_update.click()  # 真实按钮，确认框自动 Apply
     _wait_until(ctx.app, lambda: coordinator.download_calls == 1, _WAIT_FAST_S)
     rename_tab = getattr(window, "_rename_tab", None)
     if rename_tab is None:
         return _fail("update_mutex", "rename 页未构造,无法验证业务锁")
     if rename_tab.isEnabled():
         return _fail("update_mutex", "下载期间业务页未锁定")
-    update_tab = window._update_tab
-    if update_tab is None or not update_tab.isEnabled():
+    if not update_tab.isEnabled():
         return _fail("update_mutex", "下载期间更新面板不可用")
-    if update_tab.btn_cancel_update.isHidden():
-        return _fail("update_mutex", "下载期间取消按钮不可见")
-    update_tab.btn_cancel_update.click()  # 真实取消入口
-    _wait_until(ctx.app, lambda: window._download_request is None, _WAIT_FAST_S)
+    if not update_tab.btn_cancel_update.isVisible() or not update_tab.btn_cancel_update.isEnabled():
+        return _fail("update_mutex", "下载期间取消按钮不可用")
+    request = window._download_request
+    if request is None:
+        return _fail("update_mutex", "下载请求缺失")
+    terminal: list[UpdateApplyStatus] = []
+
+    def observed(candidate: UpdateRequest, result: UpdateApplyResult) -> None:
+        if candidate is request:
+            terminal.append(result.status)
+
+    worker.applied.connect(observed)
+    try:
+        update_tab.btn_cancel_update.click()  # 真实取消入口
+        _wait_until(
+            ctx.app, lambda: bool(terminal) and window._download_request is None, _WAIT_FAST_S
+        )
+    finally:
+        worker.applied.disconnect(observed)
+    if terminal != [UpdateApplyStatus.CANCELLED]:
+        return _fail("update_mutex", f"当前下载未正常取消，实际终态：{terminal}")
     if not rename_tab.isEnabled():
         return _fail("update_mutex", "取消后业务页未解锁")
     if coordinator.download_calls != 1:
@@ -741,6 +769,7 @@ def _scenario_update_mutex(ctx: _SelftestContext) -> ScenarioOutcome:
         artifacts={
             "download_calls": coordinator.download_calls,
             "locked_then_unlocked": True,
+            "cancelled": True,
         },
     )
 
@@ -1354,23 +1383,30 @@ def _execute_selftest(
             from file_toolbox.gui.main_window import MainWindow
 
             window = MainWindow(coordinator=coordinator)
-            window.show()
-            _settle(app)
-            ctx = _SelftestContext(
-                app=app,
-                window=window,
-                workdir=workdir,
-                coordinator=coordinator,
-                boxes=boxes,
-                outcomes=outcomes,
-            )
             try:
+                window.show()
+                _settle(app)
+                ctx = _SelftestContext(
+                    app=app,
+                    window=window,
+                    workdir=workdir,
+                    coordinator=coordinator,
+                    boxes=boxes,
+                    outcomes=outcomes,
+                )
                 for name, scenario in _scenarios_for(mode):
-                    outcomes.append(_run_scenario(name, scenario, ctx))
+                    outcome = _run_scenario(name, scenario, ctx)
+                    outcomes.append(outcome)
+                    if name == "update_mutex" and outcome.status != "pass":
+                        # 下载锁未被证实已解除，不能通过直调页面方法继续 full 场景。
+                        break
             finally:
                 # 真实关闭路径收尾(F1):任务均已等真实 finished;若仍有收尾中的
                 # worker,closeEvent 协作延迟——超 close_wait_s 先写失败报告,但
                 # 保留窗口/worker 与事件循环继续等真实关闭,绝不主动退出/强杀。
+                # 场景可能在点击下载后失败，未走到取消按钮；先放行 fake，
+                # 否则下面等待真实 finished 会和外层 finally 互等。
+                coordinator.release.set()
                 window.close()
                 exceeded = False
                 while window.isVisible():
@@ -1395,7 +1431,6 @@ def _execute_selftest(
                                 boxes,
                             )
     finally:
-        coordinator.release.set()
         app.setQuitOnLastWindowClosed(previous_quit_on_close)
     exit_code = _aggregate(outcomes)
     # 终版报告写失败同样保留为非零结果,不让 driver 以异常逃出(F1)

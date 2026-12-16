@@ -42,7 +42,16 @@ class OfficeAppNeed:
     engines: tuple[str, ...] = ("office",)
 
 
-# 系统页稳定 ID:主窗口导航/登记查找按 ID 定位,不依赖标签序号。
+class NavigationGroup(StrEnum):
+    """侧栏展示分组（与业务锁使用的 ToolCategory 无关），声明顺序即显示顺序。"""
+
+    FILES = "文件管理"
+    DOCUMENTS = "文档处理"
+    TABLES = "表格处理"
+    INVOICES = "票据处理"
+
+
+# 系统页稳定 ID:主窗口导航/登记查找按 ID 定位,不依赖页面序号。
 # 更新功能内嵌于关于页(update_tab.UpdateTab 面板),不再是独立标签页。
 ABOUT_TOOL_ID = "about"
 
@@ -52,7 +61,7 @@ class ToolSpec:
     """单个工具的登记项(页面、历史与 CLI 能力的唯一来源)。
 
     tool_id: 稳定标识;业务工具的历史键与之一致。
-    label: 标签栏显示名(保持既有用户可见顺序与名称)。
+    label: 工具显示名(保留既有名称)。
     capability: 能力名(关于页简介/CLI help 的组成单元)。
     gui_module / gui_class: GUI 页模块与类名,供懒工厂 importlib 导入。
     attr: 主窗口保存页面实例的属性名(懒构造登记/业务锁/关闭收尾)。
@@ -77,6 +86,12 @@ class ToolSpec:
     # 及系统页),不因任何引擎缺失受影响。
     office_needs: tuple[OfficeAppNeed, ...] = ()
     requires_pandoc: bool = False
+    # 仅展示数据，不影响历史、CLI 与业务锁；同组同序时保留登记相对顺序。
+    group: NavigationGroup = NavigationGroup.FILES
+    order: int = 0
+    icon_name: str = "document"
+    description: str = ""
+    keywords: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -161,7 +176,7 @@ def _plan_schedule_summary(data: Mapping[str, object]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 有序登记:生产页面顺序/名称的唯一来源(10 个业务页 + 更新 + 关于)。
+# 有序登记:业务能力与名称的唯一来源(10 个业务页 + 关于内嵌更新)。
 # ---------------------------------------------------------------------------
 
 TOOL_SPECS: tuple[ToolSpec, ...] = (
@@ -176,6 +191,10 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         history_key="rename",
         cli_command="rename",
         summary=_rename_summary,
+        order=10,
+        icon_name="rename",
+        description="预览并批量修改文件名称，支持历史撤销。",
+        keywords=("批量", "文件名", "撤销"),
     ),
     ToolSpec(
         tool_id="mkdir",
@@ -188,6 +207,10 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         history_key="mkdir",
         cli_command="mkdir",
         summary=_mkdir_summary,
+        order=20,
+        icon_name="folder",
+        description="按名称、编号或列表批量创建文件夹。",
+        keywords=("目录", "新建", "路径"),
     ),
     ToolSpec(
         tool_id="pdf",
@@ -200,6 +223,11 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         history_key="pdf",
         cli_command="pdf",
         summary=_pdf_summary,
+        group=NavigationGroup.DOCUMENTS,
+        order=10,
+        icon_name="pdf",
+        description="将图片和 Office 文档批量转换为 PDF。",
+        keywords=("PDF", "打印", "Office", "图片"),
         office_needs=(
             OfficeAppNeed("word", (".doc", ".docx"), engines=("office", "wps")),
             OfficeAppNeed("excel", (".xls", ".xlsx"), engines=("office", "wps")),
@@ -217,6 +245,11 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         history_key="replace",
         cli_command="replace",
         summary=_replace_summary,
+        group=NavigationGroup.DOCUMENTS,
+        order=30,
+        icon_name="replace",
+        description="在多个文档中查找并批量替换内容。",
+        keywords=("查找", "替换", "文本", "Office"),
         office_needs=(
             OfficeAppNeed("word", (".doc", ".docx")),
             OfficeAppNeed("excel", (".xls", ".xlsx")),
@@ -233,6 +266,11 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         history_key="attendance",
         cli_command=None,  # 考勤汇总当前仅 GUI,无 CLI 子命令
         summary=_attendance_summary,
+        group=NavigationGroup.TABLES,
+        order=20,
+        icon_name="calendar",
+        description="按模板汇总人员考勤、工时和加班记录。",
+        keywords=("考勤", "工时", "打卡", "Excel"),
         office_needs=(OfficeAppNeed("excel", (".xlsx",)),),
     ),
     ToolSpec(
@@ -246,6 +284,11 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         history_key="invoice",
         cli_command="invoice",
         summary=_invoice_summary,
+        group=NavigationGroup.INVOICES,
+        order=10,
+        icon_name="receipt",
+        description="识别电子发票、去重并导出汇总表。",
+        keywords=("发票", "OFD", "PDF", "XML", "去重"),
     ),
     ToolSpec(
         tool_id="excel_merge",
@@ -258,6 +301,11 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         history_key="excel_merge",
         cli_command="excel-merge",
         summary=_excel_merge_summary,
+        group=NavigationGroup.TABLES,
+        order=10,
+        icon_name="table",
+        description="将多个 Excel 文件的工作表合并到一个工作簿。",
+        keywords=("Excel", "工作簿", "工作表", "合并"),
     ),
     ToolSpec(
         tool_id="pdf_sort",
@@ -270,6 +318,11 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         history_key="pdf_sort",
         cli_command="pdf-sort",
         summary=_pdf_sort_summary,
+        group=NavigationGroup.DOCUMENTS,
+        order=20,
+        icon_name="sort",
+        description="从 PDF 页面提取文本，按规则重新排序。",
+        keywords=("PDF", "页码", "提取", "排序"),
     ),
     ToolSpec(
         tool_id="plan_schedule",
@@ -282,6 +335,11 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         history_key="plan_schedule",
         cli_command="plan-schedule",
         summary=_plan_schedule_summary,
+        group=NavigationGroup.TABLES,
+        order=30,
+        icon_name="schedule",
+        description="读取计划表并生成按月份组织的排布结果。",
+        keywords=("计划", "月份", "排程", "Excel"),
     ),
     ToolSpec(
         tool_id="markdown_convert",
@@ -294,6 +352,10 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         history_key="markdown_convert",
         cli_command="markdown-convert",
         summary=_markdown_summary,
+        group=NavigationGroup.DOCUMENTS,
+        order=40,
+        description="将 Markdown 批量转换为 Word 或 Excel。",
+        keywords=("Markdown", "Pandoc", "Word", "Excel"),
         requires_pandoc=True,  # 仅 docx 目标;xlsx 两种模式为纯库转换
     ),
     ToolSpec(
@@ -304,6 +366,9 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         gui_class="AboutTab",
         attr="_about_tab",
         category=ToolCategory.SYSTEM,
+        icon_name="info",
+        description="查看版本、运行信息和软件更新。",
+        keywords=("版本", "关于", "更新", "代理"),
     ),
 )
 

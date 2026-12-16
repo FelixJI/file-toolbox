@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
-from PySide6.QtCore import QObject, QThread, QTimer
+from PySide6.QtCore import QEvent, QObject, QThread, QTimer
 from PySide6.QtWidgets import (
     QFileDialog,
     QListView,
@@ -51,6 +51,47 @@ class SignalManager(QObject):
         self._connections.clear()
 
 
+class _PreviewTimer(QTimer):
+    """禁用页面时保留一个待预览请求，重新启用后再走正常防抖。"""
+
+    def __init__(self, owner: QObject, task: TaskLifecycle, preview: Callable[[], None]) -> None:
+        super().__init__(owner)
+        self._owner = owner
+        self._task = task
+        self._preview = preview
+        self._deferred = False
+        self.setSingleShot(True)
+        owner.installEventFilter(self)
+
+    def dispatch(self) -> None:
+        if self._task.closing:
+            return
+        if self._blocked():
+            self._deferred = True
+            return
+        self._deferred = False
+        self._preview()
+
+    def stop(self) -> None:
+        self._deferred = False
+        super().stop()
+
+    def _blocked(self) -> bool:
+        return isinstance(self._task.worker, FileScanWorker) or (
+            isinstance(self._owner, QWidget) and not self._owner.isEnabled()
+        )
+
+    def resume_if_deferred(self) -> None:
+        if self._deferred and not self._task.closing and not self._blocked():
+            self._deferred = False
+            self.start()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.EnabledChange:
+            self.resume_if_deferred()
+        return super().eventFilter(watched, event)
+
+
 class FileImportMixin:
     """七个文件入口的扫描队列，沿用页面唯一 TaskLifecycle。"""
 
@@ -90,7 +131,7 @@ class FileImportMixin:
         *,
         unchecked: bool = False,
     ) -> None:
-        if self._task.close_pending:
+        if self._task.closing:
             return
         active = self._task.worker
         if not self._import_pending and (
@@ -114,6 +155,9 @@ class FileImportMixin:
         self._resume_import()
 
     def _resume_import(self) -> bool:
+        if self._task.closing:
+            self._discard_import_queue()
+            return False
         if self._task.busy or not self._import_pending:
             return False
         worker = self._import_pending.popleft()
@@ -131,7 +175,7 @@ class FileImportMixin:
         if (
             sender is not self._task.worker
             or generation != self._import_generation
-            or self._task.close_pending
+            or self._task.closing
         ):
             return
         self._import_changed = True
@@ -143,7 +187,7 @@ class FileImportMixin:
         if (
             cast(QObject, self).sender() is not self._task.worker
             or generation != self._import_generation
-            or self._task.close_pending
+            or self._task.closing
         ):
             return
         self._import_errors.append(message)
@@ -159,13 +203,17 @@ class FileImportMixin:
         if not self._task.finish(cast(QObject, self).sender()):
             return
         self._import_busy(False)
+        if self._task.closing:
+            self._discard_import_queue()
+            return
         if cancelled:
             self._import_cancelled()
             if current:
                 self._discard_import_queue()
-        if not self._task.close_pending and not self._resume_import():
+        if not self._resume_import():
             if current and not cancelled:
                 self._after_import()
+                self._after_import_queue_drained()
             self._import_changed = False
             if self._import_errors:
                 self._import_status(
@@ -219,6 +267,9 @@ class FileImportMixin:
     def _after_import(self) -> None:
         pass
 
+    def _after_import_queue_drained(self) -> None:
+        pass
+
 
 class BatchDialogMixin(FileImportMixin):
     """批处理对话框混入类，提供文件选择、预览刷新和工作线程管理功能"""
@@ -260,10 +311,11 @@ class BatchDialogMixin(FileImportMixin):
         # 本 mixin 总是被混入 QDialog(本身是 QObject)。用 cast 如实表达
         # "运行期 self 即为 QWidget"这一契约,以满足 Qt API 的类型要求。
         self._signal_manager = SignalManager(cast(QObject, self))
-        self._preview_timer = QTimer(cast(QObject, self))
-        self._preview_timer.setSingleShot(True)
+        self._preview_timer = _PreviewTimer(
+            cast(QObject, self), self._task, self._do_refresh_preview
+        )
         self._signal_manager.add_connection(
-            self._preview_timer.timeout, self._do_refresh_preview, "预览防抖定时器"
+            self._preview_timer.timeout, self._preview_timer.dispatch, "预览防抖定时器"
         )
 
     def _get_file_filter(self) -> str:
@@ -348,6 +400,10 @@ class BatchDialogMixin(FileImportMixin):
         if self._import_auto_preview and self._import_changed:
             self._refresh_preview()
 
+    def _after_import_queue_drained(self) -> None:
+        # 无新增文件也要消费规则变更触发的预览，不能只依据 _import_changed。
+        self._preview_timer.resume_if_deferred()
+
     def _import_cancelled(self) -> None:
         self._preview_timer.stop()
 
@@ -424,6 +480,7 @@ class BatchDialogMixin(FileImportMixin):
     def _cleanup_batch_dialog(self) -> None:
         """清理批处理对话框资源（在closeEvent中调用）"""
         self._preview_timer.stop()
+        self._discard_import_queue()
         self._stop_worker()
         self._signal_manager.disconnect_all()
         self.logger.debug(f"{self.__class__.__name__} 信号已清理")

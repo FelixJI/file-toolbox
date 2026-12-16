@@ -1,5 +1,6 @@
 """MainWindow 非业务分支与 Coordinator UI 集成补充测试。"""
 
+import os
 from collections.abc import Callable
 from unittest.mock import MagicMock
 
@@ -47,8 +48,14 @@ def app():
 
 
 @pytest.fixture
-def win(app):
+def win(app, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     return MainWindow(LatestCoordinator())
+
+
+def _materialize_all_pages(win):
+    for spec in win._specs:
+        win._ensure_page(spec.tool_id)
 
 
 def test_history_button_opens_current_tab_history(win, monkeypatch):
@@ -62,26 +69,26 @@ def test_history_button_opens_current_tab_history(win, monkeypatch):
             return 0
 
     monkeypatch.setattr("file_toolbox.gui.dialogs.history_dialog.HistoryDialog", SpyDialog)
-    win._tabs.setCurrentIndex(2)
+    win.navigate_to("pdf")
     win._open_history_for_current_tab()
     assert opened == ["pdf"]
 
 
 def test_history_button_disabled_on_about_page(win):
-    win._tabs.setCurrentIndex(10)
+    win.navigate_to("about")
     assert win.btn_history.isEnabled() is False
 
 
 def test_history_button_noop_on_about_page(win, monkeypatch):
     dialog = MagicMock()
     monkeypatch.setattr("file_toolbox.gui.dialogs.history_dialog.HistoryDialog", dialog)
-    win._tabs.setCurrentIndex(10)
+    win.navigate_to("about")
     win._open_history_for_current_tab()
     dialog.assert_not_called()
 
 
-def test_tab_tools_mapping(win):
-    assert win._tab_tools == [
+def test_navigation_history_mapping(win):
+    assert [spec.history_key for spec in win._specs] == [
         "rename",
         "mkdir",
         "pdf",
@@ -97,14 +104,15 @@ def test_tab_tools_mapping(win):
 
 
 def test_only_first_tab_constructed_initially(win):
-    """首屏只构造重命名 Tab:其余 Tab 属性为 None,但占位页保持标签/数量。"""
+    """首屏只创建重命名页，未访问的工具只显示在导航中，不创建占位页。"""
 
     assert isinstance(win._rename_tab, FileRenamerDialog)
     assert win._replace_tab is None
     assert win._update_tab is None
     assert win._about_tab is None
-    assert win._tabs.count() == 11
-    assert [win._tabs.tabText(i) for i in range(11)] == [
+    assert win._stack.count() == 1
+    labels = {item.text(0) for item in win._navigation._items.values()}
+    assert labels == {
         "重命名",
         "建文件夹",
         "生成PDF",
@@ -115,23 +123,23 @@ def test_only_first_tab_constructed_initially(win):
         "PDF排序",
         "计划排布",
         "Markdown转换",
-        "关于",
-    ]
+    }
+    assert win._navigation._about.accessibleName() == "关于与更新"
 
 
 def test_lazy_tab_materialized_on_switch(win):
-    """首次切换到懒 Tab:原位替换占位页,位置/标签不变且只构造一次。"""
+    """首次切换到未打开的工具才入栈，导航 ID 和高亮保持对应。"""
 
-    win._tabs.setCurrentIndex(3)
+    assert win.navigate_to("replace")
     assert isinstance(win._replace_tab, ContentReplaceDialog)
-    assert win._tabs.count() == 11
-    assert win._tabs.tabText(3) == "内容替换"
-    assert win._tabs.widget(3) is win._replace_tab
-    assert win._tabs.currentIndex() == 3
+    assert win._stack.count() == 2
+    assert win._stack.currentWidget().widget() is win._replace_tab
+    assert win._current_tool_id == "replace"
+    assert win._navigation._items["replace"].isSelected()
     # 已构造的 Tab 不重复构造
     before = win._replace_tab
-    win._tabs.setCurrentIndex(0)
-    win._tabs.setCurrentIndex(3)
+    win.navigate_to("rename")
+    win.navigate_to("replace")
     assert win._replace_tab is before
 
 
@@ -140,7 +148,7 @@ def test_close_event_skips_unconstructed_lazy_tabs(win, monkeypatch):
 
     assert win._attendance_tab is None
     win.closeEvent(QCloseEvent())  # 不抛错即通过
-    assert win._lazy_specs  # 未切换过的 Tab 仍未构造
+    assert set(win._page_containers) == {"rename"}  # 关闭没有构造任何新页
 
 
 def test_update_page_check_signal_wired_after_lazy_construction(win, monkeypatch):
@@ -149,7 +157,7 @@ def test_update_page_check_signal_wired_after_lazy_construction(win, monkeypatch
     starts: list[int] = []
     monkeypatch.setattr(win._update_worker, "start", lambda: starts.append(1))
     monkeypatch.setattr(win, "_trigger_check", lambda: None)
-    win._tabs.setCurrentIndex(10)
+    win.navigate_to("about")
     assert win._update_tab is not None
     win._update_tab.btn_check_update.click()
     assert starts == [1]
@@ -171,7 +179,7 @@ def test_on_check_requested_starts_worker(win, monkeypatch):
 
 
 def test_progress_clamps_to_percentage(win):
-    win._materialize_all_tabs()
+    _materialize_all_pages(win)
     win._download_request = UpdateRequest()
     win._on_update_progress(win._download_request, 140)
     assert win._update_tab._progress.value() == 100
@@ -179,7 +187,7 @@ def test_progress_clamps_to_percentage(win):
 
 
 def test_cancel_requests_worker_stop(win):
-    win._materialize_all_tabs()
+    _materialize_all_pages(win)
     win._update_worker = MagicMock()
     win._download_request = UpdateRequest()
     win._on_download_cancel()
@@ -235,7 +243,7 @@ def test_close_event_stops_update_worker(win, monkeypatch):
     worker = MagicMock()
     worker.isRunning.return_value = True
     win._update_worker = worker
-    win._materialize_all_tabs()
+    _materialize_all_pages(win)
     for tab in (
         win._rename_tab,
         win._mkdir_tab,
@@ -257,7 +265,7 @@ def test_close_event_stops_update_worker(win, monkeypatch):
 
 
 def test_close_event_respects_attendance_pending_state(win, monkeypatch):
-    win._materialize_all_tabs()
+    _materialize_all_pages(win)
     for tab in (
         win._rename_tab,
         win._mkdir_tab,
@@ -279,7 +287,7 @@ def test_close_event_respects_attendance_pending_state(win, monkeypatch):
     win._attendance_tab._task.close_pending = False
 
 
-def test_main_window_import_stays_light():
+def test_main_window_import_stays_light(tmp_path):
     """启动导入契约:构造首屏后启动链不得拉入非首屏 Tab 及其重依赖。
 
     回归:dialogs 包 __init__ 曾顶层导入全部 8 个 Tab,首屏 Tab 构造会连带把
@@ -313,7 +321,8 @@ def test_main_window_import_stays_light():
         [sys.executable, "-c", code],
         capture_output=True,
         text=True,
-        cwd=str(repo_root),
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(repo_root)},
         check=True,
     )
     assert proc.stdout.strip() == "", f"启动链被污染: {proc.stdout.strip()}"
@@ -343,7 +352,7 @@ def test_tab_materialize_import_boundaries():
         "app = QApplication([])\n"
         "from file_toolbox.gui.main_window import MainWindow\n"
         "win = MainWindow()\n"
-        "win._materialize_all_tabs()\n"
+        "for spec in win._specs: assert win.navigate_to(spec.tool_id)\n"
         "app.processEvents()\n"
         "mods = sys.modules\n"
         "leaked = {m for m in mods\n"
@@ -364,23 +373,23 @@ def test_tab_materialize_import_boundaries():
 def test_rapid_tab_toggle_constructs_each_tab_once(app):
     """快速往返切换(A→B→A、连点):每页至多构造一次,页序与标签不变(AC5)。"""
     win = MainWindow(LatestCoordinator())
-    tabs = win._tabs
-    labels_before = [tabs.tabText(i) for i in range(tabs.count())]
+    items_before = dict(win._navigation._items)
 
     for _ in range(3):
-        for idx in (0, 2, 4, 2, 0, 8, 2):
-            tabs.setCurrentIndex(idx)
+        for tool_id in ("rename", "pdf", "attendance", "pdf", "rename", "plan_schedule", "pdf"):
+            assert win.navigate_to(tool_id)
             app.processEvents()
 
-    # 每个被访问页恰构造一次:再次访问拿到同一对象
+    # 每个被访问页恰构造一次：总栈数量不因反复切换增长，导航结构不变。
     assert win._pdf_tab is not None and win._attendance_tab is not None
     assert win._plan_schedule_tab is not None
     pdf_first = win._pdf_tab
-    tabs.setCurrentIndex(2)
+    assert win.navigate_to("pdf")
     app.processEvents()
     assert win._pdf_tab is pdf_first
-    assert [tabs.tabText(i) for i in range(tabs.count())] == labels_before
-    assert tabs.currentIndex() == 2
+    assert win._stack.count() == 4
+    assert win._navigation._items == items_before
+    assert win._current_tool_id == "pdf"
 
 
 def test_tab_switch_responsive_during_slow_engine_probe(app, monkeypatch, tmp_path):
@@ -424,7 +433,6 @@ def test_tab_switch_responsive_during_slow_engine_probe(app, monkeypatch, tmp_pa
     )
 
     win = MainWindow(LatestCoordinator())
-    tabs = win._tabs
     heartbeats: list[float] = []
 
     def _beat() -> None:
@@ -436,16 +444,16 @@ def test_tab_switch_responsive_during_slow_engine_probe(app, monkeypatch, tmp_pa
     beat.start()
 
     # 切到 PDF 页(触发构造 + 异步探测被阻塞 2s),随后立即切走再切回
-    tabs.setCurrentIndex(2)
+    assert win.navigate_to("pdf")
     app.processEvents()
-    assert tabs.currentIndex() == 2
+    assert win._current_tool_id == "pdf"
     switch_costs = []
-    for idx in (0, 4, 0, 2):
+    for tool_id in ("rename", "attendance", "rename", "pdf"):
         s0 = time.monotonic()
-        tabs.setCurrentIndex(idx)
+        assert win.navigate_to(tool_id)
         app.processEvents()
         switch_costs.append(time.monotonic() - s0)
-        assert tabs.currentIndex() == idx, f"探测期间应能切至页 {idx}"
+        assert win._current_tool_id == tool_id, f"探测期间应能切至页 {tool_id}"
 
     # 阻塞期间持续运转事件循环约 2s,收心跳样本
     blocked_deadline = time.monotonic() + 2.0
@@ -517,7 +525,7 @@ def test_window_min_height_not_pinned_by_tabs(app, monkeypatch, tmp_path):
     小屏/高分屏缩放下窗口无法缩小到屏幕内。
     """
     win = MainWindow(LatestCoordinator())
-    win._materialize_all_tabs()
+    _materialize_all_pages(win)
     assert win._pdf_tab is not None and win._pdf_tab.minimumSize().isEmpty()
     assert win.minimumSizeHint().height() < 700
 
@@ -573,13 +581,13 @@ class _FakeMetaObject:
 
 
 def _materialize_about(win):
-    win._materialize_all_tabs()
+    _materialize_all_pages(win)
     assert win._about_tab is not None
     return win._about_tab
 
 
 def _materialize_update_page(win):
-    win._tabs.setCurrentIndex(10)
+    win.navigate_to("about")
     assert win._update_tab is not None
     return win._update_tab
 
@@ -798,53 +806,59 @@ def test_main_window_preserves_pending_schedule_worker(win, monkeypatch):
 
 
 @pytest.mark.parametrize("failures", [1, 2])
-def test_lazy_factory_failure_keeps_registration_and_allows_retry(win, failures):
-    from PySide6.QtWidgets import QWidget
-
+def test_lazy_factory_failure_keeps_registration_and_allows_retry(win, monkeypatch, failures):
     calls = []
-    placeholder = win._tabs.widget(1)
-    labels = [win._tabs.tabText(i) for i in range(win._tabs.count())]
+    prior = win._stack.currentWidget()
+    original = mw_mod.create_tab
 
-    def factory():
-        calls.append(True)
+    def factory(spec):
+        assert spec.tool_id == "mkdir"
+        calls.append(spec.tool_id)
         if len(calls) <= failures:
             raise RuntimeError("temporary tab failure")
-        return QWidget()
+        return original(spec)
 
-    win._lazy_specs[1] = ("建文件夹", factory, "_mkdir_tab")
+    monkeypatch.setattr(mw_mod, "create_tab", factory)
     for _ in range(failures):
-        with pytest.raises(RuntimeError, match="temporary tab failure"):
-            win._ensure_tab(1)
-        assert 1 in win._lazy_specs and win._mkdir_tab is None
-        assert win._tabs.widget(1) is placeholder
-        assert not win._tabs.signalsBlocked()
-    win._ensure_tab(1)
+        assert not win.navigate_to("mkdir")
+        assert "temporary tab failure" in win.statusBar().currentMessage()
+        assert "mkdir" not in win._page_containers and win._mkdir_tab is None
+        assert win._stack.currentWidget() is prior and win._stack.count() == 1
+        assert win._navigation._items["rename"].isSelected()
+        assert not win._navigation._items["mkdir"].isSelected()
+    assert win.navigate_to("mkdir")
     tab = win._mkdir_tab
-    assert tab is not None and win._tabs.widget(1) is tab
-    assert 1 not in win._lazy_specs
-    assert [win._tabs.tabText(i) for i in range(win._tabs.count())] == labels
-    win._ensure_tab(1)
-    assert len(calls) == failures + 1 and win._mkdir_tab is tab
+    assert tab is not None and win._stack.currentWidget().widget() is tab
+    assert win._navigation._items["mkdir"].isSelected()
+    assert win.navigate_to("mkdir")
+    assert calls == ["mkdir"] * (failures + 1) and win._mkdir_tab is tab
 
 
-def test_failed_tab_switch_reports_error_then_recovers_history_button(win):
-    from PySide6.QtWidgets import QWidget
+def test_failed_navigation_keeps_current_history_then_switches_on_retry(win, monkeypatch):
+    original = mw_mod.create_tab
+    opened = []
 
-    calls = []
+    def broken(spec):
+        raise RuntimeError("temporary tab failure")
 
-    def factory():
-        calls.append(True)
-        if len(calls) == 1:
-            raise RuntimeError("temporary tab failure")
-        return QWidget()
+    class SpyDialog:
+        def __init__(self, _history, tool, _parent):
+            opened.append(tool)
 
-    win._lazy_specs[1] = ("建文件夹", factory, "_mkdir_tab")
-    win._tabs.setCurrentIndex(1)
+        def exec(self):
+            return 0
+
+    monkeypatch.setattr(mw_mod, "create_tab", broken)
+    monkeypatch.setattr("file_toolbox.gui.dialogs.history_dialog.HistoryDialog", SpyDialog)
+    assert not win.navigate_to("mkdir")
     assert "temporary tab failure" in win.statusBar().currentMessage()
-    assert not win.btn_history.isEnabled() and win._mkdir_tab is None
-    win._tabs.setCurrentIndex(0)
-    win._tabs.setCurrentIndex(1)
+    assert win.btn_history.isEnabled() and win._mkdir_tab is None
+    win.btn_history.click()
+    monkeypatch.setattr(mw_mod, "create_tab", original)
+    assert win.navigate_to("mkdir")
     assert win.btn_history.isEnabled() and win._mkdir_tab is not None
+    win.btn_history.click()
+    assert opened == ["rename", "mkdir"]
     assert "temporary tab failure" not in win.statusBar().currentMessage()
 
 
@@ -852,14 +866,13 @@ def test_failed_tab_switch_reports_error_then_recovers_history_button(win):
 @pytest.mark.parametrize("update_state", ["uncertain", "cancelling", "applying"])
 def test_tab_switch_preserves_update_message(win, monkeypatch, failed_tab_first, update_state):
     if failed_tab_first:
-        label, original, attr = win._lazy_specs[1]
 
-        def broken():
+        def broken(spec):
             raise RuntimeError("temporary tab failure")
 
-        win._lazy_specs[1] = (label, broken, attr)
-        win._tabs.setCurrentIndex(1)
-        win._lazy_specs[1] = (label, original, attr)
+        with monkeypatch.context() as patch:
+            patch.setattr(mw_mod, "create_tab", broken)
+            assert not win.navigate_to("mkdir")
     request = UpdateRequest()
     win._download_request = request
     if update_state == "cancelling":
@@ -879,7 +892,7 @@ def test_tab_switch_preserves_update_message(win, monkeypatch, failed_tab_first,
             expected = "正在应用"
     message = win.statusBar().currentMessage()
     assert expected in message
-    win._tabs.setCurrentIndex(0 if failed_tab_first else 1)
+    win.navigate_to("rename" if failed_tab_first else "mkdir")
     assert win.statusBar().currentMessage() == message
     assert win._download_request is request
 
@@ -901,23 +914,20 @@ def test_failed_tab_restores_preexisting_update_message(win, monkeypatch, update
         else:
             win._on_update_applying(request)
     message = win.statusBar().currentMessage()
-    label, original, attr = win._lazy_specs[1]
 
-    def broken():
+    def broken(spec):
         raise RuntimeError("temporary tab failure")
 
-    win._lazy_specs[1] = (label, broken, attr)
-    win._tabs.setCurrentIndex(1)
-    assert "temporary tab failure" in win.statusBar().currentMessage()
-    # 另一个未构造页面也失败时,不能把第一次页面错误当成要恢复的业务状态。
-    other_label, _, other_attr = win._lazy_specs[2]
-    win._lazy_specs[2] = (other_label, broken, other_attr)
-    win._tabs.setCurrentIndex(2)
-    win._tabs.setCurrentIndex(0)
-    assert win.statusBar().currentMessage() == message
-    assert win._download_request is request
-    win._lazy_specs[1] = (label, original, attr)
-    win._tabs.setCurrentIndex(1)
+    with monkeypatch.context() as patch:
+        patch.setattr(mw_mod, "create_tab", broken)
+        assert not win.navigate_to("mkdir")
+        assert "temporary tab failure" in win.statusBar().currentMessage()
+        # 第二个页面也失败时，不能把第一次错误当成要恢复的更新状态。
+        assert not win.navigate_to("pdf")
+        assert win.navigate_to("rename")
+        assert win.statusBar().currentMessage() == message
+        assert win._download_request is request
+    assert win.navigate_to("mkdir")
     assert win.statusBar().currentMessage() == message
 
 
@@ -948,15 +958,14 @@ def test_fixture_insertion_keeps_update_navigation_by_stable_id(app, monkeypatch
     specs.insert(3, _fixture_spec())
     win = MainWindow(LatestCoordinator(), specs=specs)
 
-    assert win._tabs.count() == 12
-    assert win._tabs.tabText(3) == "夹具工具"
-    assert win._tab_tools[3] == "fixture_tool"
-    # 关于页被顺延,导航不依赖固定序号 10
-    assert win._update_entry_index == 11
+    assert len(win._navigation._items) == 11
+    assert win._navigation._items["fixture_tool"].text(0) == "夹具工具"
+    assert win._spec_by_id["fixture_tool"].history_key == "fixture_tool"
+    # 关于页被顺延，导航仍按 ID 命中。
     win._open_update_page()
-    assert win._tabs.currentIndex() == 11
+    assert win._current_tool_id == "about" and win._navigation._about.isChecked()
     assert win.btn_history.isEnabled() is False
-    win._tabs.setCurrentIndex(3)
+    assert win.navigate_to("fixture_tool")
     assert isinstance(win._fixture_tab, BatchFolderCreatorDialog)
     assert win.btn_history.isEnabled() is True
 
@@ -977,7 +986,7 @@ def test_fixture_history_opens_registered_tool(app, monkeypatch, tmp_path):
             return 0
 
     monkeypatch.setattr("file_toolbox.gui.dialogs.history_dialog.HistoryDialog", SpyDialog)
-    assert win._tabs.currentIndex() == 0
+    assert win._current_tool_id == "fixture_tool"
     win._open_history_for_current_tab()
     assert opened == ["fixture_tool"]
 
@@ -990,7 +999,7 @@ def test_fixture_tab_locked_and_lazy_locked_by_registry(app, monkeypatch, tmp_pa
 
     # 已构造后加锁 → 解锁
     win = MainWindow(LatestCoordinator(), specs=specs)
-    win._tabs.setCurrentIndex(3)
+    assert win.navigate_to("fixture_tool")
     win._set_business_tabs_locked(True)
     assert win._fixture_tab.isEnabled() is False
     win._set_business_tabs_locked(False)
@@ -999,7 +1008,7 @@ def test_fixture_tab_locked_and_lazy_locked_by_registry(app, monkeypatch, tmp_pa
     # 锁定期间懒构造 → 构造即禁用,系统页不受影响
     win2 = MainWindow(LatestCoordinator(), specs=specs)
     win2._set_business_tabs_locked(True)
-    win2._tabs.setCurrentIndex(3)
+    assert win2.navigate_to("fixture_tool")
     assert win2._fixture_tab is not None and win2._fixture_tab.isEnabled() is False
     win2._open_update_page()
     assert win2._update_tab is not None and win2._update_tab.isEnabled() is True
@@ -1011,7 +1020,7 @@ def test_fixture_tab_participates_in_shutdown(app, monkeypatch, tmp_path):
     specs = list(TOOL_SPECS)
     specs.insert(3, _fixture_spec())
     win = MainWindow(LatestCoordinator(), specs=specs)
-    win._tabs.setCurrentIndex(3)
+    assert win.navigate_to("fixture_tool")
     assert win._fixture_tab is not None
     calls = []
     monkeypatch.setattr(type(win._fixture_tab), "closeEvent", lambda self, event: calls.append(1))
@@ -1030,19 +1039,18 @@ def test_system_pages_relocated_still_wired_by_stable_id(app, monkeypatch, tmp_p
     specs.insert(1, about)  # 关于页(内嵌更新面板)挪到首屏业务页(重命名)之后
     win = MainWindow(LatestCoordinator(), specs=specs)
 
-    # 业务首屏保持:首 Tab 仍是重命名并被构造
-    assert win._tabs.tabText(0) == "重命名"
+    # 业务首屏仍是重命名；关于必须从底部与更新入口到达。
+    assert win._current_tool_id == "rename"
     assert isinstance(win._rename_tab, FileRenamerDialog)
-    assert win._update_entry_index == 1
+    assert "about" not in win._navigation._items
 
-    # 关于页新位置:历史禁用,统一入口导航到位,更新面板随页接线
-    win._tabs.setCurrentIndex(1)
+    win._navigation._about.click()
     assert isinstance(win._about_tab, AboutTab)
     assert win._update_tab is win._about_tab.update_panel
     assert win.btn_history.isEnabled() is False
-    win._tabs.setCurrentIndex(0)
+    win.navigate_to("rename")
     win._open_update_page()
-    assert win._tabs.currentIndex() == 1
+    assert win._current_tool_id == "about"
 
     # 业务锁分类不随位置漂移:业务页禁用,关于页(含更新面板)保持可用
     win._set_business_tabs_locked(True)
@@ -1066,5 +1074,7 @@ def test_unopened_fixture_tab_survives_business_scan_and_close(app, monkeypatch,
 def test_default_window_uses_production_registry(win):
     """未注入 specs 时使用生产登记:属性/顺序与登记一致。"""
     assert win._specs == TOOL_SPECS
-    assert [win._tabs.tabText(i) for i in range(win._tabs.count())] == [s.label for s in TOOL_SPECS]
-    assert win._update_entry_index == 10
+    assert {key: item.text(0) for key, item in win._navigation._items.items()} == {
+        spec.tool_id: spec.label for spec in TOOL_SPECS if spec.category is ToolCategory.BUSINESS
+    }
+    assert win._spec_by_id["about"].category is ToolCategory.SYSTEM
