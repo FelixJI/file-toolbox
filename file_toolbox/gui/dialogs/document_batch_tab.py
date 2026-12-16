@@ -1,8 +1,10 @@
-"""文档整理 Tab（手写 PySide6 页）：扫描/审阅 → 人工分组与代表 → 导出预览 → 确认执行。
+"""文档整理 Tab（手写 PySide6 页）：扫描 → 归组与复核 → 导出 → 报告，同一工具内切换。
 
 与 CLI 共用 ReviewSession 与导出计划/执行器；本页只负责输入、决定编辑、预览失效与
-TaskLifecycle 接线。预览只读；任何输入或决定变化都使预览失效，执行前必须重新预览并
-明确确认。待定/未选是正常跳过；只有人工指定的代表会被复制，冲突绝不覆盖。
+TaskLifecycle 接线。复核步骤宽屏为三栏（分组与材料 / 原文预览与差异 / 属性与决定），窄窗
+改为分区切换。原文预览按指纹复核后在后台单条提取，任何切组、选文件、重扫、载入、回退
+或异步失败都会丢弃过期结果。预览只读；任何输入或决定变化都使导出预览失效，执行前必须
+重新预览并明确确认。待定/未选是正常跳过；只有人工指定的代表会被复制，冲突绝不覆盖。
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
-from PySide6.QtCore import Qt, QThread, QTimer
+from PySide6.QtCore import QEvent, QItemSelectionModel, QObject, QSignalBlocker, Qt, QThread, QTimer
 from PySide6.QtGui import QCloseEvent, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -29,10 +31,15 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSplitter,
+    QStackedWidget,
+    QTabBar,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -46,6 +53,7 @@ from file_toolbox.core.document_batch import (
     ExportItem,
     ExportPlan,
     ExportResult,
+    ExtractedText,
     ManualReview,
     NamingRules,
     ReviewDecisions,
@@ -64,10 +72,33 @@ from file_toolbox.core.document_batch import (
     write_decisions,
 )
 from file_toolbox.core.document_batch.decisions import Approval, Signature, Validity
+from file_toolbox.core.document_batch.extraction import extract_text
+from file_toolbox.gui.dialogs.document_batch_panels import (
+    ReviewWorkspace,
+    group_caption,
+    member_caption,
+    member_role,
+)
 from file_toolbox.gui.task_lifecycle import TaskLifecycle
-from file_toolbox.gui.workers.document_batch_worker import DocumentBatchWorker, Job, ReviewOutcome
+from file_toolbox.gui.workers.document_batch_worker import (
+    DocumentBatchWorker,
+    Job,
+    ReviewOutcome,
+)
+
+# 原文预览单独用轻量 worker（不经 TaskLifecycle 的忙碌门，不锁页面）；测试可替换为可控替身。
+PreviewWorker = DocumentBatchWorker
+
+
+def _text(value: object) -> str:
+    """界面文字只显示用户能读的值：空值显示为占位符，不暴露 None 等内部值。"""
+    return "—" if value is None else str(value)
+
 
 _LAST_DIR_KEY = "document_batch/last_dir"
+_STEPS = ("① 扫描", "② 归组与复核", "③ 导出", "④ 报告")
+# 预览显示上限：正文只进控件不入历史；超出部分按行截断并提示。
+_PREVIEW_LINES = 400
 _COLUMNS = (
     "来源",
     "组",
@@ -155,6 +186,13 @@ class _Row:
     attention: bool
 
 
+class _StepLayout(QVBoxLayout):
+    """外层滚动只需容纳最小操作区，避免隐藏步骤的建议高度撑开窗口。"""
+
+    def hasHeightForWidth(self) -> bool:
+        return False
+
+
 class DocumentBatchTab(QWidget):
     """文档整理 Tab：惰性构造，后台任务经 TaskLifecycle 统一注册。"""
 
@@ -177,6 +215,18 @@ class DocumentBatchTab(QWidget):
         self._revision = 0
         self._pending: tuple[str, int, Path | None] | None = None
         self._rules_text = ""
+        # 原文预览：每次请求递增令牌；结果回传时必须仍匹配当前令牌、输入修订号与所选来源。
+        self._preview_token = 0
+        self._preview_worker: PreviewWorker | None = None
+        self._preview_worker_source: SourceRef | None = None
+        self._preview_worker_token = 0
+        self._preview_pending: SourceRef | None = None  # 在途读取期间最后想要的选择
+        self._preview_worker_report: _Review | None = None
+        self._preview_source: SourceRef | None = None
+        self._preview_revision = -1
+        self._preview_closing = False
+        self._reselect: list[SourceRef] | None = None
+        self._member_items: dict[SourceRef, QTreeWidgetItem] = {}
         self._build_ui()
         self._connect()
         self._sync_actions()
@@ -201,50 +251,24 @@ class DocumentBatchTab(QWidget):
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
-        self._inputs = inputs = QGroupBox("输入与导出位置")
-        grid = QGridLayout(inputs)
-        grid.setColumnStretch(1, 1)
-        grid.addWidget(QLabel("来源根（ID=目录，可多个）"), 0, 0)
-        self.lst_roots = QListWidget()
-        self.lst_roots.setMaximumHeight(72)
-        grid.addWidget(self.lst_roots, 0, 1, 2, 3)
-        self.edt_root = QLineEdit()
-        self.edt_root.setPlaceholderText("ID=目录 后回车添加")
-        grid.addWidget(self.edt_root, 2, 1)
-        self.btn_add_root = QPushButton("添加目录…")
-        self.btn_remove_root = QPushButton("移除所选根")
-        grid.addWidget(self.btn_add_root, 2, 2)
-        grid.addWidget(self.btn_remove_root, 2, 3)
-        grid.addWidget(QLabel("命名规则 JSON"), 3, 0)
-        self.edt_rules = QLineEdit()
-        self.btn_rules = QPushButton("浏览…")
-        grid.addWidget(self.edt_rules, 3, 1)
-        grid.addWidget(self.btn_rules, 3, 2)
-        grid.addWidget(QLabel("导出目录（同步范围外）"), 4, 0)
-        self.edt_export = QLineEdit()
-        self.btn_export_dir = QPushButton("浏览…")
-        grid.addWidget(self.edt_export, 4, 1)
-        grid.addWidget(self.btn_export_dir, 4, 2)
-        grid.addWidget(QLabel("导出配置"), 5, 0)
-        self.edt_config = QLineEdit()
-        self.btn_config = QPushButton("加载配置…")
-        grid.addWidget(self.edt_config, 5, 1)
-        grid.addWidget(self.btn_config, 5, 2)
-        grid.addWidget(QLabel("缺省分类"), 6, 0)
-        self.edt_default = QLineEdit(ExportConfig().default_category)
-        grid.addWidget(self.edt_default, 6, 1)
-        grid.addWidget(QLabel("补充协议分类"), 7, 0)
-        self.edt_supplement = QLineEdit(ExportConfig().supplement_category)
-        grid.addWidget(self.edt_supplement, 7, 1)
-        grid.addWidget(QLabel("分类字段（可选）"), 8, 0)
-        self.edt_field = QLineEdit()
-        grid.addWidget(self.edt_field, 8, 1)
-        grid.addWidget(QLabel("报告文件名"), 9, 0)
-        self.edt_report = QLineEdit("export.jsonl")
-        grid.addWidget(self.edt_report, 9, 1)
-        root.addWidget(inputs)
+        root = _StepLayout(self)
+        # 步骤条：每个步骤只展示自己必需的信息，不需要滚动整张长表单。
+        self.steps = QTabBar()
+        self.steps.setObjectName("steps")
+        self.steps.setAccessibleName("文档整理步骤")
+        for title in _STEPS:
+            self.steps.addTab(title)
+        root.addWidget(self.steps)
+        self.step_pages = QStackedWidget()
+        self.step_pages.setObjectName("step_pages")
+        root.addWidget(self.step_pages, 1)
+        self._build_scan_step()
+        self._build_review_step()
+        self._build_export_step()
+        self._build_report_step()
+        self.steps.currentChanged.connect(self._step_changed)
 
+        # 动作栏常驻：扫描/决定/预览/执行/取消在各步骤都可达，历史契约不变。
         actions = QHBoxLayout()
         self.btn_scan = QPushButton("扫描并审阅")
         self.btn_load_decisions = QPushButton("加载决定…")
@@ -264,10 +288,167 @@ class DocumentBatchTab(QWidget):
             actions.addWidget(button)
         actions.addStretch(1)
         root.addLayout(actions)
+        self.lbl_status = QLabel("先添加来源根并扫描；导出前必须预览并确认。")
+        self.lbl_status.setWordWrap(True)
+        root.addWidget(self.lbl_status)
+        for button in self.findChildren(QPushButton):
+            name = next((n for n in _WIDGET_NAMES if getattr(self, n, None) is button), None)
+            if name is not None:
+                button.setObjectName(name)
 
-        groups = QGroupBox("分组与人工决定（作用于所选行，可多选）")
-        # 三行网格而非一行：窄窗下不撑开页面最小宽度，操作靠纵向滚动到达。
-        group_grid = QGridLayout(groups)
+    def _build_scan_step(self) -> None:
+        page = QWidget()
+        self.step_pages.addWidget(page)
+        box = QVBoxLayout(page)
+        self._inputs = inputs = QGroupBox("来源根与命名规则")
+        grid = QGridLayout(inputs)
+        grid.setColumnStretch(1, 1)
+        grid.addWidget(QLabel("来源根（ID=目录，可多个）"), 0, 0)
+        self.lst_roots = QListWidget()
+        self.lst_roots.setMaximumHeight(72)
+        grid.addWidget(self.lst_roots, 0, 1, 2, 3)
+        self.edt_root = QLineEdit()
+        self.edt_root.setPlaceholderText("ID=目录 后回车添加")
+        grid.addWidget(self.edt_root, 2, 1)
+        self.btn_add_root = QPushButton("添加目录…")
+        self.btn_remove_root = QPushButton("移除所选根")
+        grid.addWidget(self.btn_add_root, 2, 2)
+        grid.addWidget(self.btn_remove_root, 2, 3)
+        grid.addWidget(QLabel("命名规则 JSON"), 3, 0)
+        self.edt_rules = QLineEdit()
+        self.btn_rules = QPushButton("浏览…")
+        grid.addWidget(self.edt_rules, 3, 1)
+        grid.addWidget(self.btn_rules, 3, 2)
+        box.addWidget(inputs)
+        box.addStretch(1)
+
+    def _build_export_step(self) -> None:
+        page = QWidget()
+        self.step_pages.addWidget(page)
+        box = QVBoxLayout(page)
+        self._export_inputs = inputs = QGroupBox("导出位置与分类配置")
+        grid = QGridLayout(inputs)
+        grid.setColumnStretch(1, 1)
+        grid.addWidget(QLabel("导出目录（同步范围外）"), 0, 0)
+        self.edt_export = QLineEdit()
+        self.btn_export_dir = QPushButton("浏览…")
+        grid.addWidget(self.edt_export, 0, 1)
+        grid.addWidget(self.btn_export_dir, 0, 2)
+        grid.addWidget(QLabel("导出配置"), 1, 0)
+        self.edt_config = QLineEdit()
+        self.btn_config = QPushButton("加载配置…")
+        grid.addWidget(self.edt_config, 1, 1)
+        grid.addWidget(self.btn_config, 1, 2)
+        grid.addWidget(QLabel("缺省分类"), 2, 0)
+        self.edt_default = QLineEdit(ExportConfig().default_category)
+        grid.addWidget(self.edt_default, 2, 1)
+        grid.addWidget(QLabel("补充协议分类"), 3, 0)
+        self.edt_supplement = QLineEdit(ExportConfig().supplement_category)
+        grid.addWidget(self.edt_supplement, 3, 1)
+        grid.addWidget(QLabel("分类字段（可选）"), 4, 0)
+        self.edt_field = QLineEdit()
+        grid.addWidget(self.edt_field, 4, 1)
+        grid.addWidget(QLabel("报告文件名"), 5, 0)
+        self.edt_report = QLineEdit("export.jsonl")
+        grid.addWidget(self.edt_report, 5, 1)
+        box.addWidget(inputs)
+        box.addWidget(QLabel("导出计划（最近一次预览或执行；输入或决定变化后失效）"))
+        self.plan_view = QTextEdit()
+        self.plan_view.setReadOnly(True)
+        self.plan_view.setMinimumHeight(120)
+        self.plan_view.setPlaceholderText("点「导出预览」查看每条材料的状态、目标与理由。")
+        box.addWidget(self.plan_view, 1)
+
+    def _build_report_step(self) -> None:
+        page = QWidget()
+        self.step_pages.addWidget(page)
+        box = QVBoxLayout(page)
+        self.report_view = QTextEdit()
+        self.report_view.setReadOnly(True)
+        self.report_view.setPlaceholderText("尚未导出。执行导出后这里显示结果汇总与报告位置。")
+        box.addWidget(self.report_view, 1)
+
+    def _build_review_step(self) -> None:
+        """宽屏三栏：分组与材料 | 原文预览与差异 | 属性与决定；窄窗由 ReviewWorkspace 改分区切换。"""
+        # 左栏：分组树（标识名 + 成员）在上，全部材料表在下；选择在两者间同步，表格是真源。
+        left = QWidget()
+        left_box = QVBoxLayout(left)
+        left_box.setContentsMargins(0, 0, 0, 0)
+        self.tree_groups = QTreeWidget()
+        self.tree_groups.setObjectName("tree_groups")
+        self.tree_groups.setAccessibleName("分组列表")
+        self.tree_groups.setHeaderLabels(["分组（标识 · 状态 · 代表 · 成员）"])
+        self.tree_groups.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.tree_groups.setUniformRowHeights(True)
+        self.table = QTableWidget(0, len(_COLUMNS))
+        self.table.setHorizontalHeaderLabels(_COLUMNS)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.table.setMinimumHeight(_TABLE_MIN_HEIGHT)
+        for column, width in enumerate(_COLUMN_WIDTHS):
+            self.table.setColumnWidth(column, width)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(22)
+        columns = QSplitter(Qt.Orientation.Vertical)
+        columns.setChildrenCollapsible(False)
+        columns.addWidget(self.tree_groups)
+        columns.addWidget(self.table)
+        columns.setSizes([160, 240])
+        left_box.addWidget(columns, 1)
+
+        # 中栏：原文预览（后台按指纹提取）与差异片段，只读。
+        center = QWidget()
+        center_box = QVBoxLayout(center)
+        center_box.setContentsMargins(0, 0, 0, 0)
+        self.lbl_preview_file = QLabel("原文预览（单条，只读）· 未选择文件")
+        self.lbl_preview_file.setObjectName("lbl_preview_file")
+        self.lbl_preview_file.setWordWrap(True)
+        center_box.addWidget(self.lbl_preview_file)
+        self.preview_view = QTextEdit()
+        self.preview_view.setReadOnly(True)
+        self.preview_view.setMinimumHeight(90)
+        self.preview_view.setPlaceholderText("选中一个文件后按指纹提取原文。")
+        center_box.addWidget(self.preview_view, 3)
+        center_box.addWidget(QLabel("扫描时发现的版本差异"))
+        self.diff_view = QTextEdit()
+        self.diff_view.setReadOnly(True)
+        self.diff_view.setMinimumHeight(90)
+        center_box.addWidget(self.diff_view, 2)
+
+        # 右栏：属性与决定控件。
+        right = QWidget()
+        right_box = QVBoxLayout(right)
+        right_box.setContentsMargins(0, 0, 0, 0)
+        self.detail = QTextEdit()
+        self.detail.setReadOnly(True)
+        self.detail.setMinimumHeight(_DETAIL_MIN_HEIGHT)
+        self.detail.setPlaceholderText("来源、覆盖率、选择理由与元数据")
+        self.lbl_decision_file = QLabel("属性与决定 · 未选择文件")
+        self.lbl_decision_file.setObjectName("lbl_decision_file")
+        self.lbl_decision_file.setWordWrap(True)
+        right_box.addWidget(self.lbl_decision_file)
+        right_box.addWidget(self.detail, 1)
+        self._build_decision_controls(right_box)
+        self.workspace = ReviewWorkspace(
+            (left, center, right), ("分组与材料", "预览与差异", "属性与决定")
+        )
+        self.lbl_current = self.workspace.lbl_current
+        page = QWidget()
+        page_box = QVBoxLayout(page)
+        page_box.setContentsMargins(0, 0, 0, 0)
+        page_box.addWidget(self.workspace, 1)
+        self.step_pages.addWidget(page)
+
+    def _build_decision_controls(self, right_box: QVBoxLayout) -> None:
+        """决定控件纵向排布（窄右栏也放得下），作用于所选行，可多选。"""
+        self._decision_controls = groups = QGroupBox("决定（作用于所选，可多选）")
+        grid = QGridLayout(groups)
+        grid.setColumnStretch(1, 1)
         self.btn_split = QPushButton("拆分")
         self.btn_merge = QPushButton("合并")
         self.btn_pending = QPushButton("设为待定")
@@ -282,7 +463,7 @@ class DocumentBatchTab(QWidget):
                 self.btn_supplement,
             )
         ):
-            group_grid.addWidget(button, 0, column)
+            grid.addWidget(button, column // 3, column % 3)
         self.cmb_signature = QComboBox()
         self.cmb_approval = QComboBox()
         self.cmb_validity = QComboBox()
@@ -294,66 +475,40 @@ class DocumentBatchTab(QWidget):
             for value in values:
                 combo.addItem(_LABELS[value], value)
             combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
-        for column, (label, combo) in enumerate(
-            (
-                ("人工复核·签章", self.cmb_signature),
-                ("审批", self.cmb_approval),
-                ("有效性", self.cmb_validity),
-            )
+        row = 2
+        for label, combo in (
+            ("人工复核·签章", self.cmb_signature),
+            ("审批", self.cmb_approval),
+            ("有效性", self.cmb_validity),
         ):
             caption = QLabel(label)
             caption.setBuddy(combo)
-            group_grid.addWidget(caption, 1, column * 2)
-            group_grid.addWidget(combo, 1, column * 2 + 1)
+            grid.addWidget(caption, row, 0)
+            grid.addWidget(combo, row, 1)
+            row += 1
         self.btn_apply_review = QPushButton("应用人工复核")
         self.btn_clear_review = QPushButton("清除人工复核")
+        grid.addWidget(self.btn_apply_review, row, 0, 1, 2)
+        grid.addWidget(self.btn_clear_review, row + 1, 0, 1, 2)
+        row += 2
         self.edt_category = QLineEdit()
         self.edt_category.setPlaceholderText("人工分类（回车设置）")
         self.btn_category = QPushButton("设置人工分类")
         self.btn_clear_category = QPushButton("清除人工分类")
-        group_grid.addWidget(self.btn_apply_review, 2, 0, 1, 3)
-        group_grid.addWidget(self.btn_clear_review, 2, 3, 1, 3)
         category_label = QLabel("人工分类")
         category_label.setBuddy(self.edt_category)
-        group_grid.addWidget(category_label, 3, 0)
-        group_grid.addWidget(self.edt_category, 3, 1, 1, 3)
-        group_grid.addWidget(self.btn_category, 3, 4)
-        group_grid.addWidget(self.btn_clear_category, 3, 5)
-        group_grid.setColumnStretch(3, 1)
-        self._decision_controls = groups
-        root.addWidget(groups)
-
-        splitter = QSplitter(Qt.Orientation.Vertical)
-        splitter.setChildrenCollapsible(False)
-        self.table = QTableWidget(0, len(_COLUMNS))
-        self.table.setHorizontalHeaderLabels(_COLUMNS)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setMinimumHeight(_TABLE_MIN_HEIGHT)
-        self.table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        header = self.table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        header.setStretchLastSection(True)
-        for column, width in enumerate(_COLUMN_WIDTHS):
-            self.table.setColumnWidth(column, width)
-        self.table.verticalHeader().setVisible(False)
-        splitter.addWidget(self.table)
-        self.detail = QTextEdit()
-        self.detail.setReadOnly(True)
-        self.detail.setMinimumHeight(_DETAIL_MIN_HEIGHT)
-        self.detail.setPlaceholderText("选择一行查看来源、覆盖率、差异、选择理由与元数据")
-        splitter.addWidget(self.detail)
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
-        root.addWidget(splitter, 1)
-        self.lbl_status = QLabel("先添加来源根并扫描；导出前必须预览并确认。")
-        self.lbl_status.setWordWrap(True)
-        root.addWidget(self.lbl_status)
-        for button in self.findChildren(QPushButton):
-            button.setObjectName(
-                next(name for name in _WIDGET_NAMES if getattr(self, name, None) is button)
-            )
+        # 标签单独一行，输入框占满右栏整行：窄栏里输入框不再被挤得很短。
+        grid.addWidget(category_label, row, 0, 1, 2)
+        grid.addWidget(self.edt_category, row + 1, 0, 1, 2)
+        grid.addWidget(self.btn_category, row + 2, 0, 1, 2)
+        grid.addWidget(self.btn_clear_category, row + 3, 0, 1, 2)
+        # 限定滚动范围，避免窄窗下整页被决定表单撑高，滚动时丢失当前文件。
+        scroll = QScrollArea()
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(groups)
+        scroll.setMinimumHeight(156)
+        right_box.addWidget(scroll, 2)
 
     def _connect(self) -> None:
         self.btn_add_root.clicked.connect(self._add_root)
@@ -390,17 +545,24 @@ class DocumentBatchTab(QWidget):
         self.edt_category.returnPressed.connect(self._set_category)
         self.btn_clear_category.clicked.connect(self._clear_categories)
         self.table.itemSelectionChanged.connect(self._show_detail)
+        self.tree_groups.itemSelectionChanged.connect(self._tree_selected)
 
     # ------------------------------------------------------------- 输入变化
     def _changed(self, *, rescan: bool = False) -> None:
         """任何输入或决定变化都使预览失效；根/规则变化还要求重新扫描。"""
         self._revision += 1
+        # 原文预览只取决于所选文件与报告版本：决定变更不作废它，_sync_preview 按身份重新校验。
+        if rescan:
+            self._invalidate_preview()
+        self.plan_view.clear()
         self._plan = None
         self._items = {}
         if rescan:
             self._input_revision += 1
             self._review = None
             self._decisions = None
+            self.report_view.clear()
+            self._refresh_table()
         if self._review is not None or rescan:
             self.lbl_status.setText("输入或决定已变更，请重新扫描/预览。")
         self._sync_actions()
@@ -607,6 +769,7 @@ class DocumentBatchTab(QWidget):
     def _sync_actions(self) -> None:
         idle = not self._task.busy
         self._inputs.setEnabled(idle)
+        self._export_inputs.setEnabled(idle)
         self._decision_controls.setEnabled(idle)
         reviewed = idle and self._review is not None and self._decisions is not None
         current = reviewed and self._plan is not None and self._plan[0] == self._revision
@@ -658,6 +821,7 @@ class DocumentBatchTab(QWidget):
             return
         roots, rules, report = result.roots, result.rules, result.report
         self._review = _Review(self._input_revision, roots, rules, report)
+        self._invalidate_preview()  # 新报告：旧报告的在途读取不得回写
         self._decisions = draft_decisions(report)
         self._plan = None
         known = {doc.scan.source for doc in report.documents}
@@ -682,7 +846,19 @@ class DocumentBatchTab(QWidget):
             partial=bool(report.scan_issues),
         )
         self._refresh_table()
+        self._go_step(1)
         self._sync_actions()
+
+    def _go_step(self, index: int) -> None:
+        """切换步骤：离开复核步骤时丢弃过期预览；回来时按当前选择重新核对。"""
+        self.steps.setCurrentIndex(index)
+
+    def _step_changed(self, index: int) -> None:
+        self.step_pages.setCurrentIndex(index)
+        if index == 1:
+            self._show_detail()
+        else:
+            self._invalidate_preview()
 
     # ------------------------------------------------------------- 决定编辑
     def _selected(self) -> list[SourceRef]:
@@ -950,7 +1126,9 @@ class DocumentBatchTab(QWidget):
         self.lbl_status.setText(
             f"{summary}；目标 {plan.export_dir / 'publish'}。确认无误后点「执行导出」。"
         )
+        self._render_plan(plan.items, f"导出预览 · {summary}", plan.export_dir / "publish")
         self._refresh_table()
+        self._go_step(2)
         self._sync_actions()
 
     def _execute(self) -> None:
@@ -1015,6 +1193,7 @@ class DocumentBatchTab(QWidget):
     def _on_executed(self, result: ExportResult, revision: int) -> None:
         sender = self.sender()
         export_dir = self._pending[2] if self._pending is not None else None
+        plan_dir = (export_dir or Path(".")) / "publish"
         # 执行已真实发生：输入变更不丢弃结果，但预览一律失效。
         summary = self._summary(result.items, "导出")
         if result.report_reused:
@@ -1034,10 +1213,14 @@ class DocumentBatchTab(QWidget):
         self._items = {item.source: item for item in result.items}
         if not self._task.closing:
             self.lbl_status.setText(summary + "。")
+            self._render_plan(result.items, f"导出结果 · {summary}", plan_dir)
+            self._render_report(result, summary, export_dir)
+            self._go_step(3)
             for message in result.cleanup_errors:
                 QMessageBox.warning(self, "暂存清理失败", message)
             box = QMessageBox.warning if result.failed else QMessageBox.information
-            box(self, "导出完成", summary)
+            title = "导出已取消" if result.cancelled else "导出结果"
+            box(self, title, summary)
         self._refresh_table()
         try:
             self._history.add_record(
@@ -1058,6 +1241,36 @@ class DocumentBatchTab(QWidget):
         except Exception as error:  # noqa: BLE001 - 历史失败不影响导出结果
             _logger.warning("文档整理历史保存失败: %s", error)
             self._task.report_warning(sender, f"历史保存失败：{error}")
+
+    def _render_plan(self, items: tuple[ExportItem, ...], headline: str, target: Path) -> None:
+        """导出步骤的逐项清单：来源 → 状态/目标/分类/理由；只读，供复核后确认。"""
+        lines = [headline, f"目标目录：{target}", ""]
+        for item in items:
+            name = _source_cell(item.source)[1]
+            lines.append(
+                f"{name} → {item.status} {item.target or ''} [{item.category or '—'}] {item.reason}"
+            )
+            if item.error:
+                lines.append(f"    错误：{item.error}")
+        self.plan_view.setPlainText("\n".join(lines))
+
+    def _render_report(self, result: ExportResult, summary: str, export_dir: Path | None) -> None:
+        """报告步骤：上次导出的结果汇总与报告位置；正文与差异不入历史，这里也不复述。"""
+        lines = [summary]
+        if export_dir is not None:
+            lines.append(f"导出目录：{export_dir / 'publish'}")
+        if result.report is not None:
+            lines.append(
+                f"报告：{result.report}（{'沿用同批次旧报告' if result.report_reused else '本次写入'}）"
+            )
+        for message in result.cleanup_errors:
+            lines.append(f"暂存清理失败：{message}")
+        lines.append("")
+        for item in result.items:
+            if item.status in ("failed", "conflict", "unprocessed"):
+                lines.append(f"{_source_cell(item.source)[1]} → {item.error or item.reason}")
+        lines.append("可在「导出」查看逐项结果。重新预览前请先核对分组与代表。")
+        self.report_view.setPlainText("\n".join(lines))
 
     @staticmethod
     def _summary(items: tuple[ExportItem, ...], action: str) -> str:
@@ -1107,20 +1320,29 @@ class DocumentBatchTab(QWidget):
 
     # ----------------------------------------------------------- 结果展示
     def _refresh_table(self) -> None:
+        self._reselect = self._selected()  # 刷新后恢复所选，当前文件与决定保持对应
         self._rows = {}
         self._row_data = None  # 任何未完成的分批立即过期
         self._batch_timer.stop()
-        self.table.setRowCount(0)
+        with QSignalBlocker(self.table):
+            self.table.setRowCount(0)
+        self._refresh_groups()
         if self._review is None:
+            self._reselect = None
+            self._show_detail()
             return
         decisions = self._decisions
-        group_of = {s: g for g in decisions.groups for s in g.members} if decisions else {}
+        group_of = (
+            {s: (g, index) for index, g in enumerate(decisions.groups) for s in g.members}
+            if decisions
+            else {}
+        )
         reviews = {r.source: r for r in decisions.manual_reviews} if decisions else {}
         rows: list[_Row] = []
         for doc in self._review.report.documents:
             source = doc.scan.source
             item = self._items.get(source)
-            group = group_of.get(source)
+            group, group_index = group_of.get(source, (None, -1))
             if group is None:
                 decision = "—"
             else:
@@ -1150,7 +1372,7 @@ class DocumentBatchTab(QWidget):
                     source,
                     (
                         name,
-                        f"{len(group.members)}" if group is not None else "—",
+                        f"G{group_index + 1}" if group is not None else "—",  # 与分组树 G1… 一致
                         decision,
                         review_text,
                         category,
@@ -1196,6 +1418,25 @@ class DocumentBatchTab(QWidget):
         self._row_cursor = 0
         self._flush_rows()
 
+    def _restore_selection(self) -> None:
+        """仅当用户未作新选择时恢复刷新前的选择。"""
+        wanted = set(self._reselect or ())
+        self._reselect = None
+        if not wanted:
+            self._show_detail()
+            return
+        selection = self.table.selectionModel()
+        self.table.blockSignals(True)  # 恢复选择不是用户操作：统一在最后重绘一次详情
+        for row, source in sorted(self._rows.items()):
+            if source in wanted:
+                selection.select(
+                    self.table.model().index(row, 0),
+                    QItemSelectionModel.SelectionFlag.Select
+                    | QItemSelectionModel.SelectionFlag.Rows,
+                )
+        self.table.blockSignals(False)
+        self._show_detail()
+
     def _flush_rows(self) -> None:
         """渲染下一批（约 _BATCH_ROWS 行）；大批经事件循环续渲染，小批一次完成。"""
         rows = self._row_data
@@ -1219,15 +1460,23 @@ class DocumentBatchTab(QWidget):
             self._batch_timer.start(0)
         else:
             self._row_data = None
+            self._restore_selection()
 
     def _show_detail(self) -> None:
-        if self._review is None:
-            return
+        """选择变化：先清过时属性/差异/预览，再只按当前报告与决定重绘，并校验预览身份。"""
         sources = self._selected()
-        if len(sources) != 1:
-            self.detail.setPlainText("")
+        if sources:
+            self._reselect = None
+        self.detail.clear()
+        self.diff_view.clear()
+        self._sync_tree(sources)
+        if self._review is None or len(sources) != 1:
+            self._invalidate_preview()
+            self._set_current("当前文件：—（未选择或选择了多个文件）")
             return
         source = sources[0]
+        if self.steps.currentIndex() == 1:
+            self._sync_preview(source)
         report = self._review.report
         doc = next((d for d in report.documents if d.scan.source == source), None)
         lines = [f"来源：{source.root_id}:{source.relative_path}"]
@@ -1237,29 +1486,46 @@ class DocumentBatchTab(QWidget):
                 f"扫描问题：{record.issue.message if record and record.issue else '未在扫描中'}"
             )
             self.detail.setPlainText("\n".join(lines))
+            self._set_current(" · 未在扫描中", source)
             return
         scan = doc.scan
         info = doc.extraction
         lines.append(
-            f"扫描：{scan.status}  格式：{scan.format or '—'}  大小：{scan.size if scan.size is not None else '—'}  SHA-256：{scan.sha256 or '—'}"
+            f"扫描：{_text(scan.status)}  格式：{_text(scan.format)}  大小：{_text(scan.size)}  SHA-256：{_text(scan.sha256)}"
         )
         lines.append(
             f"提取：{info.extractor} {info.status} 覆盖率 {info.coverage} 块 {info.blocks}"
         )
         if info.issues:
             lines.append("提取问题：" + "；".join(info.issues))
-        for name, field in scan.fields.items():
+        for field_name, field in scan.fields.items():
             conflict = "（冲突）" if field.conflict else ""
-            lines.append(f"字段 {name}：{field.selected.value} [{field.selected.source}]{conflict}")
+            value = _text(field.selected.value)
+            lines.append(f"字段 {field_name}：{value} [{field.selected.source}]{conflict}")
         decisions = self._decisions
-        group = (
-            next((g for g in decisions.groups if source in g.members), None) if decisions else None
-        )
-        if group is not None:
-            others = [f"{m.root_id}:{m.relative_path}" for m in group.members if m != source]
-            lines.append(
-                f"分组：{_LABELS[group.state]}，代表：{group.representative}，同组：{', '.join(others) or '—'}"
+        indexed = (
+            next(
+                ((i, g) for i, g in enumerate(decisions.groups) if source in g.members),
+                None,
             )
+            if decisions
+            else None
+        )
+        caption = ""
+        if indexed is not None:
+            index, group = indexed
+            others = [m.relative_path.rpartition("/")[2] for m in group.members if m != source]
+            representative = group.representative
+            representative_name = (
+                representative.relative_path.rpartition("/")[2]
+                if representative is not None
+                else "未选代表"
+            )
+            lines.append(
+                f"分组：G{index + 1} {_LABELS[group.state]}，代表：{representative_name}，同组：{', '.join(others) or '—'}"
+            )
+            caption = f" · G{index + 1} · {_LABELS[group.state]} · {member_role(group, source)}"
+        self._set_current(caption, source)
         review = (
             next((r for r in decisions.manual_reviews if r.source == source), None)
             if decisions
@@ -1270,34 +1536,273 @@ class DocumentBatchTab(QWidget):
                 f"人工复核：签章{_LABELS[review.signature]} 确认{_LABELS[review.approval]} 有效{_LABELS[review.validity]}"
             )
         if doc.supplement_hint:
-            lines.append("建议位：文件名提示可能为补充协议（仅供人工参考）")
+            lines.append("文件名提示可能为补充协议，仅供人工参考。")
         item = self._items.get(source)
         if item is not None:
             lines.append(
                 f"导出：{item.status} → {item.target or '—'}  分类：{item.category or '—'}"
             )
             lines.append(f"理由：{item.reason}" + (f"（{item.error}）" if item.error else ""))
+        diff: list[str] = []
         for comparison in report.comparisons:
             if source not in (comparison.before, comparison.after):
                 continue
             other = comparison.after if comparison.before == source else comparison.before
-            lines.append(
+            diff.append(
                 f"对比 {other.root_id}:{other.relative_path}：{comparison.kind} 相似度 {comparison.similarity} 片段 {len(comparison.fragments)}"
             )
-            for fragment in comparison.fragments[:3]:
+            for fragment in comparison.fragments[:5]:
                 before, after = (
                     (fragment.before.text, fragment.after.text)
                     if comparison.before == source
                     else (fragment.after.text, fragment.before.text)
                 )
-                lines.append(f"  - {before[:120]!r}\n    → {after[:120]!r}")
+                diff.append(f"  - {before[:160]!r}\n    → {after[:160]!r}")
+        self.diff_view.setPlainText("\n".join(diff) or "扫描时未发现可比对的差异片段。")
         self.detail.setPlainText("\n".join(lines))
+
+    def _set_current(self, caption: str, source: SourceRef | None = None) -> None:
+        """当前文件标识：页面顶部、预览标题与决定标题同步，窄窗滚动后也能看清正在处理哪个文件。"""
+        if source is None:
+            short = caption.removeprefix("当前文件：")
+            self.workspace.set_current(caption)
+        else:
+            short = source.relative_path.rpartition("/")[2] + caption
+            self.workspace.set_current(
+                f"当前文件：{source.root_id}:{source.relative_path}{caption}"
+            )
+        self.lbl_preview_file.setText(f"原文预览 · {short}")
+        self.lbl_decision_file.setText(f"属性与决定 · {short}")
+
+    # ------------------------------------------------------------- 分组树
+    def _refresh_groups(self) -> None:
+        """按当前决定重建分组树：每个组带标识名与成员，成员行显示角色。"""
+        tree = self.tree_groups
+        tree.blockSignals(True)
+        tree.clear()
+        self._member_items = {}
+        decisions = self._decisions
+        if decisions is not None:
+            for index, group in enumerate(decisions.groups):
+                head = QTreeWidgetItem([group_caption(index, group, _LABELS)])
+                head.setData(0, Qt.ItemDataRole.UserRole, ("group", index))
+                for member in group.members:
+                    name = member.relative_path.rpartition("/")[2]
+                    child = QTreeWidgetItem([member_caption(name, group, member, _LABELS)])
+                    child.setToolTip(0, _source_cell(member)[1])
+                    child.setData(0, Qt.ItemDataRole.UserRole, ("member", member))
+                    head.addChild(child)
+                    self._member_items[member] = child
+                tree.addTopLevelItem(head)
+                head.setExpanded(True)
+        tree.blockSignals(False)
+        if self._review is not None:
+            self._sync_tree(self._selected())
+
+    def _sync_tree(self, sources: list[SourceRef]) -> None:
+        """表格是真源：把表格所选同步到树的成员行（阻塞信号避免回环）。"""
+        tree = self.tree_groups
+        tree.blockSignals(True)
+        tree.clearSelection()
+        for source in sources:
+            item = self._member_items.get(source)
+            if item is not None:
+                item.setSelected(True)
+                if len(sources) == 1:
+                    tree.setCurrentItem(item, 0, QItemSelectionModel.SelectionFlag.NoUpdate)
+        tree.blockSignals(False)
+
+    def _tree_sources(self) -> list[SourceRef]:
+        return [
+            item.data(0, Qt.ItemDataRole.UserRole)[1]
+            for item in self.tree_groups.selectedItems()
+            if item.data(0, Qt.ItemDataRole.UserRole)[0] == "member"
+        ]
+
+    def _render_all_rows(self) -> None:
+        """树里点到尚未渲染的成员：立即渲染剩余行，不让选择落在不存在的行上。"""
+        self._batch_timer.stop()
+        while self._row_data is not None and len(self._rows) < len(self._row_data):
+            self._flush_rows()
+
+    def _tree_selected(self) -> None:
+        """树里选了成员 → 同步表格行选择；不在当前材料里的成员忽略。"""
+        if self._review is None:
+            return
+        sources = set(self._tree_sources())
+        self._reselect = None
+        if not sources.issubset(self._rows.values()):
+            self._render_all_rows()
+        if sources == set(self._selected()):
+            return
+        selection = self.table.selectionModel()
+        # 批量更新结束后只同步一次，避免中间的单选状态改写树并启动错误的预览。
+        with QSignalBlocker(self.table):
+            selection.clearSelection()
+            for row, source in self._rows.items():
+                if source in sources:
+                    selection.select(
+                        self.table.model().index(row, 0),
+                        QItemSelectionModel.SelectionFlag.Select
+                        | QItemSelectionModel.SelectionFlag.Rows,
+                    )
+        self._show_detail()
+
+    # ------------------------------------------------------------- 原文预览
+    def _sync_preview(self, source: SourceRef) -> None:
+        """同一时刻最多一个在途读取。只有令牌仍有效、同来源且同报告的在途读取才保留；令牌一旦
+        失效（切走、重扫、作废）永不重新认领，只记下最后想要的选择，等旧线程真正结束再读。"""
+        worker = self._preview_worker
+        if worker is not None:
+            if (
+                self._preview_worker_token == self._preview_token
+                and self._preview_worker_source == source
+                and self._preview_worker_report is self._review
+            ):
+                self._preview_pending = None
+                return
+            self._preview_token += 1  # 只前进：旧线程之后回传的结果一律过期
+            self._preview_pending = source
+            worker.cancel()
+            name = source.relative_path.rpartition("/")[2]
+            self.preview_view.setPlainText(f"正在结束上一次读取，随后按指纹读取 {name} …")
+            return
+        if (
+            self._preview_source == source
+            and self._review is not None
+            and self._preview_revision == self._review.revision
+        ):
+            return  # 已显示且未过期
+        self._start_preview(source)
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if (
+            event.type() == QEvent.Type.EnabledChange
+            and self.isEnabled()
+            and self._preview_pending is not None
+            and self._preview_worker is None
+            and self.steps.currentIndex() == 1
+        ):
+            self._show_detail()
+
+    def _start_preview(self, source: SourceRef) -> None:
+        self._preview_pending = None
+        self._preview_source = None
+        self._preview_token += 1
+        if self._review is None or self._task.closing or self._preview_closing:
+            return
+        if not self.isEnabled():
+            self._preview_pending = source
+            self.preview_view.setPlainText("页面已暂停，恢复后读取当前文件。")
+            return
+        name = source.relative_path.rpartition("/")[2]
+        doc = next((d for d in self._review.report.documents if d.scan.source == source), None)
+        if doc is None or doc.scan.sha256 is None:
+            self.preview_view.setPlainText(
+                f"{name}：没有可核验的扫描指纹或不在本次扫描中，无法预览。"
+            )
+            self._preview_source = source
+            self._preview_revision = self._review.revision
+            return
+        roots, record = self._review.roots, doc.scan
+        token = self._preview_token
+        self.preview_view.setPlainText(f"正在按指纹读取并提取 {name} …")
+
+        def job(
+            cancel_check: Callable[[], bool], progress: Callable[[int, int, str], None]
+        ) -> ExtractedText:
+            return extract_text(roots, record, cancel_check=cancel_check)
+
+        worker = PreviewWorker(job, self)
+        worker.finished_ok.connect(
+            lambda result, token=token, source=source: self._on_preview(token, source, result)
+        )
+        worker.failed.connect(
+            lambda message, token=token, source=source: self._on_preview(token, source, message)
+        )
+        worker.finished.connect(self._on_preview_finished)
+        self._preview_worker = worker
+        self._preview_worker_source = source
+        self._preview_worker_token = token
+        self._preview_worker_report = self._review
+        worker.start()
+
+    def _invalidate_preview(self, *, cancel: bool = True) -> None:
+        """令牌递增，过期回传一律丢弃，面板立即清空；cancel=False 只作废显示，在途读取保留。"""
+        self._preview_token += 1
+        self._preview_source = None
+        if cancel:
+            self._preview_pending = None
+            if self._preview_worker is not None:
+                self._preview_worker.cancel()
+        self.preview_view.clear()
+
+    def _on_preview(self, token: int, source: SourceRef, payload: object) -> None:
+        if (
+            token != self._preview_token
+            or self._task.closing
+            or self._preview_closing
+            or self.steps.currentIndex() != 1
+            or self._selected() != [source]
+        ):
+            return  # 过期、关闭中、不在复核步骤或已不是当前选择：不得覆盖
+        self._preview_source = source
+        self._preview_revision = self._review.revision if self._review else -1
+        name = source.relative_path.rpartition("/")[2]
+        if isinstance(payload, ExtractedText):
+            info = payload.info
+            lines = [f"{block.location}: {block.text}" for block in payload.blocks[:_PREVIEW_LINES]]
+            if payload.blocks and not any(block.text.strip() for block in payload.blocks):
+                lines.append("（未提取到文字）")
+            if info.issues:
+                lines.append(f"提取问题：{'、'.join(info.issues)}")
+            if len(payload.blocks) > _PREVIEW_LINES:
+                lines.append(f"…仅显示前 {_PREVIEW_LINES} 块")
+            lines.append(f"[{info.extractor} {info.status} 覆盖率 {info.coverage}]")
+            self.preview_view.setPlainText("\n".join(lines))
+            return
+        if payload is None:
+            self.preview_view.setPlainText(f"{name}：预览已取消。")
+            return
+        self.preview_view.setPlainText(f"{name} 预览失败：{payload}")
+        self.lbl_status.setText("原文预览失败；分组与决定未变，可重新选择文件重试。")
+
+    def _on_preview_finished(self) -> None:
+        worker = self.sender()
+        if worker is self._preview_worker:
+            self._preview_worker = None
+            self._preview_worker_report = None
+            self._preview_worker_source = None
+        if isinstance(worker, QObject):
+            worker.deleteLater()  # 不保留已结束线程
+        if self._preview_closing:
+            self._preview_closing = False
+            if self.isWindow():
+                self.close()
+            return
+        if self._task.closing or self.steps.currentIndex() != 1:
+            return  # 关闭中或不在复核步骤：不启动新读取；回到步骤时由 _step_changed 重新请求
+        wanted, self._preview_pending = self._preview_pending, None
+        selected = self._selected()
+        if wanted is not None and selected == [wanted]:
+            self._start_preview(wanted)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """协作取消后异步等待 finished，保留窗口及正在写入的线程。"""
         if self._task.defer_close(event):
             self.lbl_status.setText("正在等待后台任务安全结束，完成后自动关闭…")
             return
+        if self._preview_worker is not None and (
+            self.isWindow() or not self._preview_worker.isFinished()
+        ):
+            self._preview_closing = True
+            self._invalidate_preview()
+            self.lbl_status.setText("正在等待原文预览结束…")
+            event.ignore()
+            return
+        # 内嵌页的线程已退出时，主窗口不会再收到关闭重试；作废排队的结果即可。
+        self._invalidate_preview()
         self._row_data = None
         self._batch_timer.stop()
         event.accept()
