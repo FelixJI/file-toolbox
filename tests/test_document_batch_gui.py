@@ -8,9 +8,14 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from PySide6.QtWidgets import QApplication, QMessageBox, QTableWidgetSelectionRange
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QTableWidgetSelectionRange
 
-from file_toolbox.core.document_batch import ExportConfig, ScanCancelled
+from file_toolbox.core.document_batch import (
+    ExportConfig,
+    ScanCancelled,
+    SourceRef,
+    load_decisions,
+)
 from file_toolbox.gui.dialogs import document_batch_tab
 from file_toolbox.gui.dialogs.document_batch_tab import DocumentBatchTab
 from file_toolbox.gui.task_lifecycle import TaskOutcome
@@ -276,6 +281,70 @@ def test_execute_refuses_when_export_dir_changes_during_confirmation(
     tab.btn_export.click()
     _settle(app, tab)
     assert (tmp_path / "out" / "publish" / ExportConfig().default_category / "独立.txt").exists()
+
+
+def test_rescan_asks_to_save_and_only_proceeds_once_saved(app, tmp_path, monkeypatch, quiet_boxes):
+    """再次扫描与改根一样会丢决定：先确认；取消保存或保存失败保留编辑状态，保存成功才继续。"""
+    tab = _reviewed(app, tmp_path, monkeypatch, quiet_boxes)
+    tab.table.selectRow(_row_of(tab, "独立.txt"))
+    tab.btn_reviewed.click()
+    decisions = tab._decisions
+    yes = QMessageBox.StandardButton.Yes
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Cancel)
+    tab.btn_scan.click()
+    assert tab._worker is None and tab._decisions == decisions
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: yes)
+    # 选“是”后取消保存对话框：不加根、不重扫，当前编辑状态原样保留。
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: ("", ""))
+    tab.edt_root.setText(f"r2={tmp_path / 'other'}")
+    tab.edt_root.returnPressed.emit()
+    tab.btn_scan.click()
+    assert tab.lst_roots.count() == 1 and tab._worker is None and tab._review is not None
+    assert tab._decisions == decisions and "未保存" in tab.lbl_status.text()
+    # 目标已存在导致写入失败：同样不丢决定。
+    existing = tmp_path / "decisions.json"
+    existing.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (str(existing), ""))
+    tab.btn_scan.click()
+    assert tab._worker is None and tab._decisions == decisions
+    assert any("保存失败" in text for text in quiet_boxes)
+    # 真正保存成功后才重新扫描；保存的文件就是当前编辑后的决定。
+    saved = tmp_path / "saved.json"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (str(saved), ""))
+    tab.btn_scan.click()
+    assert tab._task.busy
+    _settle(app, tab)
+    assert tab._review is not None and load_decisions(saved, tab._review.report) == decisions
+
+
+def test_manual_categories_are_config_and_reset_when_roots_change(
+    app, tmp_path, monkeypatch, quiet_boxes
+):
+    """人工分类属于导出配置：只有分类时不询问保存、不阻塞切换；改根后不套到同 ID 同路径的新文件。"""
+    tab = _reviewed(app, tmp_path, monkeypatch, quiet_boxes)
+    tab.table.selectRow(_row_of(tab, "独立.txt"))
+    tab.edt_category.setText("人工指定")
+    tab.btn_category.click()
+    assert tab._manual_categories == {SourceRef("r", "独立.txt"): "人工指定"}
+    asked: list[str] = []
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *a, **k: asked.append("q") or QMessageBox.StandardButton.Cancel,
+    )
+    other = tmp_path / "other"
+    _sample(other)
+    tab.lst_roots.item(0).setSelected(True)
+    tab.btn_remove_root.click()
+    assert not asked and tab.lst_roots.count() == 0 and tab._manual_categories == {}
+    tab.edt_root.setText(f"r={other}")
+    tab.edt_root.returnPressed.emit()
+    assert not asked and tab.lst_roots.count() == 1
+    tab.btn_scan.click()
+    _settle(app, tab)
+    assert tab._review is not None and tab._review.roots.paths["r"] == other
+    assert tab._manual_categories == {}  # 旧分类没有套到新根的同名文件
+    assert tab.table.item(_row_of(tab, "独立.txt"), 4).text() == ""
 
 
 def test_regroup_keeps_supplement_and_sets_representative_per_group(

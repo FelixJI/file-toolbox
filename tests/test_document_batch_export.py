@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import re
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -13,6 +14,7 @@ from typing import cast
 import pytest
 from typer.testing import CliRunner
 
+from file_toolbox.cli import document_batch_export as cli_export
 from file_toolbox.cli.main import app
 from file_toolbox.core.document_batch import (
     DEFAULT_REPORT_NAME,
@@ -21,6 +23,7 @@ from file_toolbox.core.document_batch import (
     DecisionGroup,
     ExportConfig,
     ExportResult,
+    ManualReview,
     NamingRule,
     NamingRules,
     ReviewDecisions,
@@ -97,10 +100,14 @@ def batch(tmp_path: Path) -> SimpleNamespace:
     )
 
 
+def _entries_of(path: Path) -> dict[str, dict[str, object]]:
+    rows = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+    return {row["source"]["relative_path"]: row for row in rows if row["type"] == "export_entry"}
+
+
 def _entries(result: ExportResult) -> dict[str, dict[str, object]]:
     assert result.report is not None
-    rows = [json.loads(line) for line in result.report.read_text("utf-8").splitlines()]
-    return {row["source"]["relative_path"]: row for row in rows if row["type"] == "export_entry"}
+    return _entries_of(result.report)
 
 
 # ------------------------------------------------------------------ 计划与执行
@@ -229,6 +236,68 @@ def test_scan_cancelled_is_captured_in_result(
     assert result.cancelled and result.report is not None and result.count("published") == 1
     assert result.failed and '"cancelled": true' in result.report.read_text("utf-8")
     assert calls == 2 and (batch.out / PUBLISH_DIR / "未分类" / "独立.txt").exists()
+
+
+@pytest.mark.parametrize("interrupt", [ScanCancelled, KeyboardInterrupt])
+def test_interrupt_after_first_commit_writes_committed_manifest(
+    batch: SimpleNamespace, interrupt: type[BaseException]
+) -> None:
+    """首个提交后的进度回调抛出取消（含 CLI 的 Ctrl+C）：同一收尾，已提交清单落盘，
+    不留下无报告的半成品；同计划重跑补完。"""
+    plan = plan_export(
+        batch.roots,
+        batch.report,
+        _decide(batch.report, {"合同_V1.txt", "独立.txt"}, {"补充协议.txt"}),
+        batch.config,
+        batch.out,
+    )
+
+    def raise_after_first_commit(current: int, total: int, message: str) -> None:
+        if message.startswith("提交") and current == 1:
+            raise interrupt
+
+    result = execute_export(plan, batch.roots, progress=raise_after_first_commit)
+    assert result.cancelled and result.count("published") == 1 and result.count("unprocessed") == 2
+    assert result.report is not None and result.report.name == DEFAULT_REPORT_NAME
+    entries = _entries(result)
+    assert [name for name, row in entries.items() if row["status"] == "published"] == [
+        "合同_V1.txt"
+    ]
+    assert all(
+        row["reason_code"] == "cancelled"
+        for row in entries.values()
+        if row["status"] == "unprocessed"
+    )
+    assert [p.name for p in (batch.out / PUBLISH_DIR).rglob("*.txt")] == ["合同_V1.txt"]
+    assert not [p for p in batch.out.iterdir() if p.name.startswith(".ft-staging-")]
+    retry = execute_export(plan, batch.roots)
+    assert not retry.cancelled and retry.count("exists_same") == 1 and retry.count("published") == 2
+
+
+@pytest.mark.parametrize("interrupt", [ScanCancelled, KeyboardInterrupt])
+def test_interrupt_during_report_writes_committed_manifest(
+    batch: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, interrupt: type[BaseException]
+) -> None:
+    """报告写入阶段观察到的取消（含 Ctrl+C）：已提交副本保留，清单不设取消检查地写完。"""
+    plan = plan_export(
+        batch.roots, batch.report, _decide(batch.report, {"独立.txt"}), batch.config, batch.out
+    )
+    original = export_module._write_report
+    calls = 0
+
+    def flaky(*args: object, **kwargs: object) -> Path:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise interrupt
+        return cast(Path, original(*args, **kwargs))
+
+    monkeypatch.setattr(export_module, "_write_report", flaky)
+    result = execute_export(plan, batch.roots)
+    assert result.cancelled and result.report is not None and result.count("published") == 1
+    assert result.failed and '"cancelled": true' in result.report.read_text("utf-8")
+    assert calls == 2 and (batch.out / PUBLISH_DIR / "未分类" / "独立.txt").exists()
+    assert _entries(result)["独立.txt"]["status"] == "published"
 
 
 def test_publish_only_waits_for_explicit_confirmation(batch: SimpleNamespace) -> None:
@@ -376,7 +445,9 @@ def test_published_copy_deleted_then_same_plan_rerun_republishes(batch: SimpleNa
     assert third.report_reused and third.count("exists_same") == 2  # 两份报告合并后仍一致
 
 
-@pytest.mark.parametrize("damage", ["empty", "garbage", "schema", "header", "truncated", "total"])
+@pytest.mark.parametrize(
+    "damage", ["empty", "garbage", "schema", "header", "truncated", "total", "metadata"]
+)
 def test_damaged_previous_report_refuses(batch: SimpleNamespace, damage: str) -> None:
     plan = plan_export(
         batch.roots, batch.report, _decide(batch.report, {"独立.txt"}), batch.config, batch.out
@@ -404,6 +475,9 @@ def test_damaged_previous_report_refuses(batch: SimpleNamespace, damage: str) ->
         "header": "\n".join([json.dumps({"type": "something_else"}), *rows[1:]]),
         "truncated": "\n".join(rows[:-2]),  # 缺结尾汇总
         "total": "\n".join([*rows[:-1], json.dumps({**summary, "total": 99})]),
+        "metadata": "\n".join(
+            [rows[0], json.dumps({**json.loads(rows[1]), "manual_review": "approved"}), *rows[2:]]
+        ),
     }[damage]
     result.report.write_text(broken, encoding="utf-8")
     with pytest.raises(ValueError, match="无法核对"):
@@ -622,6 +696,181 @@ def test_cli_executes_only_confirmed_and_exit_codes(batch: SimpleNamespace) -> N
     tampered = runner.invoke(app, [*args, "--yes"])
     assert tampered.exit_code == 1 and "冲突" in tampered.output
     assert (batch.out / PUBLISH_DIR / "未分类" / "独立.txt").read_text("utf-8") == "replaced"
+
+
+def test_cli_keyboard_interrupt_keeps_committed_manifest(
+    batch: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI 执行中 Ctrl+C：命令按取消非零退出，但已提交清单落盘而非无报告的半成品；
+    同计划重跑补完。"""
+    decisions_path = batch.src.parent / "decisions.json"
+    write_decisions(
+        decisions_path, batch.report, _decide(batch.report, {"合同_V1.txt", "独立.txt"})
+    )
+    runner = CliRunner()
+    args = [
+        "document-batch",
+        "--root",
+        f"r={batch.src}",
+        "--review",
+        "--decisions",
+        str(decisions_path),
+        "--export-dir",
+        str(batch.out),
+        "--yes",
+    ]
+    assert runner.invoke(app, args[:-1]).exit_code == 0 and not batch.out.exists()
+    real = cli_export.execute_export
+
+    def interrupting(plan, roots, *, report_name, progress, cancel_check=None):  # type: ignore[no-untyped-def]
+        def tick(current, total, message):  # type: ignore[no-untyped-def]
+            progress(current, total, message)
+            if message.startswith("提交") and current == 1:
+                raise KeyboardInterrupt  # 模拟 typer.echo 处到达的 SIGINT
+
+        return real(plan, roots, report_name=report_name, progress=tick, cancel_check=cancel_check)
+
+    monkeypatch.setattr(cli_export, "execute_export", interrupting)
+    done = runner.invoke(app, args)
+    assert done.exit_code == 1, done.output
+    assert "已取消，已提交的副本保留" in done.output and "报告：" in done.output
+    report = batch.out / REPORTS_DIR / DEFAULT_REPORT_NAME
+    assert report.exists(), "中断后必须留下已提交清单"
+    statuses = {name: row["status"] for name, row in _entries_of(report).items()}
+    assert statuses == {
+        "合同_V1.txt": "published",
+        "独立.txt": "unprocessed",
+        "合同_V2.txt": "skip",
+        "补充协议.txt": "skip",
+        "'note.txt": "skip",
+    }
+    assert [p.name for p in (batch.out / PUBLISH_DIR).rglob("*.txt")] == ["合同_V1.txt"]
+    monkeypatch.undo()
+    rerun = runner.invoke(app, args)
+    assert rerun.exit_code == 0, rerun.output
+    assert sorted(p.name for p in (batch.out / PUBLISH_DIR).rglob("*.txt")) == [
+        "合同_V1.txt",
+        "独立.txt",
+    ]
+
+
+# ------------------------------------------------------------------ 人工复核元数据
+
+
+def test_manual_review_change_refuses_to_reuse_report(
+    batch: SimpleNamespace, tmp_path: Path
+) -> None:
+    """首次导出后修改签章/审批/有效性：文件仍是 exists_same，但旧报告遗漏最新结论，
+    必须拒绝沿用并要求新批次；相同结论的重跑才沿用。"""
+    source, pending = SourceRef("r", "独立.txt"), SourceRef("r", "'note.txt")
+    decisions = _decide(batch.report, {"独立.txt", "合同_V1.txt"})
+    not_approved = replace(
+        decisions,
+        manual_reviews=(
+            ManualReview(source, "present", "not_approved", "valid"),
+            ManualReview(pending, "absent"),
+        ),
+    )
+    result = execute_export(
+        plan_export(batch.roots, batch.report, not_approved, batch.config, batch.out), batch.roots
+    )
+    assert _entries(result)["独立.txt"]["manual_review"]["approval"] == "not_approved"
+    before = result.report.read_bytes() if result.report is not None else b""
+    approved = replace(
+        decisions,
+        manual_reviews=(
+            ManualReview(source, "present", "approved", "valid"),
+            ManualReview(pending, "absent"),
+        ),
+    )
+    plan = plan_export(batch.roots, batch.report, approved, batch.config, batch.out)
+    assert next(i for i in plan.items if i.source == source).status == "exists_same"
+    with pytest.raises(
+        ValueError,
+        match="人工复核结论已变化.*r:独立.txt.*approval=not_approved.*approval=approved.*新批次",
+    ):
+        execute_export(plan, batch.roots)
+    # 只在报告里出现的待定成员：复核结论变化同样不能沿用旧报告。
+    member = replace(
+        decisions,
+        manual_reviews=(
+            ManualReview(source, "present", "not_approved", "valid"),
+            ManualReview(pending, "present"),
+        ),
+    )
+    with pytest.raises(ValueError, match="人工复核结论已变化.*r:'note.txt"):
+        execute_export(
+            plan_export(batch.roots, batch.report, member, batch.config, batch.out), batch.roots
+        )
+    # 未选成员被拆成独立待定组：没有新增也没有新冲突，但分组已与旧报告不同。
+    v1, v2 = SourceRef("r", "合同_V1.txt"), SourceRef("r", "合同_V2.txt")
+    split = replace(
+        not_approved,
+        groups=(
+            DecisionGroup((v1,), "reviewed", v1),
+            DecisionGroup((v2,)),
+            *(g for g in decisions.groups if not {v1, v2} & set(g.members)),
+        ),
+    )
+    plan = plan_export(batch.roots, batch.report, split, batch.config, batch.out)
+    assert {i.status for i in plan.items} == {"exists_same", "skip"}
+    with pytest.raises(
+        ValueError, match="人工分组已变化.*r:合同_V1.txt.*当前为 reviewed（已选，1 个成员）"
+    ):
+        execute_export(plan, batch.roots)
+    assert result.report is not None and result.report.read_bytes() == before
+    assert [p.name for p in (batch.out / REPORTS_DIR).iterdir()] == [DEFAULT_REPORT_NAME]
+    same = execute_export(
+        plan_export(batch.roots, batch.report, not_approved, batch.config, batch.out), batch.roots
+    )
+    assert same.report_reused and same.report == result.report
+    fresh = execute_export(
+        plan_export(batch.roots, batch.report, approved, batch.config, tmp_path / "fresh"),
+        batch.roots,
+    )
+    assert _entries(fresh)["独立.txt"]["manual_review"] == {
+        "signature": "present",
+        "approval": "approved",
+        "validity": "valid",
+    }
+
+
+def test_source_set_or_pending_fingerprint_change_refuses_to_reuse_report(
+    batch: SimpleNamespace,
+) -> None:
+    """多了一个待定项、少了一个待定项或待定项内容变化：旧报告条目数/指纹不同，
+    不能作为同批次沿用。"""
+    decisions = _decide(batch.report, {"独立.txt"})
+    first = execute_export(
+        plan_export(batch.roots, batch.report, decisions, batch.config, batch.out), batch.roots
+    )
+    before = first.report.read_bytes() if first.report is not None else b""
+    # 重新扫描后绑定已变，决定须按新报告重建；新文件按草稿落在自己的待定组。
+    added = SourceRef("r", "新增.txt")
+    (batch.src / added.relative_path).write_text("新加入的独立材料。", encoding="utf-8")
+    report = ReviewSession().build(batch.roots)
+    plan = plan_export(batch.roots, report, _decide(report, {"独立.txt"}), batch.config, batch.out)
+    assert plan.count("exists_same", "skip") == len(plan.items)  # 没有新增或新冲突
+    with pytest.raises(
+        ValueError, match="来源集合已变化：当前计划新增 1 个、缺少 0 个.*r:新增.txt"
+    ):
+        execute_export(plan, batch.roots)
+    (batch.src / added.relative_path).unlink()
+    note = SourceRef("r", "'note.txt")
+    (batch.src / note.relative_path).write_text("待定成员的内容在导出后改变了。", encoding="utf-8")
+    report = ReviewSession().build(batch.roots)
+    plan = plan_export(batch.roots, report, _decide(report, {"独立.txt"}), batch.config, batch.out)
+    with pytest.raises(ValueError, match="r:'note\\.txt 的指纹与旧报告不同"):
+        execute_export(plan, batch.roots)
+    (batch.src / note.relative_path).unlink()
+    report = ReviewSession().build(batch.roots)
+    plan = plan_export(batch.roots, report, _decide(report, {"独立.txt"}), batch.config, batch.out)
+    with pytest.raises(
+        ValueError, match="来源集合已变化：当前计划新增 0 个、缺少 1 个.*r:'note.txt"
+    ):
+        execute_export(plan, batch.roots)
+    assert first.report is not None and first.report.read_bytes() == before
+    assert [p.name for p in (batch.out / REPORTS_DIR).iterdir()] == [DEFAULT_REPORT_NAME]
 
 
 # ------------------------------------------------------------------ 路径与分类

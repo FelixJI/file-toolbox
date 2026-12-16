@@ -413,9 +413,10 @@ class DocumentBatchTab(QWidget):
         self._append_root(self.edt_root.text())
 
     def _confirm_discard(self, what: str) -> bool:
-        """会丢掉人工决定/分类的变化前先问：保存、放弃或取消。"""
+        """会丢掉人工决定的变化前先问：保存、放弃或取消。人工分类属于导出配置，
+        不随决定文件保存，也不算未保存决定；只有决定真的保存成功才继续。"""
         review, decisions = self._review, self._decisions
-        dirty = bool(self._manual_categories) or (
+        dirty = (
             review is not None
             and decisions is not None
             and decisions != draft_decisions(review.report)
@@ -425,7 +426,7 @@ class DocumentBatchTab(QWidget):
         answer = QMessageBox.question(
             self,
             "先保存人工决定？",
-            f"{what}会要求重新扫描，当前未保存的人工决定与分类将丢失。是否先保存决定？",
+            f"{what}会要求重新扫描，当前未保存的人工决定将丢失。是否先保存决定？",
             QMessageBox.StandardButton.Yes
             | QMessageBox.StandardButton.No
             | QMessageBox.StandardButton.Cancel,
@@ -433,8 +434,10 @@ class DocumentBatchTab(QWidget):
         )
         if answer == QMessageBox.StandardButton.Cancel:
             return False
-        if answer == QMessageBox.StandardButton.Yes:
-            self._save_decisions()
+        if answer == QMessageBox.StandardButton.Yes and not self._save_decisions():
+            # 取消保存或写入失败：保留当前编辑状态，本次会丢决定的变更不执行。
+            self.lbl_status.setText("人工决定未保存，已保留当前编辑状态；本次变更未执行。")
+            return False
         return True
 
     def _rules_edited(self) -> None:
@@ -458,7 +461,12 @@ class DocumentBatchTab(QWidget):
             return
         self.lst_roots.addItem(f"{root_id}={Path(path)}")
         self.edt_root.clear()
+        self._forget_categories()
         self._changed(rescan=True)
+
+    def _forget_categories(self) -> None:
+        """人工分类按根 ID 与相对路径引用来源：改根后旧分类不能套到新文件上。"""
+        self._manual_categories = {}
 
     def _remove_root(self) -> None:
         selected = self.lst_roots.selectedItems()
@@ -469,6 +477,7 @@ class DocumentBatchTab(QWidget):
             return
         for item in selected:
             self.lst_roots.takeItem(self.lst_roots.row(item))
+        self._forget_categories()
         self._changed(rescan=True)
 
     def _root_items(self) -> list[QListWidgetItem]:
@@ -611,6 +620,9 @@ class DocumentBatchTab(QWidget):
             rules = load_rules(rules_path) if rules_path is not None else None
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "命名规则无效", str(error))
+            return
+        # 再次扫描会用草稿覆盖当前人工决定：同改根/改规则一样先确认保存。
+        if not self._confirm_discard("重新扫描"):
             return
         revision = self._input_revision
         self._rules_text = self.edt_rules.text().strip()
@@ -845,22 +857,24 @@ class DocumentBatchTab(QWidget):
         self._refresh_table()
         self.lbl_status.setText(f"已加载 {path} 的人工决定；请重新预览。")
 
-    def _save_decisions(self) -> None:
+    def _save_decisions(self) -> bool:
+        """把人工决定（不含人工分类）保存到用户选择的新文件；取消或失败返回 False。"""
         current = self._require_review()
         if current is None:
-            return
+            return False
         review, decisions = current
         path, _ = QFileDialog.getSaveFileName(
             self, "保存人工决定", self._last_dir(), "JSON (*.json)"
         )
         if not path:
-            return
+            return False
         try:
             write_decisions(Path(path), review.report, decisions)
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "保存失败", str(error))
-            return
+            return False
         self.lbl_status.setText(f"人工决定已保存到 {path}。")
+        return True
 
     # ----------------------------------------------------------------- 导出
     def _preview(self) -> None:

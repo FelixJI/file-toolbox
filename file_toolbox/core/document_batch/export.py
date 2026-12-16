@@ -11,11 +11,12 @@
 文件时跳过，内容不同则记为冲突且不覆盖。
 
 已有批次的判定不依赖报告名：``publish/`` 现有集合必须全部属于当前计划（含
-Windows 大小写不敏感），且 ``reports/`` 内任一报告的来源指纹与选版必须与当前计划
-一致；否则在提交任何文件前拒绝，要求独立的新批次位置。同计划重跑只跳过并沿用
-已有报告（标注 ``report_reused``，不视为新结果）；取消后同计划可补完。报告是精确的
-JSONL（不做表格转义，不写正文与绝对路径），取消时也落盘已提交清单。暂存只删除自己
-创建的文件并 ``rmdir``，清理失败可追溯。
+Windows 大小写不敏感），且 ``reports/`` 内任一报告的来源指纹、选版、人工分组与
+人工复核结论必须与当前计划一致；否则在提交任何文件前拒绝，要求独立的新批次位置，
+不沿用遗漏最新结论的旧报告。同计划重跑只跳过并沿用已有报告（标注 ``report_reused``，
+不视为新结果）；取消后同计划可补完。报告是精确的 JSONL（不做表格转义，不写正文与
+绝对路径），取消时也落盘已提交清单；CLI 的 ``KeyboardInterrupt`` 与协作取消走同一
+收尾。暂存只删除自己创建的文件并 ``rmdir``，清理失败可追溯。
 """
 
 from __future__ import annotations
@@ -636,11 +637,37 @@ class _Previous:
     source_sha256: str | None
     status: str
     reason_code: str
+    review: tuple[str, str, str] | None = None
+    """旧报告的人工复核结论（签章、审批、有效性）；无人工复核为 None。"""
+    group_state: str = ""
+    selected: bool = False
+    members: tuple[SourceRef, ...] = ()
+
+    @property
+    def identity(self) -> tuple[object, ...]:
+        """跨报告一致性比较键；分组成员按无序集合比较。"""
+        return (
+            self.target,
+            self.source_sha256,
+            self.review,
+            self.group_state,
+            self.selected,
+            frozenset(self.members),
+        )
+
+
+def _member(text: object) -> SourceRef:
+    if not isinstance(text, str):
+        raise ValueError("报告条目的分组成员无效")
+    root_id, separator, relative = text.partition(":")
+    if not separator or not root_id or not relative:
+        raise ValueError("报告条目的分组成员无效")
+    return SourceRef(root_id, relative)
 
 
 def _load_reports(paths: Sequence[Path]) -> dict[SourceRef, _Previous]:
     """合并 reports/ 内全部报告：已提交条目优先于未处理条目；读不出来就拒绝，
-    不把陈旧或损坏的报告当作新结果。"""
+    不把陈旧或损坏的报告当作新结果。人工分组与复核结论一并读出供批次核对。"""
     previous: dict[SourceRef, _Previous] = {}
 
     def accept(source: SourceRef, entry: _Previous) -> None:
@@ -648,7 +675,7 @@ def _load_reports(paths: Sequence[Path]) -> dict[SourceRef, _Previous]:
         if known is None or (known.status == "unprocessed" and entry.status != "unprocessed"):
             previous[source] = entry
             return
-        if (known.target, known.source_sha256) != (entry.target, entry.source_sha256):
+        if known.identity != entry.identity:
             raise ValueError("已有导出报告彼此不一致，无法核对选版")
 
     try:
@@ -679,10 +706,39 @@ def _load_reports(paths: Sequence[Path]) -> dict[SourceRef, _Previous]:
                     or not (sha is None or isinstance(sha, str))
                 ):
                     raise ValueError("报告条目状态无效")
+                review, state, selected = (
+                    row.get("manual_review"),
+                    row.get("group_state"),
+                    row.get("selected"),
+                )
+                if (
+                    (review is not None and not isinstance(review, dict))
+                    or not isinstance(state, str)
+                    or not isinstance(selected, bool)
+                ):
+                    raise ValueError("报告条目的人工复核或分组无效")
                 parsed.append(
                     (
                         SourceRef(str(source["root_id"]), str(source["relative_path"])),
-                        _Previous(target, sha, status, code),
+                        _Previous(
+                            target,
+                            sha,
+                            status,
+                            code,
+                            None
+                            if review is None
+                            else (
+                                _string(review, "signature"),
+                                _string(review, "approval"),
+                                _string(review, "validity"),
+                            ),
+                            state,
+                            selected,
+                            tuple(
+                                _member(member)
+                                for member in _array(row.get("group_members", []), "group_members")
+                            ),
+                        ),
                     )
                 )
             summary = raw[-1]
@@ -732,23 +788,67 @@ def _same_target(item: ExportItem, entry: _Previous | None) -> bool:
     )
 
 
+def _describe_review(review: tuple[str, str, str] | None) -> str:
+    if review is None:
+        return "无人工复核"
+    return "、".join(
+        f"{name}={value}"
+        for name, value in zip(("signature", "approval", "validity"), review, strict=True)
+    )
+
+
+def _check_metadata(source: SourceRef, entry: _Previous, item: ExportItem) -> None:
+    """人工分组与复核结论是报告的一部分（含待定、补充协议与未选成员）：与旧报告不同
+    时沿用会遗漏最新结论，要求独立的新批次。"""
+    review = item.manual_review
+    now = (review.signature, review.approval, review.validity) if review is not None else None
+    if entry.review != now:
+        raise ValueError(
+            f"人工复核结论已变化：旧报告中 {_ref(source)} 为{_describe_review(entry.review)}，"
+            f"当前为{_describe_review(now)}；请使用独立的新批次目录"
+        )
+    if (entry.group_state, entry.selected, frozenset(entry.members)) != (
+        item.group_state,
+        item.selected,
+        frozenset(item.members),
+    ):
+        raise ValueError(
+            f"人工分组已变化：旧报告中 {_ref(source)} 为 {entry.group_state}"
+            f"（{'已选' if entry.selected else '未选'}，{len(entry.members)} 个成员），"
+            f"当前为 {item.group_state}（{'已选' if item.selected else '未选'}，"
+            f"{len(item.members)} 个成员）；请使用独立的新批次目录"
+        )
+
+
 def _check_previous_batch(previous: Mapping[SourceRef, _Previous], plan: ExportPlan) -> None:
-    """已有报告里的每个已提交或未处理来源必须仍被当前计划以同一目标、同一指纹选中。"""
+    """旧报告只有在其来源集合、每个条目的指纹、人工分组与复核结论都与当前计划一致时
+    才能沿用；已提交或未处理的来源还必须仍被当前计划以同一目标选中。"""
     current = {item.source: item for item in plan.items}
+    added = sorted(set(current) - set(previous))
+    removed = sorted(set(previous) - set(current))
+    if added or removed:
+        shown = "、".join([*(_ref(s) for s in added[:3]), *(_ref(s) for s in removed[:3])])
+        raise ValueError(
+            f"来源集合已变化：当前计划新增 {len(added)} 个、缺少 {len(removed)} 个来源（{shown}），"
+            "旧报告条目数不同；请使用独立的新批次目录"
+        )
     for source, entry in previous.items():
-        if entry.status not in _COMMITTED and entry.status != "unprocessed":
-            continue
-        item = current.get(source)
-        if item is None or not item.selected or item.target != entry.target:
-            now = "未选中" if item is None or not item.selected else f"目标为 {item.target}"
+        item = current[source]
+        if (entry.status in _COMMITTED or entry.status == "unprocessed") and (
+            not item.selected or item.target != entry.target
+        ):
+            now = "未选中" if not item.selected else f"目标为 {item.target}"
             raise ValueError(
                 f"选版或分类已变化：旧报告把 {_ref(source)} 导出到 {entry.target}，当前计划{now}；"
                 "继续写入会让 publish 混入旧版本，请使用独立的新批次目录"
             )
-        if entry.source_sha256 is not None and item.source_sha256 != entry.source_sha256:
+        # 待定/未选项只在报告里出现：指纹变化同样说明旧报告不再代表当前扫描。
+        if entry.source_sha256 != item.source_sha256:
             raise ValueError(
-                f"同组材料 {_ref(source)} 已变化，人工决定依据失效；请重新审阅，并使用独立的新批次目录"
+                f"来源 {_ref(source)} 的指纹与旧报告不同，人工决定依据失效；"
+                "请重新审阅，并使用独立的新批次目录"
             )
+        _check_metadata(source, entry, item)
 
 
 def _check_rerun(previous: Mapping[SourceRef, _Previous], outcomes: Sequence[ExportItem]) -> None:
@@ -1054,8 +1154,9 @@ def execute_export(
 
     已有批次（reports/ 内任一报告）时只允许同计划重跑：同哈希跳过并沿用已有报告
     （标注 ``report_reused``，不视为新结果），或补完上次取消时未提交的项；选版、
-    来源指纹或 publish 现有集合与计划不一致时在提交任何文件前拒绝。取消时保留已
-    提交副本、清理暂存，并落盘已提交清单。待定/未选只是正常跳过。
+    来源指纹、人工分组/复核结论或 publish 现有集合与计划不一致时在提交任何文件前
+    拒绝。取消（含 CLI 的 ``KeyboardInterrupt``）时保留已提交副本、清理暂存，并落盘
+    已提交清单。待定/未选只是正常跳过。
     """
     report_name = validate_report_name(report_name)
     export_dir = check_export_location(roots, plan.export_dir)
@@ -1125,7 +1226,9 @@ def execute_export(
                 outcome = _commit_item(export_dir, item, staged[item.source], cancel_check)
                 outcomes[positions[item.source]] = outcome
                 tick(index + 1, len(commits), f"提交 {item.source.relative_path}")
-        except ScanCancelled:
+        except (ScanCancelled, KeyboardInterrupt):
+            # CLI 的 Ctrl+C 与协作取消走同一收尾：保留已提交副本、清理暂存、落盘清单，
+            # 不留下无报告的半成品批次。
             cancelled = True
         if cancelled:
             outcomes = [
@@ -1163,8 +1266,9 @@ def execute_export(
                 report = _write_report(
                     rows, staging, report_path, created, None if cancelled else cancel_check
                 )
-            except ScanCancelled:
-                # 报告写入阶段取消：已提交的副本保留，清单不设取消检查地写完。
+            except (ScanCancelled, KeyboardInterrupt):
+                # 报告写入阶段取消（含 CLI 键盘中断）：已提交的副本保留，清单不设取消
+                # 检查地写完。
                 cancelled = True
                 report = _write_report(
                     _report_rows(
