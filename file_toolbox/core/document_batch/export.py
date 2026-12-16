@@ -13,10 +13,13 @@
 已有批次的判定不依赖报告名：``publish/`` 现有集合必须全部属于当前计划（含
 Windows 大小写不敏感），且 ``reports/`` 内任一报告的来源指纹、选版、人工分组与
 人工复核结论必须与当前计划一致；否则在提交任何文件前拒绝，要求独立的新批次位置，
-不沿用遗漏最新结论的旧报告。同计划重跑只跳过并沿用已有报告（标注 ``report_reused``，
-不视为新结果）；取消后同计划可补完。报告是精确的 JSONL（不做表格转义，不写正文与
-绝对路径），取消时也落盘已提交清单；CLI 的 ``KeyboardInterrupt`` 与协作取消走同一
-收尾。暂存只删除自己创建的文件并 ``rmdir``，清理失败可追溯。
+不沿用遗漏最新结论的旧报告。同计划重跑只跳过并沿用能完整代表当前结果的已有报告（未取消、
+无未处理/失败条目；标注 ``report_reused``，不视为新结果），没有这样的清单才补写；取消后
+同计划可补完。扫描失败（来源根不可访问、枚举不全）不是常规排除：``plan_export`` 直接
+拒绝，不把不完整批次当成成功交付。报告是精确的 JSONL（不做表格转义，不写正文与
+绝对路径；不可编码的文件名字符按 JSON 转义），取消时也落盘已提交清单；CLI 的
+``KeyboardInterrupt`` 与协作取消走同一收尾。暂存只删除自己创建的文件并 ``rmdir``，
+清理失败可追溯。
 """
 
 from __future__ import annotations
@@ -33,7 +36,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 from file_toolbox.core.rename_execution import rename_no_replace
 
@@ -441,6 +444,25 @@ def _category(
     return default, "default_category", f"使用缺省分类 {default}"
 
 
+def _check_scan_complete(report: ReviewReport) -> None:
+    """扫描失败（来源根不可访问、子目录无法完整枚举）不是常规排除：缺的材料进不了计划，
+    按 ``scan_summary.failed`` 拦下并指出来源与原因，不把不完整批次当成成功交付。"""
+    failed = report.scan_summary.failed
+    if not failed:
+        return
+    shown = "；".join(
+        f"{_ref(record.source)} {record.issue.code}：{record.issue.message}"
+        if record.issue is not None
+        else f"{_ref(record.source)}：{record.status}"
+        for record in report.scan_issues[:3]
+    )
+    raise ValueError(
+        f"来源扫描失败 {failed} 处，材料可能不完整，不能按完整批次导出：{shown}"
+        + ("…" if failed > 3 else "")
+        + "；请修复来源后重新扫描审阅"
+    )
+
+
 def plan_export(
     roots: RootMap,
     report: ReviewReport,
@@ -450,8 +472,9 @@ def plan_export(
     *,
     cancel_check: Callable[[], bool] | None = None,
 ) -> ExportPlan:
-    """只读计划：复核决定绑定、解析分类并检查目标是否已存在；不写任何文件。"""
+    """只读计划：复核决定绑定、拦下扫描失败、解析分类并检查目标是否已存在；不写任何文件。"""
     validate_decisions(report, decisions)
+    _check_scan_complete(report)
     export_dir = check_export_location(roots, export_dir)
     docs = {doc.scan.source: doc for doc in report.documents}
     if any(source not in docs for source in config.manual):
@@ -665,10 +688,11 @@ def _member(text: object) -> SourceRef:
     return SourceRef(root_id, relative)
 
 
-def _load_reports(paths: Sequence[Path]) -> dict[SourceRef, _Previous]:
-    """合并 reports/ 内全部报告：已提交条目优先于未处理条目；读不出来就拒绝，
-    不把陈旧或损坏的报告当作新结果。人工分组与复核结论一并读出供批次核对。"""
+def _load_reports(paths: Sequence[Path]) -> tuple[dict[SourceRef, _Previous], list[_Loaded]]:
+    """合并 reports/ 内全部报告（已提交条目优先于未处理条目）并逐份保留取消标记：读不出来
+    就拒绝，不把陈旧或损坏的报告当作新结果。人工分组与复核结论一并读出供批次核对。"""
     previous: dict[SourceRef, _Previous] = {}
+    loaded: list[_Loaded] = []
 
     def accept(source: SourceRef, entry: _Previous) -> None:
         known = previous.get(source)
@@ -747,6 +771,7 @@ def _load_reports(paths: Sequence[Path]) -> dict[SourceRef, _Previous]:
                 not parsed
                 or not isinstance(summary, dict)
                 or summary.get("type") != "export_summary"
+                or not isinstance(summary.get("cancelled"), bool)
             ):
                 raise ValueError("导出报告缺少条目或结尾汇总")
             # 汇总键 skipped 对应条目状态 skip。
@@ -764,6 +789,7 @@ def _load_reports(paths: Sequence[Path]) -> dict[SourceRef, _Previous]:
                 raise ValueError("导出报告汇总与条目数目不符（可能已截断）")
             for source, entry in parsed:
                 accept(source, entry)
+            loaded.append(_Loaded(path, cast("bool", summary["cancelled"]), dict(parsed)))
     except (StopIteration, OSError, ValueError, KeyError, TypeError) as error:
         if str(error).startswith("已有导出报告彼此不一致"):
             raise
@@ -771,7 +797,37 @@ def _load_reports(paths: Sequence[Path]) -> dict[SourceRef, _Previous]:
             f"已有导出报告无法核对（空文件、损坏、截断或版本不符：{type(error).__name__}）；"
             "请移走旧报告或使用独立的新批次目录"
         ) from error
-    return previous
+    return previous, loaded
+
+
+@dataclass(frozen=True)
+class _Loaded:
+    """一份已有报告：取消标记与全部条目，供挑选能完整代表当前结果的清单。"""
+
+    path: Path
+    cancelled: bool
+    entries: dict[SourceRef, _Previous]
+
+
+def _complete_report(
+    loaded: Sequence[_Loaded], items: Sequence[ExportItem], preferred: Path
+) -> Path | None:
+    """能完整代表当前结果的已有报告：未取消、来源集合一致且每个来源的状态与当前相符
+    （已提交条目在本次重跑为同哈希跳过）；请求的文件名优先，没有则返回 None。"""
+    current = {item.source: item.status for item in items}
+    ordered = [report for report in loaded if report.path == preferred]
+    ordered += [report for report in loaded if report.path != preferred]
+    for report in ordered:
+        if report.cancelled or set(report.entries) != set(current):
+            continue
+        if all(
+            report.entries[source].status in _COMMITTED
+            if status == "exists_same"
+            else report.entries[source].status == status
+            for source, status in current.items()
+        ):
+            return report.path
+    return None
 
 
 _COMMITTED = frozenset({"published", "exists_same"})
@@ -1119,11 +1175,12 @@ def _write_report(
     cancel_check: Callable[[], bool] | None,
 ) -> Path:
     """先写暂存再排他重命名进 reports/；同名已存在（如补完上次取消的批次）时
-    落到带时间戳的名字，失败时删除自己的临时文件。"""
+    落到带时间戳的名字，失败时删除自己的临时文件。不可编码的文件名字符按 JSON 转义
+    （同决定文件写入器），合法的本机文件名不会在提交后丢报告。"""
     temp = staging / f"report-{len(created)}.jsonl"
     created.append(temp)
     try:
-        with temp.open("x", encoding="utf-8", newline="\n") as stream:
+        with temp.open("x", encoding="utf-8", errors="backslashreplace", newline="\n") as stream:
             for row in rows:
                 check_cancel(cancel_check)
                 stream.write(row + "\n")
@@ -1183,7 +1240,7 @@ def execute_export(
     publish_dir, reports_dir = export_dir / PUBLISH_DIR, export_dir / REPORTS_DIR
     # 已有批次判定：旧报告须与当前选版一致（先给出最具体的变化说明），publish 现有集合
     # 必须全部属于当前计划。
-    previous = _load_reports(_list_reports(reports_dir))
+    previous, loaded = _load_reports(_list_reports(reports_dir))
     if previous:
         _check_previous_batch(previous, plan)
     _check_existing_batch(_walk_publish(publish_dir, cancel_check), plan)
@@ -1248,16 +1305,16 @@ def execute_export(
         pure_skip = bool(previous) and not any(
             item.status in ("published", "failed", "unprocessed") for item in items
         )
+        complete: Path | None = None
         if cancelled and not committed:
             pass
-        elif pure_skip:
-            # 纯重跑：全部同哈希跳过或同样的冲突，沿用已有报告而不是制造新结果。
+        elif pure_skip and (complete := _complete_report(loaded, items, report_path)) is not None:
+            # 纯重跑：全部同哈希跳过或同样的冲突，沿用能完整代表本次结果的已有报告。
             reused = True
-            reports = _list_reports(reports_dir)
-            report = report_path if report_path.exists() else (reports[0] if reports else None)
+            report = complete
             tick(len(candidates), len(candidates), "同一批次与已有报告一致，全部跳过")
         else:
-            # 首次运行、补完或中途取消：都落盘本次（含已提交清单）的报告。
+            # 首次运行、补完、中途取消，或缺少完整清单的纯重跑：都落盘本次报告。
             rows = _report_rows(
                 ExportResult(items, report_path, cancelled, False, (), config), plan, report_name
             )

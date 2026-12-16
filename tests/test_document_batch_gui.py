@@ -428,3 +428,66 @@ def test_page_minimum_size_fits_narrow_window(app, tmp_path, monkeypatch, quiet_
         button = tab.findChild(type(tab.btn_export), name)
         assert button is not None, name
     tab.close()
+
+
+def test_browsing_new_rules_requires_rescan_and_stale_rules_block_preview(
+    app, tmp_path, monkeypatch, quiet_boxes
+):
+    """浏览选定新规则不会失焦：同样要走保存确认与重新扫描；输入规则后未失焦直接预览
+    也不能沿用旧扫描绑定。"""
+    tab = _reviewed(app, tmp_path, monkeypatch, quiet_boxes)
+    tab.table.selectRow(_row_of(tab, "独立.txt"))
+    tab.btn_reviewed.click()
+    old_rules = tab.edt_rules.text()
+    rules = tmp_path / "other-rules.json"
+    rules.write_text('{"rules": []}', encoding="utf-8")
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *a, **k: (str(rules), ""))
+    asked: list[str] = []
+
+    def cancel(parent, title, text, *a, **k):
+        asked.append(f"{title}|{text}")
+        return QMessageBox.StandardButton.Cancel
+
+    monkeypatch.setattr(QMessageBox, "question", cancel)
+    tab.btn_rules.click()
+    assert len(asked) == 1 and "更改命名规则" in asked[0]
+    assert tab.edt_rules.text() == old_rules and tab._review is not None and tab._plan is None
+    # 放弃编辑：按新规则重新扫描，旧绑定失效。
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.No)
+    tab.btn_rules.click()
+    assert tab.edt_rules.text() == str(rules) and tab._rules_text == str(rules)
+    assert tab._review is None and tab._decisions is None
+    tab.btn_scan.click()
+    _settle(app, tab)
+    tab.table.selectRow(_row_of(tab, "独立.txt"))
+    tab.btn_reviewed.click()
+    # 输入规则后没有失焦（无 editingFinished）：预览不得沿用旧扫描。
+    tab.edt_rules.setText(old_rules)
+    tab.btn_preview.click()
+    assert tab._worker is None and quiet_boxes[-1].startswith("命名规则已变更|")
+    tab.edt_rules.setText(tab._rules_text)
+    tab.btn_preview.click()
+    _settle(app, tab)
+    assert tab._plan is not None
+    tab.close()
+
+
+def test_scan_failure_is_shown_and_blocks_preview(app, tmp_path, monkeypatch, quiet_boxes):
+    """来源根不可访问：审阅完成时显示扫描失败，预览在 plan_export 被拦下并指出来源与原因。"""
+    tab, _, source = _tab(app, tmp_path, monkeypatch)
+    _sample(source)
+    tab.edt_root.setText(f"gone={tmp_path / 'missing'}")
+    tab.edt_root.returnPressed.emit()
+    assert tab.lst_roots.count() == 2
+    tab.btn_scan.click()
+    _settle(app, tab)
+    assert tab._review is not None and tab._review.report.scan_summary.failed == 1
+    assert "扫描失败 1 处" in tab.lbl_status.text()
+    tab.table.selectRow(_row_of(tab, "独立.txt"))
+    tab.btn_reviewed.click()
+    tab.btn_preview.click()
+    _settle(app, tab)
+    assert tab._plan is None
+    assert "来源扫描失败 1 处" in tab.lbl_status.text() and "gone" in tab.lbl_status.text()
+    assert not (tmp_path / "out").exists()
+    tab.close()

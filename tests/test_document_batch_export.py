@@ -873,6 +873,94 @@ def test_source_set_or_pending_fingerprint_change_refuses_to_reuse_report(
     assert [p.name for p in (batch.out / REPORTS_DIR).iterdir()] == [DEFAULT_REPORT_NAME]
 
 
+def test_reused_report_must_fully_represent_current_result(batch: SimpleNamespace) -> None:
+    """首次取消留下不完整的 export.jsonl，补完写入带时间戳的完整清单：再次重跑须返回
+    能完整代表当前结果的清单；完整清单缺失的纯重跑则补写新清单，且不新增副本。"""
+    decisions = _decide(batch.report, {"合同_V1.txt", "独立.txt"}, {"补充协议.txt"})
+    plan = plan_export(batch.roots, batch.report, decisions, batch.config, batch.out)
+
+    def cancel_after_first_commit(current: int, total: int, message: str) -> None:
+        if message.startswith("提交") and current == 1:
+            batch.cancel = True
+
+    batch.cancel = False
+    first = execute_export(
+        plan, batch.roots, progress=cancel_after_first_commit, cancel_check=lambda: batch.cancel
+    )
+    assert first.cancelled and first.report is not None
+    second = execute_export(plan, batch.roots)
+    assert not second.cancelled and second.report is not None and second.report != first.report
+    published = {p.relative_to(batch.out) for p in (batch.out / PUBLISH_DIR).rglob("*.txt")}
+
+    def summary_of(path: Path) -> dict[str, object]:
+        rows = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+        return cast("dict[str, object]", rows[-1])
+
+    third = execute_export(plan, batch.roots)
+    assert third.report_reused and not third.cancelled and third.report == second.report
+    assert summary_of(third.report)["cancelled"] is False
+    assert "unprocessed" not in {row["status"] for row in _entries(third).values()}
+    # 完整清单被移走后纯重跑：不完整清单不能冒充本次结果，补写新的完整清单。
+    second.report.unlink()
+    fourth = execute_export(plan, batch.roots)
+    assert not fourth.report_reused and fourth.report is not None and fourth.report != first.report
+    assert summary_of(fourth.report)["cancelled"] is False
+    assert {p.relative_to(batch.out) for p in (batch.out / PUBLISH_DIR).rglob("*.txt")} == published
+    fifth = execute_export(plan, batch.roots)
+    assert fifth.report_reused and fifth.report == fourth.report
+
+
+def test_scan_failure_blocks_plan_instead_of_exporting_partial_batch(
+    batch: SimpleNamespace, tmp_path: Path
+) -> None:
+    """一个来源根不可访问：扫描失败不是常规排除，预览与执行都在 plan_export 拦下并指出
+    来源与原因，CLI 非零退出，不把不完整批次当成功交付。"""
+    roots = RootMap({**batch.roots.paths, "gone": tmp_path / "missing"})
+    report = ReviewSession().build(roots)
+    assert report.scan_summary.failed == 1
+    assert len(report.documents) == len(batch.report.documents)
+    decisions = _decide(report, {"合同_V1.txt", "独立.txt"})
+    with pytest.raises(ValueError, match="来源扫描失败 1 处.*gone:\\. .*stat_failed：无法访问路径"):
+        plan_export(roots, report, decisions, batch.config, batch.out)
+    assert ReviewSession().build(batch.roots).scan_summary.failed == 0  # 常规排除不算失败
+    decisions_path = tmp_path / "decisions.json"
+    write_decisions(decisions_path, report, decisions)
+    done = CliRunner().invoke(
+        app,
+        [
+            "document-batch",
+            "--root",
+            f"r={batch.src}",
+            "--root",
+            f"gone={tmp_path / 'missing'}",
+            "--review",
+            "--decisions",
+            str(decisions_path),
+            "--export-dir",
+            str(batch.out),
+            "--yes",
+        ],
+    )
+    assert done.exit_code == 1, done.output
+    assert "错误: 来源扫描失败 1 处" in done.output and "gone" in done.output
+    assert not batch.out.exists()
+
+
+def test_report_escapes_unencodable_file_names(batch: SimpleNamespace) -> None:
+    """文件名含非 UTF-8 字节（POSIX surrogateescape；Windows 上为未配对代理项）：提交后
+    报告不能因严格 UTF-8 写入失败而丢失，读回时名字原样保留。"""
+    odd = "\udcff.txt"
+    (batch.src / odd).write_text("文件名含不可编码字符的独立材料。", encoding="utf-8")
+    report = ReviewSession().build(batch.roots)
+    decisions = _decide(report, {"合同_V1.txt", "独立.txt", odd})
+    plan = plan_export(batch.roots, report, decisions, batch.config, batch.out)
+    result = execute_export(plan, batch.roots)
+    assert result.count("published") == 3 and not result.failed
+    assert _entries(result)[odd]["status"] == "published"
+    assert (batch.out / PUBLISH_DIR / "未分类" / odd).exists()
+    assert execute_export(plan, batch.roots).report_reused  # 读回后与当前来源仍一致
+
+
 # ------------------------------------------------------------------ 路径与分类
 
 

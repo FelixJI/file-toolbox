@@ -503,6 +503,10 @@ class DocumentBatchTab(QWidget):
         path, _ = QFileDialog.getOpenFileName(self, "选择文件", self._last_dir(), "JSON (*.json)")
         if path:
             edit.setText(path)
+            if edit is self.edt_rules:
+                # setText 只触发 textChanged（预览失效），不会失焦触发 editingFinished：浏览
+                # 选定新规则同样要走保存确认与重新扫描，不能沿用旧绑定。
+                self._rules_edited()
 
     def _load_config(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -659,8 +663,13 @@ class DocumentBatchTab(QWidget):
             if source in known
         }
         self.lbl_status.setText(
-            f"审阅完成：{len(report.documents)} 份材料，{len(report.groups)} 个候选组；"
-            "请确认分组与代表后预览导出。"
+            f"审阅完成：{len(report.documents)} 份材料，{len(report.groups)} 个候选组"
+            + (
+                f"，扫描失败 {report.scan_summary.failed} 处（材料可能不完整，来源不可访问）"
+                if report.scan_summary.failed
+                else ""
+            )
+            + "；请确认分组与代表后预览导出。"
         )
         self._task.report_result(
             self.sender(),
@@ -877,9 +886,21 @@ class DocumentBatchTab(QWidget):
         return True
 
     # ----------------------------------------------------------------- 导出
+    def _rules_stale(self) -> bool:
+        """规则输入已改但尚未重新扫描（输入后未失焦，或浏览后放弃了变更）：旧扫描绑定不能
+        用于预览。"""
+        if self.edt_rules.text().strip() == self._rules_text:
+            return False
+        QMessageBox.warning(
+            self,
+            "命名规则已变更",
+            "命名规则已更改但尚未重新扫描；请先点「扫描并审阅」，再预览或执行。",
+        )
+        return True
+
     def _preview(self) -> None:
         current = self._require_review()
-        if current is None:
+        if current is None or self._rules_stale():
             return
         review, decisions = current
         config = self._config()
