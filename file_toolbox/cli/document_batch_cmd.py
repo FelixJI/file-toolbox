@@ -4,14 +4,18 @@ from pathlib import Path
 
 import typer
 
+from file_toolbox.cli.document_batch_export import run_export
 from file_toolbox.cli.document_batch_review import run_review
 from file_toolbox.cli.document_batch_review import visible_json as _visible_json
 from file_toolbox.core.document_batch import (
+    DEFAULT_REPORT_NAME,
+    ExportConfig,
     RootMap,
     ScanCancelled,
     ScanRecord,
     ScanTally,
     iter_scan,
+    load_export_config,
     load_rules,
     write_manifest,
 )
@@ -74,10 +78,43 @@ def document_batch(
     compare: list[str] | None = typer.Option(
         None, "--compare", help="显式 A/B，按顺序传入两次 ROOT_ID:相对路径"
     ),
+    export_dir: Path | None = typer.Option(
+        None, "--export-dir", help="导出目录（publish/ 与 reports/ 分离，须在所有根之外）"
+    ),
+    export_config: Path | None = typer.Option(
+        None, "--export-config", help="显式导出配置 JSON：缺省分类、分类字段、人工分类"
+    ),
+    export_report: str | None = typer.Option(
+        None, "--export-report", help="reports/ 内的报告文件名（.jsonl），默认 export.jsonl"
+    ),
 ) -> None:
     """按来源扫描文档、捕获命名字段并按字节归组；默认仅预览。"""
     try:
         root_map = _roots(roots or [])
+        if export_dir is not None:
+            if not review or decisions is None:
+                raise ValueError("导出须同时指定 --review 与 --decisions；只执行人工已确认的代表")
+            if output is not None or decision_output is not None:
+                raise ValueError("--export-dir 不能与 --output/--decision-output 同时指定")
+            config = (
+                load_export_config(export_config) if export_config is not None else ExportConfig()
+            )
+            run_export(
+                root_map,
+                rules=load_rules(rules_path) if rules_path is not None else None,
+                exclude=[
+                    *(exclude or []),
+                    *(p for p in (rules_path, decisions, export_config) if p is not None),
+                ],
+                decision_input=decisions,
+                config=config,
+                export_dir=export_dir,
+                report_name=export_report or DEFAULT_REPORT_NAME,
+                yes=yes,
+            )
+            return
+        if export_config is not None or export_report is not None:
+            raise ValueError("--export-config/--export-report 须同时指定 --export-dir")
         if not review:
             if decisions is not None or decision_output is not None or compare:
                 raise ValueError("人工决定或显式 A/B 须指定 --review")

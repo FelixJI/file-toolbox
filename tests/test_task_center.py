@@ -753,7 +753,8 @@ def test_task_list_spacing_and_two_digit_count_in_compact_rail(workspace, app, m
     ]
     app.processEvents()
     button = win._navigation._tasks
-    assert button.text() == "10" and button.icon().isNull()
+    assert 10 <= len(workers) <= 99
+    assert button.text() == str(len(workers)) and button.icon().isNull()
     assert button.contentsRect().width() > button.fontMetrics().horizontalAdvance(button.text())
     button.click()
     center = win._task_center

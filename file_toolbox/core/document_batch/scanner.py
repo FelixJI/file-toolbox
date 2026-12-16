@@ -154,6 +154,7 @@ def _fingerprint(
     cancel_check: Callable[[], bool] | None,
     *,
     capture: bytearray | None = None,
+    sink: Callable[[bytes], object] | None = None,
 ) -> str:
     digest = hashlib.sha256()
     total = 0
@@ -174,6 +175,8 @@ def _fingerprint(
             digest.update(block)
             if capture is not None:
                 capture.extend(block)
+            if sink is not None:
+                sink(block)
         if total != before.st_size or not _same_file(handle_before, os.fstat(stream.fileno())):
             raise _FileChanged
         _check_directories(parents, cancel_check)
@@ -208,13 +211,30 @@ def verify_scan_fingerprint(
     _verify_scan_input(roots, record, cancel_check)
 
 
+def stream_scan_copy(
+    roots: RootMap,
+    record: ScanRecord,
+    sink: Callable[[bytes], object],
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+) -> str:
+    """Stream the verified #187 bytes into *sink*; return the SHA-256 of what was streamed.
+
+    Same link, directory-identity and size checks as every other scan read, so a
+    copy can never follow a swapped link or deliver more bytes than fingerprinted.
+    Raises ScanInputChanged instead of writing anything that cannot be bound.
+    """
+    return _verify_scan_input(roots, record, cancel_check, sink=sink)
+
+
 def _verify_scan_input(
     roots: RootMap,
     record: ScanRecord,
     cancel_check: Callable[[], bool] | None,
     *,
     capture: bytearray | None = None,
-) -> None:
+    sink: Callable[[bytes], object] | None = None,
+) -> str:
     if record.status != "ok" or record.sha256 is None or record.size is None:
         raise ValueError("只能读取已扫描并取得指纹的普通文件")
     path = roots.path_for(record.source)
@@ -229,14 +249,14 @@ def _verify_scan_input(
                     raise _DirectoryChanged
                 chain += ((parent, info),)
         before = path.lstat()
-        if (
-            not _is_regular(before)
-            or before.st_size != record.size
-            or _fingerprint(path, before, chain, cancel_check, capture=capture) != record.sha256
-        ):
+        if not _is_regular(before) or before.st_size != record.size:
+            raise _FileChanged
+        streamed = _fingerprint(path, before, chain, cancel_check, capture=capture, sink=sink)
+        if streamed != record.sha256:
             raise _FileChanged
     except (_DirectoryChanged, _FileChanged, FileNotFoundError, NotADirectoryError) as error:
         raise ScanInputChanged from error
+    return streamed
 
 
 def _scan_file(

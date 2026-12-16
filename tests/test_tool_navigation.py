@@ -57,7 +57,7 @@ def test_all_registered_tools_open_from_grouped_sidebar(window, app):
         for i in range(tree.topLevelItemCount())
     ] == [
         ["rename", "mkdir"],
-        ["pdf", "pdf_sort", "replace", "markdown_convert"],
+        ["pdf", "pdf_sort", "replace", "markdown_convert", "document_batch"],
         ["excel_merge", "attendance", "plan_schedule"],
         ["invoice"],
     ]
@@ -70,9 +70,9 @@ def test_all_registered_tools_open_from_grouped_sidebar(window, app):
         assert window._current_tool_id == spec.tool_id
         assert window._stack.currentWidget().widget() is getattr(window, spec.attr)
         assert window._history_key() == spec.history_key
-    assert window._stack.count() == 11 and window._about_tab is None
+    assert window._stack.count() == 12 and window._about_tab is None
     QTest.mouseClick(nav._about, Qt.MouseButton.LeftButton)
-    assert window._stack.count() == 12 and window._stack.currentWidget() is window._about_tab
+    assert window._stack.count() == 13 and window._stack.currentWidget() is window._about_tab
     assert nav._about.isChecked() and tree.selectedItems() == []
     assert not window.btn_history.isEnabled()
     assert window._update_tab.btn_check_update.isEnabled()
@@ -224,6 +224,7 @@ def test_narrow_workspace_primary_controls_are_reachable(window, app, size):
         "pdf_sort": "btn_sort",
         "plan_schedule": "btn_generate",
         "markdown_convert": "btn_convert",
+        "document_batch": "btn_export",
         "about": "btn_check_update",
     }
     for tool_id, button_name in primary.items():

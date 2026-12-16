@@ -58,6 +58,7 @@ def test_production_order_and_labels():
         ("pdf_sort", "PDF排序"),
         ("plan_schedule", "计划排布"),
         ("markdown_convert", "Markdown转换"),
+        ("document_batch", "文档整理"),
         ("about", "关于"),
     ]
 
@@ -101,8 +102,11 @@ def test_cli_commands_match_real_cli_surface():
         "excel-merge",
         "plan-schedule",
         "markdown-convert",
+        "document-batch",
     }
     registered = {_resolved_name(command) for command in cli_main.app.registered_commands}
+    # document-batch 是带子命令的 Typer 组，不在 registered_commands 里。
+    registered |= {_resolved_name(group) for group in cli_main.app.registered_groups}
     assert declared <= registered, "登记的 CLI 命令必须真实注册"
     assert registered - declared == {"gui"}, "除 gui 启动入口外不得有登记之外的业务命令"
 

@@ -159,6 +159,15 @@ uv run file-toolbox document-batch --root 'a=./目录甲' --review --output ./�
 审阅预览不显示正文；显式写出的报告含差异原文，分享前请脱敏。签章、审批、有效性和检索代表都由人确认，
 工具不自动删除、覆盖或替换材料。见[离线审阅、差异契约及人工决定样例](docs/document_batch_review.md)。
 
+```powershell
+uv run file-toolbox document-batch --root 'a=./目录甲' --review --decisions ./人工决定.json --export-dir ./导出
+uv run file-toolbox document-batch --root 'a=./目录甲' --review --decisions ./人工决定.json --export-dir ./导出 --yes
+```
+
+导出默认只读预览；`--yes` 才把人工确认的代表项**复制**到 `publish/<分类>/`，报告写入 `reports/`，
+不覆盖已有文件，多根同路径目标冲突一个都不写。同一批次重跑只允许同哈希跳过或补提交取消/失败的条目，
+选版变化、额外文件或损坏报告在写入前拒绝。见[导出计划、重跑规则与报告格式](docs/document_batch_export.md)。
+
 ### 日志与故障排查
 
 GUI 把运行信息写入程序所在目录的 `.file_toolbox/logs/file-toolbox.log`（便携形态下数据

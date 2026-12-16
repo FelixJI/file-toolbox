@@ -1,0 +1,1184 @@
+"""文档批量整理导出：CLI 与 GUI 共享的计划与执行器。
+
+只复制、不覆盖、不改写来源。每个非待定组只有人工指定的代表进入
+``publish/<分类>/<根内相对路径>``（直接沿用 #187 的 relative_path，不套 root_id，root_id 只
+进报告）；补充协议组单独进入补充协议分类。多根同路径在预览里标为冲突，要求手调
+分类分开或仅选一份，绝不静默覆盖。
+
+执行分三段：先在同步范围外的暂存目录复核整组指纹并复制、读回校验；再逐条检查
+目标得到新增 / 同哈希 / 冲突明细；最后以排他重命名提交。只有计划态为新增或同哈希
+的项进入执行，预览里的冲突即使执行时目标被删也不会静默变成写入。目标已有同哈希
+文件时跳过，内容不同则记为冲突且不覆盖。
+
+已有批次的判定不依赖报告名：``publish/`` 现有集合必须全部属于当前计划（含
+Windows 大小写不敏感），且 ``reports/`` 内任一报告的来源指纹与选版必须与当前计划
+一致；否则在提交任何文件前拒绝，要求独立的新批次位置。同计划重跑只跳过并沿用
+已有报告（标注 ``report_reused``，不视为新结果）；取消后同计划可补完。报告是精确的
+JSONL（不做表格转义，不写正文与绝对路径），取消时也落盘已提交清单。暂存只删除自己
+创建的文件并 ``rmdir``，清理失败可追溯。
+"""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import hashlib
+import json
+import os
+import stat
+import tempfile
+import time
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Literal
+
+from file_toolbox.core.rename_execution import rename_no_replace
+
+from .comparison import Comparison, EvidenceGroup
+from .decisions import GroupState, ManualReview, ReviewDecisions, validate_decisions
+from .extraction import ExtractionInfo
+from .models import RootMap, ScanRecord, SourceRef, normalize_scan_path, validate_root_id
+from .review import ReviewBinding, ReviewDocument, ReviewReport
+from .rules import _array, _object, _string, _unique_keys
+from .scanner import (
+    _CHUNK_SIZE,
+    ScanCancelled,
+    ScanInputChanged,
+    _is_link,
+    _is_regular,
+    _open_readonly,
+    check_cancel,
+    stream_scan_copy,
+    verify_scan_fingerprint,
+)
+
+PUBLISH_DIR = "publish"
+REPORTS_DIR = "reports"
+STAGING_PREFIX = ".ft-staging-"
+DEFAULT_REPORT_NAME = "export.jsonl"
+EXPORT_SCHEMA_VERSION = 1
+_MAX_CATEGORY = 64
+_MAX_ANCESTORS = 512
+ChainState = Literal["ok", "missing", "unsafe"]
+_PREVIOUS_STATUSES = frozenset({"published", "exists_same"})
+
+ExportStatus = Literal[
+    "publish", "published", "exists_same", "conflict", "skip", "unprocessed", "failed"
+]
+TargetState = Literal["new", "same", "conflict"]
+
+
+def validate_category(name: str) -> None:
+    """分类是目标路径的单个目录名；拒绝分隔符、保留名、控制字符与工具内部名称。"""
+    if not name or name != name.strip() or len(name) > _MAX_CATEGORY or not name.isprintable():
+        raise ValueError("分类须为 1–64 位可见字符，且首尾无空白")
+    if name in {".", ".."} or name.lower().startswith((".file_toolbox", ".ft-", ".file-toolbox-")):
+        raise ValueError("分类不能使用工具内部或暂存名称")
+    if any(char in name for char in '\\/:*?"<>|') or name.endswith("."):
+        raise ValueError("分类不能含路径分隔符或 Windows 保留字符")
+    if os.name == "nt" and (Path(name).name != name or os.path.isreserved(name)):
+        raise ValueError("分类不能是 Windows 保留名称")
+
+
+def _key(relative: str) -> str:
+    """目标比较键：Windows 文件名大小写不敏感，统一用 normcase。"""
+    return os.path.normcase(relative)
+
+
+def _ref(source: SourceRef) -> str:
+    return f"{source.root_id}:{source.relative_path}"
+
+
+@dataclass(frozen=True)
+class Suggestion:
+    """可选建议位：仅供人工参考的证据，不参与选择；#192/#193 预留启用入口。"""
+
+    kind: str
+    summary: str
+    evidence: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ExportConfig:
+    """显式可见的分类来源：人工设置 > 已确认字段 > 缺省映射。"""
+
+    default_category: str = "未分类"
+    supplement_category: str = "补充协议"
+    category_field: str | None = None
+    manual: Mapping[SourceRef, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        validate_category(self.default_category)
+        validate_category(self.supplement_category)
+        if self.category_field is not None and (
+            not self.category_field or self.category_field != self.category_field.strip()
+        ):
+            raise ValueError("分类字段名须为无首尾空白的非空名称")
+        for name in self.manual.values():
+            validate_category(name)
+
+
+def load_export_config(path: Path) -> ExportConfig:
+    """读取显式导出配置；人工分类只引用已扫描来源，不解析任何路径。"""
+    with path.open("rb") as stream:
+        data = stream.read()
+    try:
+        raw: object = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_unique_keys)
+    except (ValueError, RecursionError) as error:
+        raise ValueError("导出配置须为无重复键的 UTF-8 JSON") from error
+    item = _object(
+        raw,
+        {
+            "schema_version",
+            "type",
+            "default_category",
+            "supplement_category",
+            "category_field",
+            "manual",
+        },
+        "导出配置",
+    )
+    if item.get("schema_version") != EXPORT_SCHEMA_VERSION or item.get("type") != (
+        "document_export_config"
+    ):
+        raise ValueError("导出配置类型或版本不受支持")
+    optional = {
+        name: _string(item, name) if item.get(name) is not None else None
+        for name in ("default_category", "supplement_category", "category_field")
+    }
+    manual: dict[SourceRef, str] = {}
+    for entry in _array(item.get("manual", []), "manual"):
+        override = _object(entry, {"root_id", "relative_path", "category"}, "人工分类")
+        source = SourceRef(_string(override, "root_id"), _string(override, "relative_path"))
+        category = _string(override, "category")
+        if source in manual and manual[source] != category:
+            raise ValueError("同一来源的人工分类重复且不一致")
+        manual[source] = category
+    values = {name: value for name, value in optional.items() if value is not None}
+    return ExportConfig(**values, manual=manual)
+
+
+@dataclass(frozen=True)
+class ExportItem:
+    """一条材料的导出来源、选择理由、元数据与目标状态。"""
+
+    source: SourceRef
+    status: ExportStatus
+    reason_code: str
+    reason: str
+    group_state: GroupState
+    scan: ScanRecord
+    selected: bool = False
+    category: str | None = None
+    target: str | None = None
+    target_sha256: str | None = None
+    extraction: ExtractionInfo | None = None
+    differences: tuple[Comparison, ...] = field(default=(), repr=False)
+    manual_review: ManualReview | None = None
+    suggestion: Suggestion | None = None
+    error: str | None = None
+    members: tuple[SourceRef, ...] = ()
+    """所属人工分组的全部成员（含未选），供报告对齐。"""
+
+    @property
+    def source_sha256(self) -> str | None:
+        return self.scan.sha256
+
+
+@dataclass(frozen=True)
+class ExportPlan:
+    export_dir: Path
+    config: ExportConfig
+    binding: ReviewBinding
+    items: tuple[ExportItem, ...]
+    groups: Mapping[SourceRef, tuple[ScanRecord, ...]]
+    """选中项所属组的全部成员扫描记录（含未选成员），执行前一并复核。"""
+
+    def count(self, *statuses: str) -> int:
+        return sum(item.status in statuses for item in self.items)
+
+    @property
+    def candidates(self) -> tuple[ExportItem, ...]:
+        """进入执行的项：计划态为新增或同哈希且目标有效；冲突与未处理项不暂存。"""
+        return tuple(
+            item
+            for item in self.items
+            if item.target is not None and item.status in ("publish", "exists_same")
+        )
+
+    @property
+    def conflicts(self) -> tuple[ExportItem, ...]:
+        """预览里的目标冲突项：执行时只复查，绝不升级为写入。"""
+        return tuple(
+            item for item in self.items if item.target is not None and item.status == "conflict"
+        )
+
+
+@dataclass(frozen=True)
+class ExportResult:
+    items: tuple[ExportItem, ...]
+    report: Path | None
+    cancelled: bool
+    report_reused: bool
+    """True 表示同一批次与已有报告完全一致而沿用旧报告；它不是本次的新结果。"""
+    cleanup_errors: tuple[str, ...]
+    config: ExportConfig
+
+    def count(self, *statuses: str) -> int:
+        return sum(item.status in statuses for item in self.items)
+
+    @property
+    def failed(self) -> bool:
+        """待定/未选是正常跳过；真冲突与处理失败才让 CLI 非零退出。"""
+        return self.count("failed", "unprocessed", "conflict") > 0 or self.cancelled
+
+
+def _target_relative(category: str, source: SourceRef, root: Path) -> str:
+    """目标 = publish/<分类>/<relative_path>；单文件根（relative_path 为 .）用根文件名。"""
+    validate_category(category)
+    validate_root_id(source.root_id)
+    relative = root.name if source.relative_path == "." else source.relative_path
+    parts = [PUBLISH_DIR, category, *relative.split("/")]
+    if any("\\" in part or ":" in part or any(ord(char) < 32 for char in part) for part in parts):
+        raise ValueError("目标路径含不允许的字符")
+    if os.name == "nt" and any(
+        Path(part).name != part or os.path.isreserved(part) for part in parts
+    ):
+        raise ValueError("目标路径含 Windows 保留名称或路径字符")
+    return "/".join(parts)
+
+
+def _target_path(export_dir: Path, target: str) -> Path:
+    return export_dir.joinpath(*target.split("/"))
+
+
+def _nearest_existing(path: Path) -> Path:
+    """最近存在的祖先；向上遍历在文件系统根终止并有深度上限（NAS 断开时不悬挂）。"""
+    current = path
+    for _ in range(_MAX_ANCESTORS):
+        if os.path.lexists(current):
+            return current
+        if current.parent == current:
+            break
+        current = current.parent
+    else:
+        raise ValueError("路径层级过深，无法确认物理位置")
+    try:
+        current.resolve(strict=True)
+    except OSError as error:
+        raise ValueError(f"路径的根 {current.anchor or current} 当前不可访问") from error
+    return current
+
+
+def _physical(path: Path) -> Path:
+    """解析最近存在的祖先（含 junction/链接）再拼回尚不存在的各级，供交叉比较。"""
+    missing: list[str] = []
+    current = path
+    for _ in range(_MAX_ANCESTORS):
+        if os.path.lexists(current):
+            break
+        if current.parent == current:
+            raise ValueError(f"路径的根 {current.anchor or current} 当前不可访问")
+        missing.append(current.name)
+        current = current.parent
+    else:
+        raise ValueError("路径层级过深，无法确认物理位置")
+    try:
+        return current.resolve(strict=True).joinpath(*reversed(missing))
+    except OSError as error:
+        raise ValueError("无法确认导出目录或来源根的物理位置") from error
+
+
+def _verify_real_dir(path: Path) -> None:
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or _is_link(info):
+        raise OSError(errno.EEXIST, "路径经过链接、重解析点或非目录项")
+
+
+def check_export_location(roots: RootMap, export_dir: Path) -> Path:
+    """导出目录须在所有来源根之外：按用户路径和物理路径双向比较，含尚不存在的多级。"""
+    export_dir = normalize_scan_path(export_dir)
+    physical_export = _physical(export_dir)
+    for root in roots.paths.values():
+        physical_root = _physical(root)
+        if any(
+            candidate.is_relative_to(reference) or reference.is_relative_to(candidate)
+            for candidate in (export_dir, physical_export)
+            for reference in (root, physical_root)
+        ):
+            raise ValueError("导出目录与来源根交叉；请选择同步范围之外的独立目录")
+    for path in (export_dir, export_dir / PUBLISH_DIR, export_dir / REPORTS_DIR):
+        if os.path.lexists(path):
+            _verify_real_dir(path)
+    return export_dir
+
+
+def _chain_state(base: Path, directory: Path) -> ChainState:
+    """只读检查 base 到 directory 的每一级；链接或非目录即不安全，不再往下读。"""
+    current = base
+    for part in (".", *directory.relative_to(base).parts):
+        if part != ".":
+            current = current / part
+        if not os.path.lexists(current):
+            return "missing"
+        info = current.lstat()
+        if not stat.S_ISDIR(info.st_mode) or _is_link(info):
+            return "unsafe"
+    return "ok"
+
+
+def _ensure_real_dir_chain(
+    base: Path, directory: Path, cancel_check: Callable[[], bool] | None
+) -> None:
+    """从已验证的 base 逐级创建并复核到 directory；任一级是链接或非目录即拒绝。"""
+    _verify_real_dir(base)
+    current = base
+    for part in directory.relative_to(base).parts:
+        current = current / part
+        with contextlib.suppress(FileExistsError):
+            current.mkdir(exist_ok=True)
+        check_cancel(cancel_check)
+        _verify_real_dir(current)
+
+
+def _hash_file(path: Path, cancel_check: Callable[[], bool] | None) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb", buffering=0, opener=_open_readonly) as stream:
+        while True:
+            check_cancel(cancel_check)
+            block = stream.read(_CHUNK_SIZE)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _inspect_target(
+    path: Path, expected: str, cancel_check: Callable[[], bool] | None
+) -> tuple[TargetState, str | None]:
+    """调用方已确认父级链是真实目录；目标存在时比较 SHA-256，链接或目录视为冲突。"""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return "new", None
+    if not _is_regular(info):
+        return "conflict", None
+    try:
+        actual = _hash_file(path, cancel_check)
+    except OSError:
+        return "conflict", None
+    return ("same", actual) if actual == expected else ("conflict", actual)
+
+
+_TARGET_DETAIL = {
+    "new": "复制为新文件",
+    "same": "目标已存在且 SHA-256 相同，跳过",
+    "conflict": "目标已存在但内容不同，不覆盖",
+}
+_PLAN_STATUS: Mapping[TargetState, ExportStatus] = {
+    "new": "publish",
+    "same": "exists_same",
+    "conflict": "conflict",
+}
+_SAME_STATUS: Mapping[TargetState, ExportStatus] = {
+    "same": "exists_same",
+    "new": "unprocessed",
+    "conflict": "conflict",
+}
+
+
+def _inspect_item(
+    export_dir: Path, item: ExportItem, cancel_check: Callable[[], bool] | None
+) -> tuple[TargetState, str | None, str]:
+    """publish 内部经过链接时不读取其指向的外部文件，直接按冲突处理。"""
+    assert item.target is not None and item.scan.sha256 is not None
+    target = _target_path(export_dir, item.target)
+    chain = _chain_state(export_dir / PUBLISH_DIR, target.parent)
+    if chain == "missing":
+        return "new", None, _TARGET_DETAIL["new"]
+    if chain == "unsafe":
+        return "conflict", None, "目标路径经过链接或重解析点，不读取、不覆盖"
+    state, digest = _inspect_target(target, item.scan.sha256, cancel_check)
+    return state, digest, _TARGET_DETAIL[state]
+
+
+def _suggestion(doc: ReviewDocument, group: EvidenceGroup | None) -> Suggestion | None:
+    """只承载确定性的候选证据，不产生任何自动选择。"""
+    if doc.supplement_hint:
+        return Suggestion("supplement_hint", "文件名提示可能为补充协议，仅供人工参考", ("文件名",))
+    if group is not None:
+        return Suggestion(
+            "candidate_group",
+            f"候选同组（{group.kind}，共 {len(group.members)} 个成员），仅供人工参考",
+            tuple(f"{member.root_id}:{member.relative_path}" for member in group.members),
+        )
+    return None
+
+
+def _category(
+    doc: ReviewDocument, group_state: GroupState, config: ExportConfig
+) -> tuple[str | None, str, str]:
+    """返回 (分类, 理由码, 说明)；字段冲突或缺省均显式可见。"""
+    if doc.scan.source in config.manual:
+        return config.manual[doc.scan.source], "manual_category", "人工设置的分类"
+    named = doc.scan.fields.get(config.category_field) if config.category_field else None
+    if named is not None and not named.conflict:
+        try:
+            validate_category(named.selected.value)
+        except ValueError:
+            return None, "category_invalid", f"分类字段 {config.category_field} 的值不是有效分类名"
+        return named.selected.value, "field_category", f"来自已确认字段 {config.category_field}"
+    default = config.supplement_category if group_state == "supplement" else config.default_category
+    if named is not None:
+        return (
+            default,
+            "category_conflict",
+            f"分类字段 {config.category_field} 存在冲突，使用缺省分类 {default}",
+        )
+    return default, "default_category", f"使用缺省分类 {default}"
+
+
+def plan_export(
+    roots: RootMap,
+    report: ReviewReport,
+    decisions: ReviewDecisions,
+    config: ExportConfig,
+    export_dir: Path,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+) -> ExportPlan:
+    """只读计划：复核决定绑定、解析分类并检查目标是否已存在；不写任何文件。"""
+    validate_decisions(report, decisions)
+    export_dir = check_export_location(roots, export_dir)
+    docs = {doc.scan.source: doc for doc in report.documents}
+    if any(source not in docs for source in config.manual):
+        raise ValueError("人工分类引用了当前扫描中不存在的来源")
+    group_of = {source: group for group in decisions.groups for source in group.members}
+    reviews = {review.source: review for review in decisions.manual_reviews}
+    differences: dict[SourceRef, list[Comparison]] = {}
+    for comparison in report.comparisons:
+        differences.setdefault(comparison.before, []).append(comparison)
+        differences.setdefault(comparison.after, []).append(comparison)
+    evidence: dict[SourceRef, EvidenceGroup] = {}
+    for evidence_group in report.groups:
+        for member in evidence_group.members:
+            evidence.setdefault(member, evidence_group)
+    groups: dict[SourceRef, tuple[ScanRecord, ...]] = {}
+    finalized: dict[SourceRef, ExportItem] = {}
+    targeted: list[tuple[ExportItem, str]] = []
+    for doc in report.documents:
+        check_cancel(cancel_check)
+        source = doc.scan.source
+        group = group_of[source]
+        selected = group.state == "supplement" or (
+            group.state == "reviewed" and group.representative == source
+        )
+        base = ExportItem(
+            source=source,
+            status="skip",
+            reason_code="",
+            reason="",
+            group_state=group.state,
+            scan=doc.scan,
+            selected=selected,
+            extraction=doc.extraction,
+            differences=tuple(differences.get(source, ())),
+            manual_review=reviews.get(source),
+            suggestion=_suggestion(doc, evidence.get(source)),
+            members=tuple(group.members),
+        )
+        if not selected:
+            if group.state == "pending":
+                code, text = "pending_group", "所在组仍待定，未导出"
+            elif group.representative is None:
+                code, text = "no_representative", "已审阅但未指定代表，未导出"
+            else:
+                code, text = "not_representative", "同组中未选为代表，未导出"
+            finalized[source] = replace(base, reason_code=code, reason=text)
+            continue
+        groups[source] = tuple(
+            docs[member].scan for member in group.members if docs[member].scan.sha256 is not None
+        )
+        if doc.scan.status != "ok" or doc.scan.sha256 is None:
+            finalized[source] = replace(
+                base,
+                status="unprocessed",
+                reason_code="no_fingerprint",
+                reason="无可核验的扫描指纹，未导出",
+            )
+            continue
+        category, code, note = _category(doc, group.state, config)
+        if category is None:
+            finalized[source] = replace(base, status="unprocessed", reason_code=code, reason=note)
+            continue
+        try:
+            target = _target_relative(category, source, roots.paths[source.root_id])
+        except ValueError as error:
+            finalized[source] = replace(
+                base, status="unprocessed", reason_code="path_invalid", reason=str(error)
+            )
+            continue
+        targeted.append((replace(base, category=category, reason_code=code, reason=note), target))
+    collisions = Counter(_key(target) for _, target in targeted)
+    for candidate, target in targeted:
+        check_cancel(cancel_check)
+        source = candidate.source
+        if collisions[_key(target)] > 1:
+            finalized[source] = replace(
+                candidate,
+                status="conflict",
+                target=target,
+                reason_code="target_collision",
+                reason=f"{candidate.reason}；多个来源映射到同一目标路径（按系统大小写规则），请手调分类分开或仅选一份",
+            )
+            continue
+        state, target_hash, detail = _inspect_item(
+            export_dir, replace(candidate, target=target), cancel_check
+        )
+        status = _PLAN_STATUS[state]
+        finalized[source] = replace(
+            candidate,
+            status=status,
+            target=target,
+            target_sha256=target_hash,
+            reason=f"{candidate.reason}；{detail}",
+        )
+    items = tuple(finalized[doc.scan.source] for doc in report.documents)
+    return ExportPlan(export_dir, config, report.binding, items, groups)
+
+
+def validate_report_name(name: str) -> str:
+    """报告名是 reports/ 内的单个 .jsonl 文件名；不自动编号，不覆盖。"""
+    if (
+        not name
+        or name != name.strip()
+        or name != Path(name).name
+        or not name.endswith(".jsonl")
+        or name.startswith(".")
+        or not name.isprintable()
+    ):
+        raise ValueError("报告名须为 reports 目录内的 .jsonl 文件名")
+    if os.name == "nt" and os.path.isreserved(name):
+        raise ValueError("报告名不能是 Windows 保留名称")
+    return name
+
+
+# ------------------------------------------------------------------ 报告
+def _entry(item: ExportItem) -> dict[str, object]:
+    """单条结果：来源（root_id 进报告）、目标、两端 SHA-256、选择理由、来源字段与人工
+    元数据；文本按原值精确写入，不含正文与绝对路径。"""
+    scan = item.scan
+    review = item.manual_review
+    extraction = item.extraction
+    return {
+        "type": "export_entry",
+        "source": {"root_id": item.source.root_id, "relative_path": item.source.relative_path},
+        "status": item.status,
+        "selected": item.selected,
+        "group_state": item.group_state,
+        "group_members": [_ref(member) for member in item.members],
+        "reason_code": item.reason_code,
+        "reason": item.reason,
+        "category": item.category,
+        "target": item.target,
+        "source_sha256": item.source_sha256,
+        "target_sha256": item.target_sha256,
+        "scan": {
+            "status": scan.status,
+            "format": scan.format,
+            "size": scan.size,
+            "mtime_ns": scan.mtime_ns,
+            "issue": scan.issue.message if scan.issue is not None else None,
+        },
+        "fields": {
+            name: {
+                "value": record.selected.value,
+                "source": record.selected.source,
+                "conflict": record.conflict,
+            }
+            for name, record in scan.fields.items()
+        },
+        "manual_review": None
+        if review is None
+        else {
+            "signature": review.signature,
+            "approval": review.approval,
+            "validity": review.validity,
+        },
+        "suggestion": item.suggestion.kind if item.suggestion is not None else None,
+        "differences": [
+            {
+                "kind": comparison.kind,
+                "other": _ref(
+                    comparison.after if comparison.before == item.source else comparison.before
+                ),
+                "similarity": comparison.similarity,
+                "fragments": len(comparison.fragments),
+            }
+            for comparison in item.differences
+        ],
+        "extraction": None
+        if extraction is None
+        else {
+            "status": extraction.status,
+            "coverage": extraction.coverage,
+            "blocks": extraction.blocks,
+        },
+        "error": item.error,
+    }
+
+
+@dataclass(frozen=True)
+class _Previous:
+    target: str | None
+    source_sha256: str | None
+    status: str
+    reason_code: str
+
+
+def _load_reports(paths: Sequence[Path]) -> dict[SourceRef, _Previous]:
+    """合并 reports/ 内全部报告：已提交条目优先于未处理条目；读不出来就拒绝，
+    不把陈旧或损坏的报告当作新结果。"""
+    previous: dict[SourceRef, _Previous] = {}
+
+    def accept(source: SourceRef, entry: _Previous) -> None:
+        known = previous.get(source)
+        if known is None or (known.status == "unprocessed" and entry.status != "unprocessed"):
+            previous[source] = entry
+            return
+        if (known.target, known.source_sha256) != (entry.target, entry.source_sha256):
+            raise ValueError("已有导出报告彼此不一致，无法核对选版")
+
+    try:
+        for path in paths:
+            with path.open("r", encoding="utf-8") as stream:
+                raw: list[object] = [json.loads(line) for line in stream]
+            if not raw or not isinstance(raw[0], dict) or raw[0].get("type") != "export_header":
+                raise ValueError("缺少导出报告头")
+            first = raw[0]
+            if (
+                first.get("schema_version") != EXPORT_SCHEMA_VERSION
+                or not isinstance(first.get("report_name"), str)
+                or not isinstance(first.get("root_ids"), list)
+            ):
+                raise ValueError("导出报告头版本或字段无效")
+            parsed: list[tuple[SourceRef, _Previous]] = []
+            for row in raw[1:-1]:
+                if not isinstance(row, dict) or row.get("type") != "export_entry":
+                    continue
+                source, target = row["source"], row["target"]
+                if not isinstance(source, dict) or not (target is None or isinstance(target, str)):
+                    raise ValueError("报告条目缺少来源或目标")
+                status, sha = row["status"], row["source_sha256"]
+                code = row["reason_code"]
+                if (
+                    not isinstance(status, str)
+                    or not isinstance(code, str)
+                    or not (sha is None or isinstance(sha, str))
+                ):
+                    raise ValueError("报告条目状态无效")
+                parsed.append(
+                    (
+                        SourceRef(str(source["root_id"]), str(source["relative_path"])),
+                        _Previous(target, sha, status, code),
+                    )
+                )
+            summary = raw[-1]
+            # 截断的报告（只剩头、缺 summary 或数目不符）不能当成“没有报告”或完整报告。
+            if (
+                not parsed
+                or not isinstance(summary, dict)
+                or summary.get("type") != "export_summary"
+            ):
+                raise ValueError("导出报告缺少条目或结尾汇总")
+            # 汇总键 skipped 对应条目状态 skip。
+            if summary.get("total") != len(parsed) or any(
+                summary.get(key) != sum(entry.status == status for _, entry in parsed)
+                for key, status in (
+                    ("published", "published"),
+                    ("exists_same", "exists_same"),
+                    ("conflict", "conflict"),
+                    ("skipped", "skip"),
+                    ("unprocessed", "unprocessed"),
+                    ("failed", "failed"),
+                )
+            ):
+                raise ValueError("导出报告汇总与条目数目不符（可能已截断）")
+            for source, entry in parsed:
+                accept(source, entry)
+    except (StopIteration, OSError, ValueError, KeyError, TypeError) as error:
+        if str(error).startswith("已有导出报告彼此不一致"):
+            raise
+        raise ValueError(
+            f"已有导出报告无法核对（空文件、损坏、截断或版本不符：{type(error).__name__}）；"
+            "请移走旧报告或使用独立的新批次目录"
+        ) from error
+    return previous
+
+
+_COMMITTED = frozenset({"published", "exists_same"})
+
+
+def _same_target(item: ExportItem, entry: _Previous | None) -> bool:
+    """同目标且同来源指纹：只有这种补提交（上次取消、失败或已发布副本被删）不会混入新版本。"""
+    return (
+        entry is not None
+        and item.target is not None
+        and item.target == entry.target
+        and entry.source_sha256 is not None
+        and item.source_sha256 == entry.source_sha256
+    )
+
+
+def _check_previous_batch(previous: Mapping[SourceRef, _Previous], plan: ExportPlan) -> None:
+    """已有报告里的每个已提交或未处理来源必须仍被当前计划以同一目标、同一指纹选中。"""
+    current = {item.source: item for item in plan.items}
+    for source, entry in previous.items():
+        if entry.status not in _COMMITTED and entry.status != "unprocessed":
+            continue
+        item = current.get(source)
+        if item is None or not item.selected or item.target != entry.target:
+            now = "未选中" if item is None or not item.selected else f"目标为 {item.target}"
+            raise ValueError(
+                f"选版或分类已变化：旧报告把 {_ref(source)} 导出到 {entry.target}，当前计划{now}；"
+                "继续写入会让 publish 混入旧版本，请使用独立的新批次目录"
+            )
+        if entry.source_sha256 is not None and item.source_sha256 != entry.source_sha256:
+            raise ValueError(
+                f"同组材料 {_ref(source)} 已变化，人工决定依据失效；请重新审阅，并使用独立的新批次目录"
+            )
+
+
+def _check_rerun(previous: Mapping[SourceRef, _Previous], outcomes: Sequence[ExportItem]) -> None:
+    """已有报告时只允许：同哈希跳过、与旧报告完全相同的冲突，或对同目标同指纹条目的
+    补提交（上次取消、失败、或已发布副本被删）。任何新增或新冲突都在提交前拒绝。"""
+    added: list[str] = []
+    conflicts: list[str] = []
+    for item in outcomes:
+        entry = previous.get(item.source)
+        same = _same_target(item, entry)
+        if item.status == "exists_same":
+            continue
+        if item.status == "conflict":
+            if (
+                same
+                and entry is not None
+                and entry.status == "conflict"
+                and entry.reason_code == item.reason_code
+            ):
+                continue  # 旧报告里同样的冲突：没有变化，仍然不写入
+            conflicts.append(item.source.relative_path)
+        elif item.status in ("publish", "unprocessed") and same:
+            continue  # 补提交，或同哈希目标在预览后被删：不写入，重新预览即可
+        else:
+            added.append(item.source.relative_path)
+    if added or conflicts:
+        shown = "、".join([*added[:3], *conflicts[:3]])
+        raise ValueError(
+            f"已有批次报告，本批次含 {len(added)} 个新增、{len(conflicts)} 个冲突项（{shown}）；"
+            "更新请在独立的新批次目录完成。查看变化：对比 reports/ 内旧报告与本次预览（不带 --yes）"
+        )
+
+
+def _report_rows(result: ExportResult, plan: ExportPlan, report_name: str) -> Iterator[str]:
+    config = result.config
+    header: dict[str, object] = {
+        "type": "export_header",
+        "schema_version": EXPORT_SCHEMA_VERSION,
+        "report_name": report_name,
+        "rule_version": plan.binding.rule_version,
+        "root_ids": list(plan.binding.root_ids),
+        "default_category": config.default_category,
+        "supplement_category": config.supplement_category,
+        "category_field": config.category_field,
+        "manual_categories": [
+            {"root_id": source.root_id, "relative_path": source.relative_path, "category": category}
+            for source, category in sorted(config.manual.items())
+        ],
+    }
+    yield json.dumps(header, ensure_ascii=False)
+    for item in result.items:
+        yield json.dumps(_entry(item), ensure_ascii=False)
+    yield json.dumps(
+        {
+            "type": "export_summary",
+            "total": len(result.items),
+            "published": result.count("published"),
+            "exists_same": result.count("exists_same"),
+            "conflict": result.count("conflict"),
+            "skipped": result.count("skip"),
+            "unprocessed": result.count("unprocessed"),
+            "failed": result.count("failed"),
+            "cancelled": result.cancelled,
+        },
+        ensure_ascii=False,
+    )
+
+
+# ------------------------------------------------------------ 已有批次判定
+def _walk_publish(publish_dir: Path, cancel_check: Callable[[], bool] | None) -> dict[str, Path]:
+    """publish/ 现有文件集合（normcase 键 → 路径）；链接、重解析点与非普通文件一律拒绝。"""
+    existing: dict[str, Path] = {}
+    if not os.path.lexists(publish_dir):
+        return existing
+    _verify_real_dir(publish_dir)
+    pending = [publish_dir]
+    while pending:
+        directory = pending.pop()
+        check_cancel(cancel_check)
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    info = entry.stat(follow_symlinks=False)
+                    if _is_link(info) or not (stat.S_ISDIR(info.st_mode) or _is_regular(info)):
+                        raise ValueError(
+                            "publish 内含链接、重解析点或非常规文件；请先移走或使用独立的新批次目录"
+                        )
+                    path = Path(entry.path)
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append(path)
+                        continue
+                    # 键与计划目标同形：publish/<分类>/<相对路径>，按 normcase 比较。
+                    relative = f"{PUBLISH_DIR}/{path.relative_to(publish_dir).as_posix()}"
+                    existing[_key(relative)] = path
+        except OSError as error:
+            raise ValueError(f"无法读取 publish 现有文件（{_describe(error)}）") from error
+    return existing
+
+
+def _list_reports(reports_dir: Path) -> list[Path]:
+    if not os.path.lexists(reports_dir):
+        return []
+    _verify_real_dir(reports_dir)
+    reports: list[Path] = []
+    with os.scandir(reports_dir) as entries:
+        for entry in entries:
+            info = entry.stat(follow_symlinks=False)
+            if _is_link(info) or not _is_regular(info):
+                raise ValueError("reports 内含链接或非常规文件；请先移走再导出")
+            if entry.name.endswith(".jsonl"):
+                reports.append(Path(entry.path))
+    return sorted(reports)
+
+
+def _check_existing_batch(existing: Mapping[str, Path], plan: ExportPlan) -> None:
+    """publish/ 里只能有当前计划声明的目标；未声明的额外文件意味着批次不同。"""
+    declared = {_key(item.target) for item in plan.items if item.target is not None}
+    extra = sorted(set(existing) - declared)
+    if extra:
+        shown = "、".join(extra[:3])
+        raise ValueError(
+            f"publish 含 {len(extra)} 个不在当前计划中的文件（{shown}）；请使用独立的新批次目录"
+        )
+
+
+# ------------------------------------------------------------------ 执行
+def _describe(error: BaseException) -> str:
+    """只保留异常类别与系统说明，不把绝对路径写进报告。"""
+    detail = getattr(error, "strerror", None)
+    return f"{type(error).__name__}: {detail}" if detail else type(error).__name__
+
+
+def _failed(item: ExportItem, code: str, text: str) -> ExportItem:
+    return replace(item, status="failed", reason_code=code, reason=text, error=code)
+
+
+def _stage_item(
+    item: ExportItem,
+    plan: ExportPlan,
+    roots: RootMap,
+    staging: Path,
+    index: int,
+    created: list[Path],
+    cancel_check: Callable[[], bool] | None,
+) -> ExportItem:
+    """先复核整组成员（含未选成员）指纹，再复制到暂存并读回校验；失败项不进入提交。"""
+    expected = item.scan.sha256
+    assert expected is not None
+    for member in plan.groups.get(item.source, ()):
+        if member.source == item.source:
+            continue
+        try:
+            verify_scan_fingerprint(roots, member, cancel_check=cancel_check)
+        except ScanInputChanged:
+            return _failed(item, "group_changed", "同组成员已变化，人工决定依据失效；请重新审阅")
+        except OSError as error:
+            return _failed(
+                item, "group_changed", f"同组成员无法复核（{_describe(error)}）；请重新审阅"
+            )
+    staged = staging / f"{index:04d}.part"
+    created.append(staged)
+    try:
+        with staged.open("xb") as stream:
+            streamed = stream_scan_copy(roots, item.scan, stream.write, cancel_check=cancel_check)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except ScanInputChanged:
+        return _failed(item, "source_changed", "来源在预览后已变化，未导出；请重新审阅")
+    except OSError as error:
+        return _failed(item, "write_failed", f"暂存复制失败（{_describe(error)}）")
+    if streamed != expected:
+        return _failed(item, "source_changed", "来源在复制过程中已变化，未导出；请重新审阅")
+    try:
+        readback = _hash_file(staged, cancel_check)
+    except OSError as error:
+        return _failed(item, "verify_failed", f"暂存副本读回失败（{_describe(error)}）")
+    if readback != expected:
+        return _failed(item, "verify_failed", "暂存副本校验不一致，未导出")
+    return item
+
+
+def _resolve(item: ExportItem, state: TargetState, digest: str | None, detail: str) -> ExportItem:
+    """按计划态解释执行时的目标状态：预览里的新增可退化为同哈希/冲突，但预览里的
+    冲突或同哈希绝不升级为写入；目标被删也要求重新预览。"""
+    if item.status == "publish":
+        status: ExportStatus = _PLAN_STATUS[state]
+    elif item.status == "exists_same":
+        status = _SAME_STATUS[state]
+    else:
+        status = "exists_same" if state == "same" else "conflict"
+    if status == "unprocessed":
+        return replace(
+            item,
+            status="unprocessed",
+            reason_code="target_changed",
+            reason=f"{item.reason}；目标在预览后已不存在，未写入；请重新预览",
+            target_sha256=digest,
+        )
+    if status == item.status:
+        if item.status == "conflict" and state == "new":
+            # 预览时的冲突目标被删：不升级为写入，说明原因并要求重新预览。
+            return replace(
+                item,
+                target_sha256=digest,
+                reason=f"{item.reason}；目标在预览后已不存在，仍按预览冲突处理，未写入；请重新预览",
+            )
+        return replace(item, target_sha256=digest)
+    note = (
+        detail if state != "new" or status != "conflict" else f"{detail}；仍按预览冲突处理，未写入"
+    )
+    return replace(
+        item, status=status, target_sha256=digest, reason=f"{item.reason}；执行时：{note}"
+    )
+
+
+def _commit_item(
+    export_dir: Path,
+    item: ExportItem,
+    staged: Path,
+    cancel_check: Callable[[], bool] | None,
+) -> ExportItem:
+    """提交前复核 export_dir、publish 自身与目标父级链，再最终检查并无覆盖重命名。"""
+    assert item.target is not None and item.scan.sha256 is not None
+    publish_dir = export_dir / PUBLISH_DIR
+    try:
+        _ensure_real_dir_chain(export_dir, publish_dir, cancel_check)
+        target = _target_path(export_dir, item.target)
+        _ensure_real_dir_chain(publish_dir, target.parent, cancel_check)
+        state, existing = _inspect_target(target, item.scan.sha256, cancel_check)
+        if state == "new":
+            try:
+                rename_no_replace(staged, target)
+            except FileExistsError:
+                state, existing = _inspect_target(target, item.scan.sha256, cancel_check)
+    except OSError as error:
+        return _failed(item, "commit_failed", f"提交失败，未写出（{_describe(error)}）")
+    if state == "new":
+        return replace(item, status="published", target_sha256=item.scan.sha256)
+    status: ExportStatus = "exists_same" if state == "same" else "conflict"
+    return replace(
+        item,
+        status=status,
+        target_sha256=existing,
+        reason=f"{item.reason}；{_TARGET_DETAIL[state]}",
+    )
+
+
+def _cleanup_staging(staging: Path, created: Sequence[Path]) -> list[str]:
+    """只删除本次创建的文件并 rmdir 空目录；不做递归删除，失败逐条记录以便追溯。"""
+    errors: list[str] = []
+    for path in created:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as error:
+            errors.append(f"暂存文件 {path.name} 删除失败：{_describe(error)}")
+    try:
+        staging.rmdir()
+    except OSError as error:
+        errors.append(f"暂存目录删除失败：{_describe(error)}")
+    return errors
+
+
+def _write_report(
+    rows: Iterator[str],
+    staging: Path,
+    path: Path,
+    created: list[Path],
+    cancel_check: Callable[[], bool] | None,
+) -> Path:
+    """先写暂存再排他重命名进 reports/；同名已存在（如补完上次取消的批次）时
+    落到带时间戳的名字，失败时删除自己的临时文件。"""
+    temp = staging / f"report-{len(created)}.jsonl"
+    created.append(temp)
+    try:
+        with temp.open("x", encoding="utf-8", newline="\n") as stream:
+            for row in rows:
+                check_cancel(cancel_check)
+                stream.write(row + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            rename_no_replace(temp, path)
+            return path
+        except FileExistsError:
+            fallback = path.with_name(f"{path.stem}-{time.strftime('%Y%m%d-%H%M%S')}.jsonl")
+            rename_no_replace(temp, fallback)
+            return fallback
+    except BaseException:
+        with contextlib.suppress(OSError):
+            temp.unlink(missing_ok=True)
+        raise
+
+
+def execute_export(
+    plan: ExportPlan,
+    roots: RootMap,
+    *,
+    report_name: str = DEFAULT_REPORT_NAME,
+    progress: Callable[[int, int, str], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> ExportResult:
+    """预览确认后的执行：整批复核暂存 → 目标明细 → 排他提交 → 写报告。
+
+    已有批次（reports/ 内任一报告）时只允许同计划重跑：同哈希跳过并沿用已有报告
+    （标注 ``report_reused``，不视为新结果），或补完上次取消时未提交的项；选版、
+    来源指纹或 publish 现有集合与计划不一致时在提交任何文件前拒绝。取消时保留已
+    提交副本、清理暂存，并落盘已提交清单。待定/未选只是正常跳过。
+    """
+    report_name = validate_report_name(report_name)
+    export_dir = check_export_location(roots, plan.export_dir)
+    check_cancel(cancel_check)
+    config = plan.config
+    candidates = plan.candidates
+    if not candidates and not plan.conflicts:
+        if progress is not None:
+            progress(1, 1, "没有可导出的代表项")
+        return ExportResult(plan.items, None, False, False, (), config)
+
+    def tick(current: int, total: int, message: str) -> None:
+        if progress is not None:
+            progress(current, total, message)
+
+    try:
+        anchor = _nearest_existing(export_dir)
+        _ensure_real_dir_chain(anchor, export_dir, cancel_check)
+        _ensure_real_dir_chain(export_dir, export_dir / PUBLISH_DIR, cancel_check)
+        _ensure_real_dir_chain(export_dir, export_dir / REPORTS_DIR, cancel_check)
+    except OSError as error:
+        raise ValueError(f"导出目录无法建立或经过链接（{_describe(error)}）") from error
+    check_export_location(roots, export_dir)
+    publish_dir, reports_dir = export_dir / PUBLISH_DIR, export_dir / REPORTS_DIR
+    # 已有批次判定：旧报告须与当前选版一致（先给出最具体的变化说明），publish 现有集合
+    # 必须全部属于当前计划。
+    previous = _load_reports(_list_reports(reports_dir))
+    if previous:
+        _check_previous_batch(previous, plan)
+    _check_existing_batch(_walk_publish(publish_dir, cancel_check), plan)
+    report_path = reports_dir / report_name
+    outcomes = list(plan.items)
+    positions = {item.source: index for index, item in enumerate(outcomes)}
+    conflicts = plan.conflicts
+    staging = Path(tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=export_dir))
+    created: list[Path] = []
+    staged: dict[SourceRef, Path] = {}
+    cancelled = False
+    try:
+        try:
+            # 阶段一：整批复核（含同组未选成员）、复制到暂存并读回校验。
+            for index, item in enumerate(candidates):
+                check_cancel(cancel_check)
+                outcome = _stage_item(item, plan, roots, staging, index, created, cancel_check)
+                outcomes[positions[item.source]] = outcome
+                if outcome.status != "failed":
+                    staged[item.source] = staging / f"{index:04d}.part"
+                tick(index + 1, len(candidates), f"复核并暂存 {item.source.relative_path}")
+            # 阶段二：只读检查目标；预览里的冲突只复查，不升级为写入。
+            reviewed = [*staged, *(item.source for item in conflicts)]
+            for index, source in enumerate(reviewed):
+                check_cancel(cancel_check)
+                item = outcomes[positions[source]]
+                state, digest, detail = _inspect_item(export_dir, item, cancel_check)
+                outcomes[positions[source]] = _resolve(item, state, digest, detail)
+                tick(index + 1, len(reviewed), f"检查目标 {source.relative_path}")
+            if previous:
+                _check_rerun(previous, [outcomes[positions[source]] for source in reviewed])
+            # 阶段三：提交新增项；同哈希跳过、冲突不覆盖。
+            commits = [
+                outcomes[positions[source]]
+                for source in staged
+                if outcomes[positions[source]].status == "publish"
+            ]
+            for index, item in enumerate(commits):
+                check_cancel(cancel_check)
+                outcome = _commit_item(export_dir, item, staged[item.source], cancel_check)
+                outcomes[positions[item.source]] = outcome
+                tick(index + 1, len(commits), f"提交 {item.source.relative_path}")
+        except ScanCancelled:
+            cancelled = True
+        if cancelled:
+            outcomes = [
+                replace(
+                    item, status="unprocessed", reason_code="cancelled", reason="已取消，未提交"
+                )
+                if item.status == "publish"
+                else item
+                for item in outcomes
+            ]
+        items = tuple(outcomes)
+        committed = sum(item.status == "published" for item in items)
+        report: Path | None = None
+        reused = False
+        # 只有纯跳过（无失败、无未处理、无取消）才算同一批次沿用旧报告；失败或变化的
+        # 重跑必须落盘本次结果，不能冒充“全部同哈希”。
+        pure_skip = bool(previous) and not any(
+            item.status in ("published", "failed", "unprocessed") for item in items
+        )
+        if cancelled and not committed:
+            pass
+        elif pure_skip:
+            # 纯重跑：全部同哈希跳过或同样的冲突，沿用已有报告而不是制造新结果。
+            reused = True
+            reports = _list_reports(reports_dir)
+            report = report_path if report_path.exists() else (reports[0] if reports else None)
+            tick(len(candidates), len(candidates), "同一批次与已有报告一致，全部跳过")
+        else:
+            # 首次运行、补完或中途取消：都落盘本次（含已提交清单）的报告。
+            rows = _report_rows(
+                ExportResult(items, report_path, cancelled, False, (), config), plan, report_name
+            )
+            try:
+                _ensure_real_dir_chain(export_dir, reports_dir, None)
+                report = _write_report(
+                    rows, staging, report_path, created, None if cancelled else cancel_check
+                )
+            except ScanCancelled:
+                # 报告写入阶段取消：已提交的副本保留，清单不设取消检查地写完。
+                cancelled = True
+                report = _write_report(
+                    _report_rows(
+                        ExportResult(items, report_path, True, False, (), config), plan, report_name
+                    ),
+                    staging,
+                    report_path,
+                    created,
+                    None,
+                )
+            except OSError as error:
+                raise ValueError(
+                    f"导出报告写入失败，已提交 {committed} 个文件（{_describe(error)}）"
+                ) from error
+    finally:
+        cleanup_errors = _cleanup_staging(staging, created)
+    return ExportResult(items, report, cancelled, reused, tuple(cleanup_errors), config)
