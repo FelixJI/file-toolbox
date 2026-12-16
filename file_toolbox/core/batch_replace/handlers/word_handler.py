@@ -10,6 +10,7 @@ from typing import Any
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.office_session import (
     ComSession,
+    disable_screen_updating,
     dispose_office_app,
     init_office_app,
     open_office_document,
@@ -153,8 +154,8 @@ class WordHandler(LoggableMixin):
                 record_office_session_success("word", "office")
 
                 # ScreenUpdating 是 batch_replace 的业务优化(批量替换时关闭屏幕刷新以
-                # 提速),init_office_app 不设此项——故在此单独保留。
-                word_app.ScreenUpdating = False
+                # 提速),init_office_app 不设此项——故在此单独保留;只作用于专属应用。
+                disable_screen_updating(word_app, "Word.Application")
 
             except Exception as e:
                 result["errors"].append(f"无法启动Word应用程序: {e!s}")

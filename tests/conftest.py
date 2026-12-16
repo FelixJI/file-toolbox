@@ -5,6 +5,7 @@ import os
 import threading
 import zipfile
 from pathlib import Path
+from typing import Self
 
 import pytest
 
@@ -70,6 +71,112 @@ def _disable_live_com_detect():
             os.environ.pop("FILE_TOOLBOX_NO_COM_DETECT", None)
         else:
             os.environ["FILE_TOOLBOX_NO_COM_DETECT"] = old
+
+
+# --- Office ProgID 的 COM 类绑定(单测固定形态,不读本机注册表) ---
+# CLSID 取自真实机器的 HKCR:微软三个应用服务器的 CLSID 各版本固定;WPS 的三个
+# ProgID(KWPS/Ket/KWPP.Application)各有自己的 CLSID。这里独立抄录而不引用产品
+# 常量,产品常量写错时默认夹具对不上,用例会失败。
+_MS_APPLICATION_CLSIDS = {
+    "Word.Application": "{000209ff-0000-0000-c000-000000000046}",
+    "Excel.Application": "{00024500-0000-0000-c000-000000000046}",
+    "PowerPoint.Application": "{91493441-5a91-11cf-8700-00aa0060263b}",
+}
+_WPS_APPLICATION_CLSIDS = {
+    "Word.Application": "{000209ff-0000-4b30-a977-d214852036ff}",  # KWPS.Application
+    "Excel.Application": "{45540001-5750-5300-4b49-4e47534f4655}",  # Ket.Application
+    "PowerPoint.Application": "{44720441-94bf-4940-926d-4f38fecf2a48}",  # KWPP.Application
+}
+
+
+@pytest.fixture(autouse=True)
+def _genuine_office_binding(monkeypatch):
+    """默认把微软 ProgID 钉为其原厂 CLSID,单测不依赖本机装了什么。
+
+    产品按 office_session.prog_id_clsid 判定 ProgID 实际归属,直接读 HKCR 会让
+    "Word.Application 是微软的"这类既有断言随开发机的 Office/WPS 安装形态漂移。
+    返回被替换前的真实解析函数,只有专门验证解析实现的用例需要用它。
+    """
+    from file_toolbox.common import office_session
+
+    real_resolver = getattr(office_session, "prog_id_clsid", None)
+    # raising=False 只为让同一批用例能在尚无此解析的旧实现上运行,复现"先红"。解析
+    # 函数日后被改名时本夹具会失效,但不会静默:CI 机器没装 Office,真实解析会让
+    # "Word.Application 是专属应用"这类断言立即失败。
+    monkeypatch.setattr(office_session, "prog_id_clsid", _MS_APPLICATION_CLSIDS.get, raising=False)
+    return real_resolver
+
+
+@pytest.fixture
+def wps_compat_mode(monkeypatch):
+    """模拟 WPS「兼容第三方系统和软件」开启后的注册表。
+
+    微软的三个 ProgID 仍登记在册,但与对应的 WPS ProgID 绑定同一个 WPS COM 类:
+    Dispatch("Word.Application") 得到的是 WPS。
+    """
+    from file_toolbox.common import office_session
+
+    bindings = {
+        **_WPS_APPLICATION_CLSIDS,
+        "KWPS.Application": _WPS_APPLICATION_CLSIDS["Word.Application"],
+        "Ket.Application": _WPS_APPLICATION_CLSIDS["Excel.Application"],
+        "KWPP.Application": _WPS_APPLICATION_CLSIDS["PowerPoint.Application"],
+    }
+    monkeypatch.setattr(office_session, "prog_id_clsid", bindings.get, raising=False)
+
+
+class _FakeKey:
+    """OpenKey 返回的假句柄:只认得自己打开的 ProgID。"""
+
+    def __init__(self, prog_id: str) -> None:
+        self.prog_id = prog_id
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+@pytest.fixture
+def fake_hkcr(monkeypatch, _genuine_office_binding):
+    """真实绑定解析 + 按真实 winreg API 形态模拟的 HKCR(注册表级场景)。
+
+    返回 install(prog_ids):{ProgID: CLSID 默认值,或读取其 CLSID 子键时抛的异常}。
+    ProgID 根键与 CLSID 子键在册,其余子键不存在。OpenKey 按路径返回句柄、
+    QueryValueEx 只接受句柄——拿"根键 + 子键路径"直接读值的误用会在这里失败。
+    """
+    winreg = pytest.importorskip("winreg")
+
+    from file_toolbox.common import office_session
+
+    monkeypatch.setattr(office_session, "prog_id_clsid", _genuine_office_binding)
+    state: dict[str, str | Exception] = {}
+
+    def fake_open(root, subkey, *args, **kwargs):
+        assert root == winreg.HKEY_CLASSES_ROOT
+        prog_id, _, value = subkey.partition("\\")
+        if prog_id not in state or value not in ("", "CLSID"):
+            raise FileNotFoundError(subkey)
+        if value == "CLSID" and isinstance(state[prog_id], Exception):
+            raise state[prog_id]
+        return _FakeKey(prog_id)
+
+    def fake_query(handle, value_name, *args, **kwargs):
+        assert isinstance(handle, _FakeKey), "QueryValueEx 只接受 OpenKey 返回的句柄"
+        if value_name != "":
+            raise FileNotFoundError(value_name)
+        return state[handle.prog_id], winreg.REG_SZ
+
+    monkeypatch.setattr(winreg, "OpenKey", fake_open)
+    monkeypatch.setattr(winreg, "CloseKey", lambda handle: None)
+    monkeypatch.setattr(winreg, "QueryValueEx", fake_query)
+
+    def install(prog_ids: dict[str, str | Exception]) -> None:
+        state.clear()
+        state.update(prog_ids)
+
+    return install
 
 
 # --- 虚构 OFD 内容(XML 明文,均为占位数据) ---

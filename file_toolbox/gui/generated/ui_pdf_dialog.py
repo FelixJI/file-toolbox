@@ -532,8 +532,9 @@ class Ui_PDFGeneratorDialog:
             QCoreApplication.translate("PDFGeneratorDialog", "MS Office", None)
         )
         # 引擎选项是"优先"而非"仅用":首选套件 Dispatch 失败时按
-        # EngineManager._prog_ids_to_try 的顺序回退另一套。auto 与 office 的
-        # 尝试顺序相同(先 MS 后 WPS),提示文案因此一致。
+        # EngineManager._prog_ids_to_try 的顺序回退另一套。auto 与 office 都以
+        # MS Office 为先(微软 ProgID 已启动不了微软应用时 auto 只试 WPS),
+        # 提示文案因此一致。
         self.radio_engine_auto.setToolTip(
             QCoreApplication.translate(
                 "PDFGeneratorDialog", "优先用 MS Office,无法启动时改用 WPS", None

@@ -2,6 +2,8 @@
 
 Word/Excel 的独立实例已经过真实 Windows 验证。PowerPoint 是 MultiUse，
 WPS 的隔离能力不作假设：借用其应用时不修改全局属性，也不调用 Quit。
+专属与借用按 ProgID 实际绑定的 COM 类判定，不按 ProgID 名字：WPS 兼容模式会把
+Word/Excel.Application 改绑到 WPS 自己的服务器。
 文档仅接管本次 Open 返回且此前未打开的目标；所有调用仍是协作式、可能阻塞。
 """
 
@@ -18,6 +20,14 @@ from typing import Any, Literal, cast
 
 # Microsoft SingleUse 应用；不要把 DispatchEx 等同于所有引擎都独占进程。
 _OWNED_APPLICATIONS = {"Word.Application": "Documents", "Excel.Application": "Workbooks"}
+# 微软应用服务器的固定 CLSID(各版本 Office 一致)。ProgID 名不能证明归属:WPS
+# 「兼容第三方系统和软件」会把 Word/Excel/PowerPoint.Application 改绑到 WPS 自己的
+# COM 类,此后 Dispatch 这些 ProgID 得到的是 WPS 会话。
+_MICROSOFT_APPLICATION_CLSIDS = {
+    "Word.Application": "{000209ff-0000-0000-c000-000000000046}",
+    "Excel.Application": "{00024500-0000-0000-c000-000000000046}",
+    "PowerPoint.Application": "{91493441-5a91-11cf-8700-00aa0060263b}",
+}
 DocumentCollection = Literal["Documents", "Workbooks", "Presentations"]
 
 
@@ -102,13 +112,95 @@ def retry_com_call[T](
             time.sleep(min(0.1, remaining))
 
 
+def _hkcr_default_value(subkey: str) -> str | None:
+    """HKCR 下 subkey 的默认值(去空白、小写)；非 Windows、键或默认值不存在返回 None。
+
+    其它读取失败(如权限 OSError)向上抛出:那是"检测错误",不是"不存在"。
+    """
+    try:
+        import winreg
+    except ImportError:
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, subkey) as key:
+            value, _kind = winreg.QueryValueEx(key, "")
+    except FileNotFoundError:
+        return None
+    normalized = value.strip().lower() if isinstance(value, str) else ""
+    return normalized or None
+
+
+def prog_id_clsid(prog_id: str) -> str | None:
+    """ProgID 当前绑定的 COM 类(CLSID,小写)；绑定确认不存在返回 None。
+
+    按 COM 解析 ProgID 的顺序只读注册表:先 ``ProgID\\CLSID``,没有时经
+    ``ProgID\\CurVer`` 找带版本的 ProgID 再取其 CLSID。不触发 Dispatch。
+    读取失败(权限等 OSError)向上抛出,调用方决定算"检测错误"还是"不算微软"。
+    """
+    clsid = _hkcr_default_value(rf"{prog_id}\CLSID")
+    if clsid is not None:
+        return clsid
+    versioned = _hkcr_default_value(rf"{prog_id}\CurVer")
+    if versioned is None:
+        return None
+    return _hkcr_default_value(rf"{versioned}\CLSID")
+
+
+def probe_microsoft_application_binding(prog_id: str) -> bool:
+    """探测微软 ProgID 是否仍绑定微软自己的应用服务器；非微软 ProgID 恒为 False。
+
+    绑定到别的服务器、或绑定确认不存在 → False;读取失败(权限等 OSError)向上
+    抛出,供需要区分"检测错误"与"未安装"的三态预筛使用。
+    """
+    expected = _MICROSOFT_APPLICATION_CLSIDS.get(prog_id)
+    return expected is not None and prog_id_clsid(prog_id) == expected
+
+
+def is_microsoft_application_prog_id(prog_id: str) -> bool:
+    """ProgID 当前是否仍绑定微软自己的应用服务器；读取失败同样不算微软。
+
+    供会话归属、证据登记这类"没有证据就不当微软"的调用方使用;要保留检测错误
+    的预筛改用 probe_microsoft_application_binding。
+    """
+    try:
+        return probe_microsoft_application_binding(prog_id)
+    except OSError:
+        return False
+
+
+def shares_com_class(first: str, second: str) -> bool:
+    """两个 ProgID 当前是否绑定同一个 COM 类；读不到或读取失败即 False。"""
+    try:
+        bound = prog_id_clsid(first)
+        return bound is not None and bound == prog_id_clsid(second)
+    except OSError:
+        return False
+
+
+def _owned_collection(prog_id: str) -> str | None:
+    """专属应用的集合名:只有仍绑定微软服务器的 Word/Excel 才独占进程。"""
+    if not is_microsoft_application_prog_id(prog_id):
+        return None
+    return _OWNED_APPLICATIONS.get(prog_id)
+
+
+def disable_screen_updating(app: Any, prog_id: str) -> None:
+    """批量处理期间关闭专属应用的屏幕刷新(业务提速)；借用的应用不改。
+
+    专属应用收尾即 Quit,无需恢复。借用的会话(被 WPS 接管的 ProgID、WPS 自己的
+    ProgID 等)会留给用户继续使用,关掉刷新后它不再重绘。
+    """
+    if _owned_collection(prog_id) is not None:
+        app.ScreenUpdating = False
+
+
 def init_office_app(prog_id: str) -> Any:
-    """按需创建 COM 引用；共享应用不设置 Visible/DisplayAlerts。"""
+    """按需创建 COM 引用；专属应用才设置 Visible/DisplayAlerts。"""
     import win32com.client
 
     dispatch_ex = cast(Callable[[str], Any], win32com.client.DispatchEx)
     app = dispatch_ex(prog_id)
-    if prog_id in _OWNED_APPLICATIONS:
+    if _owned_collection(prog_id) is not None:
         try:
             retry_com_call(lambda: setattr(app, "Visible", False))
             retry_com_call(lambda: setattr(app, "DisplayAlerts", False))
@@ -124,6 +216,17 @@ def init_isolated_office_app(prog_id: str) -> Any:
     """只允许已验证独立实例语义的 Microsoft Word/Excel。"""
     if prog_id not in _OWNED_APPLICATIONS:
         raise ValueError(f"未验证该应用可创建独占会话: {prog_id}")
+    try:
+        genuine = probe_microsoft_application_binding(prog_id)
+    except OSError as error:
+        raise ValueError(
+            f"未验证该应用可创建独占会话: 读取 {prog_id} 的 COM 类绑定失败({error})"
+        ) from error
+    if not genuine:
+        raise ValueError(
+            f"未验证该应用可创建独占会话: {prog_id} 当前未绑定 Microsoft Office 应用服务器"
+            "(可能已被 WPS「兼容第三方系统和软件」接管)"
+        )
     return init_office_app(prog_id)
 
 
@@ -189,7 +292,7 @@ def dispose_office_app(
         return
     quit_error: Exception | None = None
     try:
-        collection_name = _OWNED_APPLICATIONS.get(prog_id)
+        collection_name = _owned_collection(prog_id)
         if collection_name is not None:
             count = retry_com_call(lambda: getattr(app, collection_name).Count)
             if count != 0:
