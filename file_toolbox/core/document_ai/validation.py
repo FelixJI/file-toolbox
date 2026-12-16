@@ -82,8 +82,10 @@ def _validate(value: object, schema: object, path: str) -> None:
         raise InvalidResponse(f"{path} 的类型与声明不符")
     if "enum" in schema:
         options = schema["enum"]
+        # JSON 标量中 1 与 1.0 数值相等，但 true 和 false 不能当作 1 和 0。
         if not isinstance(options, list) or not any(
-            type(value) is type(o) and value == o for o in options
+            value == option and isinstance(value, bool) == isinstance(option, bool)
+            for option in options
         ):
             raise InvalidResponse(f"{path} 不在允许的枚举内")
     if type(value) is dict:

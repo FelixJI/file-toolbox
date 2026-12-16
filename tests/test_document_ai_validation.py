@@ -253,6 +253,13 @@ def test_enum_options_follow_declared_types():
         typed({"type": "array", "items": {"type": "string"}, "enum": [["/data"]]})
     scoped = typed({"type": "integer", "enum": [1, 2, 3]})
     base = {"item_id": "doc-1", "evidence_ids": ["ev-1"]}
+    numeric = typed({"type": ["number", "boolean"], "enum": [1, 2.0, False]})
+    for value in (1.0, 2, False):
+        parsed = parse_response(envelope({"suggestions": [base | {"x": value}]}), numeric)
+        assert parsed.suggestions[0].data["x"] == value
+    for value in (True, 0, 1.5):
+        with pytest.raises(InvalidResponse):
+            parse_response(envelope({"suggestions": [base | {"x": value}]}), numeric)
     accepted = parse_response(envelope({"suggestions": [base | {"x": 2}]}), scoped)
     assert accepted.suggestions[0].data["x"] == 2
     for value in (4, True, "2"):
