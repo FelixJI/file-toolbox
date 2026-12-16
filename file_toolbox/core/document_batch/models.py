@@ -45,8 +45,6 @@ def normalize_scan_path(path: Path) -> Path:
 
 def canonical_scan_location(path: Path) -> Path:
     """比较排除项时消除父目录别名，不解引用末级，也不改变实际扫描路径。"""
-    if os.name == "nt":
-        return path
     try:
         return path.parent.resolve(strict=True) / path.name
     except OSError:

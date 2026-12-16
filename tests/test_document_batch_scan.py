@@ -116,6 +116,57 @@ def test_posix_exclude_matches_alias_even_when_only_one_path_contains_parent(
     assert records[1].issue.code == "excluded"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="使用 Windows 原生 junction 检查排除匹配")
+@pytest.mark.parametrize(
+    ("root_path", "exclude_path", "whole_root"),
+    [
+        ("alias/docs", "physical", True),  # 审阅复现：排除的是物理祖先。
+        ("alias/docs", "physical/docs/output", False),
+        ("physical/docs", "alias/docs/output", False),
+        ("physical/docs", "alias/docs", True),
+        ("alias/docs", "alias", True),
+        ("alias", "alias", True),  # 排除项就是显式根本身（一个 junction）。
+    ],
+)
+def test_windows_junction_matches_exclusion_without_opening_excluded_files(
+    tmp_path, monkeypatch, root_path, exclude_path, whole_root
+):
+    physical = tmp_path / "physical"
+    _put(physical / "docs" / "keep.pdf", b"allowed")
+    _put(physical / "docs" / "output" / "must-not-read.pdf", b"excluded")
+    alias = tmp_path / "alias"
+    _directory_link(alias, physical)
+    original_open = scanner._open_readonly
+    opened = []
+
+    def opener(path, flags):
+        opened.append(Path(path).name)
+        return original_open(path, flags)
+
+    monkeypatch.setattr(scanner, "_open_readonly", opener)
+    root = RootMap({"r": tmp_path / root_path})
+    records = list(iter_scan(root, exclude=[tmp_path / exclude_path]))
+    if whole_root:
+        (skipped,) = records
+        assert skipped.source == SourceRef("r", ".")
+        assert opened == []
+    else:
+        kept, skipped = records
+        assert kept.source == SourceRef("r", "keep.pdf")
+        assert kept.sha256 == hashlib.sha256(b"allowed").hexdigest()
+        assert skipped.source == SourceRef("r", "output")
+        assert opened == ["keep.pdf"]
+    assert skipped.status == "skipped" and skipped.issue.code == "excluded"
+    assert skipped.sha256 is None
+
+    opened.clear()
+    # 父目录解析只用于比较，末级 junction 未排除时也仍是链接，不会打开目标文档。
+    (linked_root,) = iter_scan(RootMap({"link": alias}))
+    assert linked_root.source == SourceRef("link", ".")
+    assert linked_root.status == "skipped" and linked_root.issue.code == "link"
+    assert opened == []
+
+
 def test_ordinary_inaccessible_root_with_missing_parent_is_a_record(tmp_path):
     roots = RootMap({"missing": tmp_path / "absent" / "root"})
     (record,) = iter_scan(roots)
