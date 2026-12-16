@@ -29,7 +29,9 @@ class _FakeService:
         self.closed = False
         self.batch_calls = []
 
-    def batch_generate(self, files, config, progress_callback=None, cancel_check=None):
+    def batch_generate(
+        self, files, config, progress_callback=None, cancel_check=None, *, on_output=None
+    ):
         self.batch_calls.append((files, config, cancel_check))
         if self._error:
             raise self._error
@@ -328,7 +330,9 @@ def test_worker_run_uses_captured_data_root_policy(app, monkeypatch, tmp_path):
     observed: dict[str, str] = {}
 
     class _PolicyProbeService(_FakeService):
-        def batch_generate(self, files, config, progress_callback=None, cancel_check=None):
+        def batch_generate(
+            self, files, config, progress_callback=None, cancel_check=None, *, on_output=None
+        ):
             observed["data_root"] = str(current_data_root())
             settings.set("pdf_worker_probe", "written-in-worker")
             return self._results[: len(files)]

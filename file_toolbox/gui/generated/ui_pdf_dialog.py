@@ -9,9 +9,13 @@
 ## 也不会自动接管(要改走 .ui 生成链路须先更新 regen_ui.py 登记)。
 ## 本文件与仓库普通代码一样遵守 Ruff/mypy 规则,由人工维护。
 ################################################################################
+from pathlib import Path
+
 from PySide6.QtCore import (
     QCoreApplication,
     QMetaObject,
+    QModelIndex,
+    QPersistentModelIndex,
     QSize,
     Qt,
 )
@@ -34,6 +38,28 @@ from PySide6.QtWidgets import (
 )
 
 from file_toolbox.gui.file_models import FileTableModel
+
+
+class PdfResultTableModel(FileTableModel):
+    """仍显示简短文件名；提示和无障碍文本说明实际输出路径。"""
+
+    output_paths: dict[int, Path]
+
+    def __init__(self, view: QTableView) -> None:
+        super().__init__(["源文件", "输出", "大小", "状态"], view)
+        self.output_paths = {}
+
+    def data(
+        self, index: QModelIndex | QPersistentModelIndex, role: int = Qt.ItemDataRole.DisplayRole
+    ) -> object:
+        if (
+            index.isValid()
+            and index.column() == 1
+            and role in (Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.AccessibleTextRole)
+            and (path := self.output_paths.get(index.row())) is not None
+        ):
+            return str(path)
+        return super().data(index, role)
 
 
 class Ui_PDFGeneratorDialog:
@@ -72,6 +98,12 @@ class Ui_PDFGeneratorDialog:
 
         self.btnFileLayout.addWidget(self.btn_clear_files)
 
+        self.btn_open_sort = QPushButton("在 PDF 排序中打开", self.group_files)
+        self.btn_open_sort.setObjectName("btn_open_sort")
+        self.btn_open_sort.setToolTip("选中当前批次的一条成功结果，仅将其输出填入 PDF 排序")
+        self.btn_open_sort.setEnabled(False)
+        self.btnFileLayout.addWidget(self.btn_open_sort)
+
         self.horizontalSpacer_files = QSpacerItem(
             40, 20, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
         )
@@ -87,9 +119,8 @@ class Ui_PDFGeneratorDialog:
         self.filesLayout.addLayout(self.btnFileLayout)
 
         self.table_files = QTableView(self.group_files)
-        self.table_files.setModel(
-            FileTableModel(["源文件", "输出", "大小", "状态"], self.table_files)
-        )
+        self.results_model = PdfResultTableModel(self.table_files)
+        self.table_files.setModel(self.results_model)
         self.table_files.setObjectName("table_files")
         self.table_files.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table_files.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -99,6 +130,12 @@ class Ui_PDFGeneratorDialog:
         self.table_files.setDragDropMode(QAbstractItemView.DragDropMode.DropOnly)
 
         self.filesLayout.addWidget(self.table_files)
+        self.label_sort_hint = QLabel(
+            "交接到 PDF 排序要求输出文件名以 .pdf 结尾。", self.group_files
+        )
+        self.label_sort_hint.setWordWrap(True)
+        self.label_sort_hint.hide()
+        self.filesLayout.addWidget(self.label_sort_hint)
 
         self.mainLayout.addWidget(self.group_files, 1)
 

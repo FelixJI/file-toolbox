@@ -9,8 +9,10 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from os import fstat
 from pathlib import Path
+from typing import IO, TYPE_CHECKING
 
 # 注意:pypdf(冷导入数十 ms)不在模块顶层导入——构造 PDF 排序页/worker 时
 # 只需轻量组装;读写 PDF 的能力在 _plan_one/_write_sorted 首次调用时按需导入
@@ -28,13 +30,38 @@ from file_toolbox.core.pdf_sort.types import (
     FailedFile,
     FilePlan,
     PagePlan,
+    PdfFileVersion,
     SortedFile,
     SortOptions,
     SortResult,
 )
 
+if TYPE_CHECKING:
+    from pypdf import PdfReader
+
 ProgressCallback = Callable[[int, int, str], None]
 CancelCheck = Callable[[], bool]
+
+
+_SOURCE_CHANGED = "输入 PDF 已变更或无法访问，请重新预览后再排序"
+_PLAN_CHANGED = "排序页序或匹配文字与预览不一致，请重新预览后再排序"
+
+
+def _expected_version(
+    versions: Mapping[Path, PdfFileVersion] | None, path: Path
+) -> PdfFileVersion | None:
+    if versions is None:
+        return None
+    if (expected := versions.get(path)) is None or PdfFileVersion.read(path) != expected:
+        raise ValueError(_SOURCE_CHANGED)
+    return expected
+
+
+def _check_open_source(path: Path, stream: IO[bytes], expected: PdfFileVersion | None) -> None:
+    if expected is not None and (
+        not expected.matches_handle(fstat(stream.fileno())) or PdfFileVersion.read(path) != expected
+    ):
+        raise ValueError(_SOURCE_CHANGED)
 
 
 class PdfSortService(LoggableMixin):
@@ -56,6 +83,8 @@ class PdfSortService(LoggableMixin):
         files: list[Path],
         options: SortOptions,
         progress_callback: ProgressCallback | None = None,
+        *,
+        expected_versions: Mapping[Path, PdfFileVersion] | None = None,
     ) -> tuple[list[FilePlan], list[FailedFile]]:
         """读取每个 PDF 的文字层,给出每页排序键与新页序(不写任何文件)。
 
@@ -63,6 +92,7 @@ class PdfSortService(LoggableMixin):
             files: 源 PDF 文件列表。
             options: 排序选项(pattern 非法时抛 ValueError)。
             progress_callback: (current, total, message) 进度回调。
+            expected_versions: 如提供，只预览与快照版本相符的文件。
 
         Returns:
             (计划列表, 读取失败列表)。order 为 None 的计划不会进入输出。
@@ -75,7 +105,8 @@ class PdfSortService(LoggableMixin):
             if progress_callback is not None:
                 progress_callback(idx, total, f"分析 {path.name}")
             try:
-                pages, order, note = self._plan_one(path, regex, options)
+                expected = _expected_version(expected_versions, path)
+                pages, order, note = self._plan_one(path, regex, options, expected)
             except ValueError as e:
                 failed.append(FailedFile(path.name, str(e)))
                 continue
@@ -94,6 +125,9 @@ class PdfSortService(LoggableMixin):
         output: Path | None = None,
         progress_callback: ProgressCallback | None = None,
         cancel_check: CancelCheck | None = None,
+        *,
+        expected_versions: Mapping[Path, PdfFileVersion] | None = None,
+        approved_plans: Mapping[Path, FilePlan] | None = None,
     ) -> SortResult:
         """按排序键重排每个 PDF 的页面并写出新文件。
 
@@ -104,6 +138,8 @@ class PdfSortService(LoggableMixin):
                 多文件时为输出目录(在各自名称后加"排序"标记);None 写在源文件同目录。
             progress_callback: (current, total, message) 进度回调(按文件粒度)。
             cancel_check: 返回 True 时停止后续文件,保留已写出的输出。
+            expected_versions: GUI 交接预览批准的版本；未提供时保持独立排序行为。
+            approved_plans: GUI 批准的页序与匹配文字；受保护输入必须逐项一致。
 
         Returns:
             SortResult:取消保留部分结果但 success 为 False。
@@ -124,7 +160,13 @@ class PdfSortService(LoggableMixin):
             if progress_callback is not None:
                 progress_callback(idx, total, f"排序 {path.name}")
             try:
-                pages, order, note = self._plan_one(path, regex, options)
+                expected = _expected_version(expected_versions, path)
+                approved = approved_plans.get(path) if approved_plans is not None else None
+                pages, order, note = self._plan_one(path, regex, options, expected)
+                if approved_plans is not None and approved != FilePlan(
+                    path.name, pages, order, note
+                ):
+                    raise ValueError(_PLAN_CHANGED)
             except ValueError as e:
                 failed.append(FailedFile(path.name, str(e)))
                 self.logger.warning("源文件读取失败,跳过: %s (%s)", path, e)
@@ -141,7 +183,12 @@ class PdfSortService(LoggableMixin):
                 continue
             out_path = self._target_output(path, output, len(files))
             try:
-                out_path = self._write_sorted(path, order, out_path)
+                if approved is None:
+                    out_path = self._write_sorted(path, order, out_path, expected)
+                else:
+                    out_path = self._write_sorted(
+                        path, order, out_path, expected, verification=(regex, options, approved)
+                    )
             except Exception as e:
                 self.logger.error("输出 PDF 写出失败: %s (%s)", out_path, e)
                 failed.append(FailedFile(path.name, f"写出失败: {e}"))
@@ -165,7 +212,11 @@ class PdfSortService(LoggableMixin):
     # ==================== 内部实现 ====================
 
     def _plan_one(
-        self, path: Path, regex: re.Pattern[str], options: SortOptions
+        self,
+        path: Path,
+        regex: re.Pattern[str],
+        options: SortOptions,
+        expected: PdfFileVersion | None = None,
     ) -> tuple[list[PagePlan], list[int] | None, str]:
         """读取一个 PDF,返回 (每页计划, 新页序或 None, 原因说明)。"""
         from pypdf import PdfReader  # 按需导入(见模块顶部说明)
@@ -175,16 +226,24 @@ class PdfSortService(LoggableMixin):
                 f"不支持的格式 {path.suffix or '(无后缀)'},仅支持 {'/'.join(SUPPORTED_SUFFIXES)}"
             )
         with path.open("rb") as stream:
-            reader = PdfReader(stream)
-            if reader.is_encrypted:
-                raise ValueError("加密 PDF 暂不支持,请先解除密码后重试")
-            keys: list[str | None] = []
-            for page in reader.pages:
-                try:
-                    text = page.extract_text() or ""
-                except Exception:
-                    text = ""  # 单页提取失败按未匹配处理,不拖垮整个文件
-                keys.append(extract_key(text, regex))
+            _check_open_source(path, stream, expected)
+            plan = self._plan_reader(PdfReader(stream), regex, options)
+            _check_open_source(path, stream, expected)
+            return plan
+
+    @staticmethod
+    def _plan_reader(
+        reader: PdfReader, regex: re.Pattern[str], options: SortOptions
+    ) -> tuple[list[PagePlan], list[int] | None, str]:
+        if reader.is_encrypted:
+            raise ValueError("加密 PDF 暂不支持,请先解除密码后重试")
+        keys: list[str | None] = []
+        for page in reader.pages:
+            try:
+                text = page.extract_text() or ""
+            except Exception:
+                text = ""  # 单页提取失败按未匹配处理,不拖垮整个文件
+            keys.append(extract_key(text, regex))
 
         if not any(key is not None for key in keys):
             note = "没有任何页面匹配到排序文字(可能无文字层或格式不符)"
@@ -215,17 +274,40 @@ class PdfSortService(LoggableMixin):
         out_dir = output if output is not None else path.parent
         return out_dir / f"{path.stem}{SORTED_MARKER}.pdf"
 
-    def _write_sorted(self, path: Path, order: list[int], output: Path) -> Path:
+    def _write_sorted(
+        self,
+        path: Path,
+        order: list[int],
+        output: Path,
+        expected: PdfFileVersion | None = None,
+        *,
+        verification: tuple[re.Pattern[str], SortOptions, FilePlan] | None = None,
+    ) -> Path:
         """按新页序把源 PDF 的页面复制进新文件(不保留原书签/目录)。"""
         from pypdf import PdfReader, PdfWriter  # 按需导入(见模块顶部说明)
 
         writer = PdfWriter()
         try:
             with path.open("rb") as stream:
+                _check_open_source(path, stream, expected)
                 reader = PdfReader(stream)
                 if reader.is_encrypted:
                     raise ValueError("加密 PDF 暂不支持,请先解除密码后重试")
+                if verification is not None:
+                    # 用实际复制页面的 reader 再核对语义，不依赖时间戳识别原地改写。
+                    regex, options, approved = verification
+                    pages, actual_order, note = self._plan_reader(reader, regex, options)
+                    if approved != FilePlan(path.name, pages, actual_order, note):
+                        raise ValueError(_PLAN_CHANGED)
                 writer.append(reader, pages=list(order), import_outline=False)
+                if expected is not None:
+                    # 暂存序列化前与完成后都复核；异常沿用既有暂存清理，不发布输出。
+                    def write(temporary: IO[bytes]) -> None:
+                        _check_open_source(path, stream, expected)
+                        writer.write(temporary)
+                        _check_open_source(path, stream, expected)
+
+                    return write_numbered_output(output, write)
             return write_numbered_output(output, writer.write)
         finally:
             writer.close()

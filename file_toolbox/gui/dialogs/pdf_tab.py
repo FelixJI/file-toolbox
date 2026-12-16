@@ -2,6 +2,7 @@
 
 import contextlib
 import logging
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,7 @@ from file_toolbox.core.office_capability import (
     format_statuses,
     tool_capability_statuses,
 )
+from file_toolbox.core.pdf_sort.types import PdfFileVersion
 from file_toolbox.gui.batch_mixin import BatchDialogMixin
 from file_toolbox.gui.controllers.pdf_controller import PDFConfigState, PDFController
 from file_toolbox.gui.file_models import table_model
@@ -80,6 +82,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
     # 对话框销毁即自动断连,晚到的检测结果被安全丢弃(AC1/AC5)。载荷携带请求
     # 代次 token,槽侧只接受最新请求的结果,旧代次不覆盖新状态(AC5)。
     _engine_detected = Signal(int, str)
+    sort_output_requested = Signal()
 
     SUPPORTED_FORMATS: set[str] = {
         ".doc",
@@ -107,6 +110,9 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         self._pdf_preview_pending = False
         self._pdf_metadata_snapshot: list[Path] = []
         self._pdf_display_files: list[Path] = []
+        self._sort_outputs: dict[int, tuple[Path, PdfFileVersion | None]] = {}
+        self._sort_selection_revision = 0
+        self._sort_batch = object()
         # history_store 先于 svc 创建并注入:CLI 与 GUI 共用同一记录路径(记录下沉 service)
         self._history = JsonHistoryStore()
         self._svc = PDFGeneratorService(history_store=self._history)
@@ -192,6 +198,8 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         self.ui.btn_generate.clicked.connect(self._generate)
         self.ui.btn_refresh.clicked.connect(self._do_refresh_preview)
         self.ui.btn_cancel.clicked.connect(self._on_cancel)
+        self.ui.btn_open_sort.clicked.connect(self.sort_output_requested)
+        self.ui.table_files.selectionModel().selectionChanged.connect(self._sort_selection_changed)
         # 纸张/方向选择驱动缩放与旋转控件的可用性(见 _update_paper_dependent_controls)
         self.ui.combo_paper_size.currentTextChanged.connect(self._update_paper_dependent_controls)
         self.ui.combo_orientation.currentTextChanged.connect(self._update_paper_dependent_controls)
@@ -353,6 +361,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
 
     def _on_clear_files(self) -> None:
         """清空:同时清 selected_files 与 table_files。"""
+        self._invalidate_sort_outputs()
         self._clear_files(table_widget=self.ui.table_files)
         self._refresh_preview()
 
@@ -417,7 +426,10 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         if not self._accept_business_result():
             return
         self.ui.btn_cancel.setEnabled(False)
-        self._render_results(results, cancelled=cancelled)
+        versions: Mapping[int, PdfFileVersion | None] = getattr(
+            self.sender(), "output_versions", {}
+        )
+        self._render_results(results, cancelled=cancelled, versions=versions)
         status = "已取消" if cancelled else "完成"
         self.ui.label_progress.setText(f"{status}: {summary}")
         # 历史记录已下沉 PDFGeneratorService.batch_generate(注入了 history_store,
@@ -487,6 +499,10 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
 
     def _import_updated(self, batch: list[ScannedFile]) -> None:
         self._update_status()
+        if self.ui.results_model.output_paths:
+            # 新输入已实际提交，旧结果不再有效；但未新增任何输入的扫描取消不清结果。
+            self._reset_preview_rows()
+            return
         table_model(self.ui.table_files).append_rows(
             self._pdf_preview_rows([i.path for i in batch])
         )
@@ -503,6 +519,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         self._pdf_preview_pending = False
 
     def _reset_preview_rows(self) -> None:
+        self._invalidate_sort_outputs()
         model = table_model(self.ui.table_files)
         rows = self._pdf_preview_rows(self.selected_files)
         if self._pdf_display_files == self.selected_files and model.rowCount() == len(rows):
@@ -574,9 +591,19 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
             self._pdf_preview_pending = False
             self._do_refresh_preview()
 
-    def _render_results(self, results: list[dict[str, Any]], *, cancelled: bool = False) -> None:
-        model = table_model(self.ui.table_files)
+    def _render_results(
+        self,
+        results: list[dict[str, Any]],
+        *,
+        cancelled: bool = False,
+        versions: Mapping[int, PdfFileVersion | None] | None = None,
+    ) -> None:
+        model = self.ui.results_model
         rows = []
+        unsupported_output = False
+        self._invalidate_sort_outputs()
+        # 待转换行的选中状态不算用户明确选中了生成结果。
+        self.ui.table_files.clearSelection()
         for row, result in enumerate(results):
             if row >= len(model.rows):
                 break
@@ -584,6 +611,13 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
             values[0] = result["source"].name
             values[1] = result["output"].name
             values[3] = "成功" if result["success"] else f"失败: {result['error']}"
+            output = result["output"]
+            if result["success"] and isinstance(output, Path):
+                model.output_paths[row] = output
+                if output.suffix.lower() != ".pdf":
+                    unsupported_output = True
+                elif versions is not None and row in versions:
+                    self._sort_outputs[row] = output, versions[row]
             rows.append((values, None))
         if cancelled:
             for remaining, _ in model.rows[len(rows) :]:
@@ -591,6 +625,35 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
                 values[3] = "未处理（已取消）"
                 rows.append((values, None))
         model.update_rows(rows)
+        self.ui.label_sort_hint.setVisible(unsupported_output)
+        self._sync_sort_button()
+
+    def selected_sort_output(self) -> tuple[int, Path, PdfFileVersion | None, object] | None:
+        """只认本批次 worker 的成功结果，不由表格文字或输入名推测路径。"""
+        if self._task.busy or self._import_pending or self._pdf_preview_pending:
+            return None
+        selected = self.ui.table_files.selectionModel().selectedRows()
+        if len(selected) == 1 and (output := self._sort_outputs.get(selected[0].row())) is not None:
+            return self._sort_selection_revision, *output, self._sort_batch
+        return None
+
+    def _sort_selection_changed(self) -> None:
+        self._sort_selection_revision += 1
+        self._sync_sort_button()
+
+    def _invalidate_sort_outputs(self) -> None:
+        self._sort_outputs.clear()
+        self._sort_batch = object()
+        self.ui.results_model.output_paths.clear()
+        self.ui.label_sort_hint.hide()
+        self._sort_selection_changed()
+
+    def _sync_sort_button(self) -> None:
+        self.ui.btn_open_sort.setEnabled(self.selected_sort_output() is not None)
+
+    def _import_busy(self, busy: bool) -> None:
+        super()._import_busy(busy)
+        self._sync_sort_button()
 
     def _set_ui_enabled(self, enabled: bool) -> None:
         """生成进行中禁用选择/生成按钮,显示取消按钮;完成则反之。"""
@@ -599,6 +662,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         self.ui.btn_clear_files.setEnabled(enabled)
         self.ui.btn_generate.setEnabled(enabled)
         self.ui.btn_refresh.setEnabled(enabled)
+        self._sync_sort_button()
         self.ui.btn_cancel.setVisible(not enabled)
         self.ui.btn_cancel.setEnabled(not enabled)
 

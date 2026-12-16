@@ -6,6 +6,7 @@ UI 布局由 generated/ui_pdf_sort_dialog.py 的 Ui_PdfSortDialog(setupUi)构建
 """
 
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QThread
@@ -17,22 +18,46 @@ from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.core.pdf_sort import (
     SORTED_MARKER,
     SUPPORTED_SUFFIXES,
+    FailedFile,
+    FilePlan,
     PdfSortService,
     SortOptions,
     SortResult,
     compile_pattern,
 )
+from file_toolbox.core.pdf_sort.types import PdfFileVersion
 from file_toolbox.gui.batch_mixin import FileImportMixin
 from file_toolbox.gui.controllers.pdf_sort_controller import PdfSortController
 from file_toolbox.gui.file_models import table_model
 from file_toolbox.gui.generated.ui_pdf_sort_dialog import Ui_PdfSortDialog
 from file_toolbox.gui.task_lifecycle import TaskLifecycle
-from file_toolbox.gui.workers.pdf_sort_worker import PdfSortWorker
+from file_toolbox.gui.workers.pdf_sort_worker import PdfSortPreviewWorker, PdfSortWorker
 
 _FAIL_COLOR = QColor(255, 242, 204)  # 浅黄(失败行)
 # 上次输出目录的 settings key:输出框留空时默认复用,避免每次落到程序目录
 _LAST_OUTDIR_KEY = "pdf_sort/last_output_dir"
 _logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class _PreviewInput:
+    revision: int
+    files: tuple[Path, ...]
+    versions: tuple[PdfFileVersion | None, ...]
+    options: SortOptions
+
+    def known_versions(self) -> dict[Path, PdfFileVersion]:
+        return {
+            path: version
+            for path, version in zip(self.files, self.versions, strict=True)
+            if version is not None
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _ApprovedPreview:
+    inputs: _PreviewInput
+    plans: dict[Path, FilePlan]
 
 
 class PdfSortTab(QWidget, FileImportMixin):
@@ -49,6 +74,11 @@ class PdfSortTab(QWidget, FileImportMixin):
         self._svc = PdfSortService(history_store=self._history)
         self._controller = PdfSortController()
         self._files: list[Path] = []
+        self.handoff_revision = 0
+        self._handoff_batch: object | None = None
+        self._preview_displayed = False
+        self._preview_request: _PreviewInput | None = None
+        self._approved_preview: _ApprovedPreview | None = None
         self._init_import(self._files, self.ui.list_files, resolved=True, check_files=True)
         self._scan_cancel = QPushButton("取消扫描", self)
         layout = self.layout()
@@ -79,6 +109,46 @@ class PdfSortTab(QWidget, FileImportMixin):
         self.ui.btn_clear.clicked.connect(self._clear)
         self.ui.btn_browse.clicked.connect(self._browse_outdir)
         self.ui.btn_sort.clicked.connect(self._sort)
+        self.ui.btn_preview.clicked.connect(self._preview)
+        self.ui.edit_pattern.textChanged.connect(self._preview_input_changed)
+        self.ui.cmb_order.currentIndexChanged.connect(self._preview_input_changed)
+        self.ui.cmb_unmatched.currentIndexChanged.connect(self._preview_input_changed)
+        self.ui.edit_outdir.textChanged.connect(self._preview_input_changed)
+        self._file_model.rowsInserted.connect(self._preview_input_changed)
+        self._file_model.modelReset.connect(self._preview_input_changed)
+
+    # --- 生成 PDF 交接 ---
+
+    def handoff_block_reason(self) -> str | None:
+        if self._task.busy or self._import_pending:
+            return "PDF 排序页正忙，请等当前任务结束后重试。"
+        if not self.isEnabled():
+            return "PDF 排序页当前不可用。"
+        return None
+
+    @property
+    def _requires_preview(self) -> bool:
+        return self._handoff_batch is not None
+
+    def handoff_needs_confirmation(self, path: Path, batch: object) -> bool:
+        return bool(self._files) and not self._same_handoff(path, batch)
+
+    def _same_handoff(self, path: Path, batch: object) -> bool:
+        return self._handoff_batch is batch and self._files == [path]
+
+    def accept_handoff(self, path: Path, batch: object) -> None:
+        """提交已由主窗口复核的输入；不扫描、不预览、不执行。"""
+        if self._same_handoff(path, batch):
+            return  # 同一输入重复打开，保留已完成的预览或结果。
+        if not self._is_source(path):
+            raise ValueError("选中的输出不是 PDF 排序支持的输入文件。")
+        self._handoff_batch = batch
+        self._import_generation += 1
+        self._file_metadata.clear()
+        self._import_errors.clear()
+        self._file_model.replace_paths([path])
+        table_model(self.ui.table).replace_rows([])
+        self.ui.lbl_status.setText("已填入 1 个 PDF，请先预览再排序。")
 
     # --- 文件管理 ---
 
@@ -114,8 +184,10 @@ class PdfSortTab(QWidget, FileImportMixin):
 
     def _import_busy(self, busy: bool) -> None:
         self._scan_cancel.setVisible(busy)
+        self._sync_sort_actions()
 
     def _clear(self) -> None:
+        self._handoff_batch = None
         self._invalidate_import()
         table_model(self.ui.table).replace_rows([])
         self.ui.lbl_status.setText("就绪")
@@ -132,6 +204,96 @@ class PdfSortTab(QWidget, FileImportMixin):
             self.ui.cmb_unmatched.currentIndex(),
         )
 
+    # --- 只读预览 ---
+
+    def _preview_input(self) -> _PreviewInput:
+        files = tuple(self._files)
+        return _PreviewInput(
+            self.handoff_revision,
+            files,
+            tuple(PdfFileVersion.read(path) for path in files),
+            self._options(),
+        )
+
+    def _preview_input_changed(self) -> None:
+        self.handoff_revision += 1
+        self._approved_preview = None
+        had_preview = self._preview_displayed
+        if had_preview:
+            self._preview_displayed = False
+            table_model(self.ui.table).replace_rows([])
+        if (had_preview or self._requires_preview) and not self._task.busy:
+            self.ui.lbl_status.setText("输入或选项已变更，请重新预览。")
+        self._sync_sort_actions()
+
+    def _sync_sort_actions(self) -> None:
+        idle = not self._task.busy
+        self.ui.btn_preview.setEnabled(idle)
+        self.ui.btn_sort.setEnabled(
+            idle and (not self._requires_preview or self._approved_preview is not None)
+        )
+
+    def _preview(self) -> None:
+        if not self.isEnabled() or self._task.busy or not self._validate_options():
+            return
+        self._preview_input_changed()
+        self._preview_request = request = self._preview_input()
+        table_model(self.ui.table).replace_rows([])
+        worker = PdfSortPreviewWorker(
+            self._svc, list(request.files), request.options, request.known_versions(), self
+        )
+        worker.progress.connect(self._on_progress)
+        worker.finished_ok.connect(self._on_preview_ok)
+        worker.failed.connect(self._on_preview_failed)
+        worker.finished.connect(self._on_worker_finished)
+        self._business_generation = self._import_generation
+        self._task.track(worker, "预览 PDF 排序")
+        self._sync_sort_actions()
+        self.ui.lbl_status.setText("正在读取文字层并预览…")
+        worker.start()
+
+    def _on_preview_ok(self, plans: list[FilePlan], failed: list[FailedFile]) -> None:
+        sender = self.sender()
+        request = self._preview_request
+        if request is None or not self._task.accepts(sender):
+            return
+        if not self._accept_business_result() or request != self._preview_input():
+            self._task.report_result(sender, "输入或选项已变更，未使用本次预览。", success=False)
+            if not self._task.closing and self._business_generation == self._import_generation:
+                self.ui.lbl_status.setText("输入或选项已变更，请重新预览。")
+            return
+        usable = sum(plan.order is not None for plan in plans)
+        summary = f"预览：{usable}/{len(request.files)} 个 PDF 可排序，未写文件。"
+        self._task.report_result(
+            sender, summary, success=usable > 0, partial=usable < len(request.files)
+        )
+        if self._task.closing:
+            return
+        rows: list[tuple[list[str], QColor | None]] = []
+        for plan in plans:
+            for page in plan.pages:
+                new_pos = str(page.new_index + 1) if page.new_index >= 0 else "-"
+                status = plan.note or ("已匹配" if page.matched else "未匹配")
+                rows.append(
+                    ([plan.file, str(page.page + 1), new_pos, page.key or "—", status], None)
+                )
+            if not plan.pages and plan.note:
+                rows.append(([plan.file, "", "", "", plan.note], _FAIL_COLOR))
+        rows.extend(([item.file, "", "", "", f"失败:{item.error}"], _FAIL_COLOR) for item in failed)
+        table_model(self.ui.table).replace_rows(rows)
+        self._preview_displayed = True
+        if not failed and usable == len(plans) == len(request.files):
+            # 无失败时 plan_pages 与输入同序；用完整路径区分同名文件。
+            self._approved_preview = _ApprovedPreview(
+                request, dict(zip(request.files, plans, strict=True))
+            )
+        self.ui.lbl_status.setText(summary)
+
+    def _on_preview_failed(self, message: str) -> None:
+        self._task.report_result(self.sender(), message, success=False)
+        if self._accept_business_result() and not self._task.closing:
+            self.ui.lbl_status.setText(f"预览失败：{message}")
+
     # --- 排序 ---
 
     def _resolve_outdir(self) -> Path:
@@ -146,38 +308,62 @@ class PdfSortTab(QWidget, FileImportMixin):
             return self._files[0].parent
         return Path(".")
 
-    def _sort(self) -> None:
+    def _validate_options(self) -> bool:
         if not self._files:
             QMessageBox.warning(self, "提示", "请先添加 PDF 文件")
-            return
+            return False
         pattern = self.ui.edit_pattern.text().strip()
         if not pattern:
             QMessageBox.warning(self, "提示", "请先填写匹配格式(正则表达式)")
-            return
+            return False
         try:
             compile_pattern(pattern)
         except ValueError as e:
             QMessageBox.warning(self, "匹配格式无效", str(e))
+            return False
+        return True
+
+    def _sort(self) -> None:
+        # 排队的 finished 尚未消费时同样不能开下一轮。
+        if not self.isEnabled() or self._task.busy or not self._validate_options():
             return
-        # 避免重复启动(重复点击不泄漏多个 worker):任务未释放或延迟关闭中一律拒绝,
-        # 不以 isRunning() 为准——排队的 finished 尚未消费时同样不能开下一轮
-        if self._task.busy:
-            return
+        if self._requires_preview:
+            if self._approved_preview is None:
+                self.ui.lbl_status.setText("请先预览并确认所有输入均有可匹配的排序文字。")
+                return
+            if self._approved_preview.inputs != self._preview_input():
+                self._preview_input_changed()
+                self.ui.lbl_status.setText("输入文件已变更，请重新预览。")
+                return
         outdir = self._resolve_outdir()
         # 单文件:输出文件;多文件:输出目录(命名策略由 service 决定)
         if len(self._files) == 1:
             output: Path | None = outdir / f"{self._files[0].stem}{SORTED_MARKER}.pdf"
         else:
             output = outdir
-        worker = PdfSortWorker(self._svc, list(self._files), output, self._options(), parent=self)
+        if self._requires_preview and self._approved_preview is not None:
+            worker = PdfSortWorker(
+                self._svc,
+                list(self._files),
+                output,
+                self._options(),
+                parent=self,
+                expected_versions=self._approved_preview.inputs.known_versions(),
+                approved_plans=self._approved_preview.plans,
+            )
+        else:
+            worker = PdfSortWorker(
+                self._svc, list(self._files), output, self._options(), parent=self
+            )
         worker.progress.connect(self._on_progress)
         worker.finished_ok.connect(self._on_sort_ok)
         worker.failed.connect(self._on_sort_failed)
         worker.warning.connect(self._on_history_warning)
         worker.finished.connect(self._on_worker_finished)
         self._business_generation = self._import_generation
+        self._preview_input_changed()  # 消费预览；交接输入再次执行前需重新预览。
         self._task.track(worker, "排序 PDF")
-        self.ui.btn_sort.setEnabled(False)
+        self._sync_sort_actions()
         self.ui.lbl_status.setText("排序中…")
         worker.start()
 
@@ -259,8 +445,8 @@ class PdfSortTab(QWidget, FileImportMixin):
         """结果不释放线程;只消费当前 worker 的真实 finished,恢复按钮/续接关闭。"""
         if not self._task.finish(self.sender()):
             return
-        self.ui.btn_sort.setEnabled(True)
-
+        self._preview_request = None
+        self._sync_sort_actions()
         self._resume_import()
 
     def closeEvent(self, event: QCloseEvent) -> None:
