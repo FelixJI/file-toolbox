@@ -556,16 +556,23 @@ def plan_export(
             continue
         targeted.append((replace(base, category=category, reason_code=code, reason=note), target))
     collisions = Counter(_key(target) for _, target in targeted)
+    # 同一批次不能同时把一个路径当成文件和父目录。按路径组件匹配，避免误判同名前缀。
+    blocked = {key for key, count in collisions.items() if count > 1}
+    for key in collisions:
+        check_cancel(cancel_check)
+        for parent in Path(key).parents:
+            if str(parent) in collisions:
+                blocked.update((key, str(parent)))
     for candidate, target in targeted:
         check_cancel(cancel_check)
         source = candidate.source
-        if collisions[_key(target)] > 1:
+        if _key(target) in blocked:
             finalized[source] = replace(
                 candidate,
                 status="conflict",
                 target=target,
                 reason_code="target_collision",
-                reason=f"{candidate.reason}；多个来源映射到同一目标路径（按系统大小写规则），请手调分类分开或仅选一份",
+                reason=f"{candidate.reason}；目标重名或文件与目录冲突，请调整分类或仅选一份",
             )
             continue
         state, target_hash, detail = _inspect_item(

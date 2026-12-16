@@ -202,7 +202,7 @@ class DocumentBatchTab(QWidget):
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        inputs = QGroupBox("输入与导出位置")
+        self._inputs = inputs = QGroupBox("输入与导出位置")
         grid = QGridLayout(inputs)
         grid.setColumnStretch(1, 1)
         grid.addWidget(QLabel("来源根（ID=目录，可多个）"), 0, 0)
@@ -320,6 +320,7 @@ class DocumentBatchTab(QWidget):
         group_grid.addWidget(self.btn_category, 3, 4)
         group_grid.addWidget(self.btn_clear_category, 3, 5)
         group_grid.setColumnStretch(3, 1)
+        self._decision_controls = groups
         root.addWidget(groups)
 
         splitter = QSplitter(Qt.Orientation.Vertical)
@@ -421,7 +422,9 @@ class DocumentBatchTab(QWidget):
             and decisions is not None
             and decisions != draft_decisions(review.report)
         )
-        if self._task.busy or not dirty:
+        if self._task.busy:
+            return False
+        if not dirty:
             return True
         answer = QMessageBox.question(
             self,
@@ -603,6 +606,8 @@ class DocumentBatchTab(QWidget):
 
     def _sync_actions(self) -> None:
         idle = not self._task.busy
+        self._inputs.setEnabled(idle)
+        self._decision_controls.setEnabled(idle)
         reviewed = idle and self._review is not None and self._decisions is not None
         current = reviewed and self._plan is not None and self._plan[0] == self._revision
         self.btn_scan.setEnabled(idle)

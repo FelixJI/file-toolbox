@@ -366,10 +366,10 @@ def test_link_inside_publish_refused(batch: SimpleNamespace, tmp_path: Path) -> 
     link.rmdir() if os.name == "nt" else link.unlink()
 
 
-@pytest.mark.parametrize("variant", ["同名.txt", "同名.TXT"])
+@pytest.mark.parametrize("variant", ["同名.txt", "同名.TXT", "同名.txt/子目录/材料.txt"])
 def test_multi_root_same_target_never_writes(batch: SimpleNamespace, variant: str) -> None:
     """多根同路径（含仅大小写不同）映射到同一目标：计划即冲突，执行一个都不写。"""
-    if variant != "同名.txt" and os.name != "nt":
+    if variant == "同名.TXT" and os.name != "nt":
         pytest.skip("仅 Windows 文件名大小写不敏感")
     r1, r2 = batch.src.parent / "r1", batch.src.parent / "r2"
     _write(r1, {"同名.txt": TEXT})

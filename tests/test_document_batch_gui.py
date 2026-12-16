@@ -104,8 +104,13 @@ def test_scan_preview_export_run_through_real_worker(app, tmp_path, monkeypatch,
     tab.table.selectRow(_row_of(tab, "独立.txt"))
     tab.btn_reviewed.click()
 
+    decisions = tab._decisions
     tab.btn_preview.click()
+    locked = not tab.edt_root.isEnabled() and not tab.btn_rules.isEnabled()
+    tab._append_root(f"other={tmp_path}")
     _settle(app, tab)
+    assert locked and tab.edt_root.isEnabled() and tab.btn_rules.isEnabled()
+    assert tab.lst_roots.count() == 1 and tab._decisions == decisions
     assert tab._plan is not None and tab.btn_export.isEnabled()
     assert {item.status for item in tab._plan[1].items} == {"publish", "skip"}
     assert snapshots[-1].outcome is TaskOutcome.SUCCEEDED and snapshots[-1].finished
