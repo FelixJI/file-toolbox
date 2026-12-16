@@ -408,7 +408,7 @@ def _scenario_pages(ctx: _SelftestContext) -> ScenarioOutcome:
     unfilled = [spec.tool_id for spec in window._specs if getattr(window, spec.attr, None) is None]
     if unfilled:
         return _fail("pages", f"页面未构造: {unfilled}")
-    return _pass("pages", artifacts={"tabs": window._stack.count()})
+    return _pass("pages", artifacts={"tabs": len(window._page_containers)})
 
 
 def _scenario_rename(ctx: _SelftestContext) -> ScenarioOutcome:
@@ -695,6 +695,9 @@ def _scenario_replace_pure(ctx: _SelftestContext) -> ScenarioOutcome:
 
 def _scenario_update_mutex(ctx: _SelftestContext) -> ScenarioOutcome:
     """fake 更新互斥:真实检查→横幅→关于页更新面板→下载期间业务锁定→取消→解锁。"""
+    from file_toolbox.gui.dialogs.rename_tab import FileRenamerDialog
+
+    rename_tab = _switch_to_tab(ctx, "rename", FileRenamerDialog)
     window = ctx.window
     coordinator = ctx.coordinator
     coordinator.check_result = UpdateCheckResult(
@@ -732,9 +735,6 @@ def _scenario_update_mutex(ctx: _SelftestContext) -> ScenarioOutcome:
         return _fail("update_mutex", "下载按钮不可用")
     update_tab.btn_download_update.click()  # 真实按钮，确认框自动 Apply
     _wait_until(ctx.app, lambda: coordinator.download_calls == 1, _WAIT_FAST_S)
-    rename_tab = getattr(window, "_rename_tab", None)
-    if rename_tab is None:
-        return _fail("update_mutex", "rename 页未构造,无法验证业务锁")
     if rename_tab.isEnabled():
         return _fail("update_mutex", "下载期间业务页未锁定")
     if not update_tab.isEnabled():

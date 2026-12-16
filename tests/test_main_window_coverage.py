@@ -103,10 +103,12 @@ def test_navigation_history_mapping(win):
     ]
 
 
-def test_only_first_tab_constructed_initially(win):
-    """首屏只创建重命名页，未访问的工具只显示在导航中，不创建占位页。"""
+def test_only_home_constructed_initially(win):
+    """首屏仅有独立首页；未访问的工具不创建业务页或占位页。"""
 
-    assert isinstance(win._rename_tab, FileRenamerDialog)
+    assert win._stack.currentWidget() is win._home
+    assert win._navigation._home.isChecked() and not win.btn_history.isEnabled()
+    assert win._page_containers == {} and win._rename_tab is None
     assert win._replace_tab is None
     assert win._update_tab is None
     assert win._about_tab is None
@@ -146,6 +148,7 @@ def test_lazy_tab_materialized_on_switch(win):
 def test_close_event_skips_unconstructed_lazy_tabs(win, monkeypatch):
     """存在未构造懒 Tab 时关闭主窗口:跳过未实例化 Tab,不抛错。"""
 
+    assert win.navigate_to("rename")
     assert win._attendance_tab is None
     win.closeEvent(QCloseEvent())  # 不抛错即通过
     assert set(win._page_containers) == {"rename"}  # 关闭没有构造任何新页
@@ -288,7 +291,7 @@ def test_close_event_respects_attendance_pending_state(win, monkeypatch):
 
 
 def test_main_window_import_stays_light(tmp_path):
-    """启动导入契约:构造首屏后启动链不得拉入非首屏 Tab 及其重依赖。
+    """启动导入契约:构造首页后启动链不得拉入任何工具页及其重依赖。
 
     回归:dialogs 包 __init__ 曾顶层导入全部 8 个 Tab,首屏 Tab 构造会连带把
     pypdfium2+pypdf+chardet+cattrs(~440ms dev)全部带入启动链。子进程隔离
@@ -313,8 +316,7 @@ def test_main_window_import_stays_light(tmp_path):
         "leaked = {m for m in mods\n"
         "          if m.split('.')[0] in {'pypdfium2', 'pypdf', 'chardet', 'cattrs', 'attr', 'PIL'}}\n"
         "leaked |= {m for m in mods\n"
-        "           if m.startswith('file_toolbox.gui.dialogs.')\n"
-        "           and m != 'file_toolbox.gui.dialogs.rename_tab'}\n"
+        "           if m.startswith('file_toolbox.gui.dialogs.')}\n"
         "print(','.join(sorted(leaked)))\n"
     )
     proc = subprocess.run(
@@ -370,8 +372,9 @@ def test_tab_materialize_import_boundaries():
     assert proc.stdout.strip() == "", f"页面构造链被重依赖污染: {proc.stdout.strip()}"
 
 
-def test_rapid_tab_toggle_constructs_each_tab_once(app):
+def test_rapid_tab_toggle_constructs_each_tab_once(app, monkeypatch, tmp_path):
     """快速往返切换(A→B→A、连点):每页至多构造一次,页序与标签不变(AC5)。"""
+    monkeypatch.chdir(tmp_path)
     win = MainWindow(LatestCoordinator())
     items_before = dict(win._navigation._items)
 
@@ -387,7 +390,7 @@ def test_rapid_tab_toggle_constructs_each_tab_once(app):
     assert win.navigate_to("pdf")
     app.processEvents()
     assert win._pdf_tab is pdf_first
-    assert win._stack.count() == 4
+    assert win._stack.count() == 5  # 首页 + 四个已访问工具。
     assert win._navigation._items == items_before
     assert win._current_tool_id == "pdf"
 
@@ -653,6 +656,7 @@ def test_start_download_declined_does_not_dispatch(win, monkeypatch):
 
 
 def test_start_download_confirmed_dispatches_to_update_page(win, monkeypatch):
+    assert win.navigate_to("rename")
     _materialize_update_page(win)
     win._pending_update = UpdateCheckResult(UpdateCheckStatus.AVAILABLE, version="9.9.9")
     monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Apply)
@@ -807,6 +811,7 @@ def test_main_window_preserves_pending_schedule_worker(win, monkeypatch):
 
 @pytest.mark.parametrize("failures", [1, 2])
 def test_lazy_factory_failure_keeps_registration_and_allows_retry(win, monkeypatch, failures):
+    assert win.navigate_to("rename")
     calls = []
     prior = win._stack.currentWidget()
     original = mw_mod.create_tab
@@ -823,7 +828,7 @@ def test_lazy_factory_failure_keeps_registration_and_allows_retry(win, monkeypat
         assert not win.navigate_to("mkdir")
         assert "temporary tab failure" in win.statusBar().currentMessage()
         assert "mkdir" not in win._page_containers and win._mkdir_tab is None
-        assert win._stack.currentWidget() is prior and win._stack.count() == 1
+        assert win._stack.currentWidget() is prior and win._stack.count() == 2
         assert win._navigation._items["rename"].isSelected()
         assert not win._navigation._items["mkdir"].isSelected()
     assert win.navigate_to("mkdir")
@@ -835,6 +840,7 @@ def test_lazy_factory_failure_keeps_registration_and_allows_retry(win, monkeypat
 
 
 def test_failed_navigation_keeps_current_history_then_switches_on_retry(win, monkeypatch):
+    assert win.navigate_to("rename")
     original = mw_mod.create_tab
     opened = []
 
@@ -899,6 +905,7 @@ def test_tab_switch_preserves_update_message(win, monkeypatch, failed_tab_first,
 
 @pytest.mark.parametrize("update_state", ["uncertain", "cancelling", "applying"])
 def test_failed_tab_restores_preexisting_update_message(win, monkeypatch, update_state):
+    assert win.navigate_to("rename")
     request = UpdateRequest()
     win._download_request = request
     if update_state == "cancelling":
@@ -986,6 +993,7 @@ def test_fixture_history_opens_registered_tool(app, monkeypatch, tmp_path):
             return 0
 
     monkeypatch.setattr("file_toolbox.gui.dialogs.history_dialog.HistoryDialog", SpyDialog)
+    assert win.navigate_to("fixture_tool")
     assert win._current_tool_id == "fixture_tool"
     win._open_history_for_current_tab()
     assert opened == ["fixture_tool"]
@@ -1006,7 +1014,9 @@ def test_fixture_tab_locked_and_lazy_locked_by_registry(app, monkeypatch, tmp_pa
     assert win._fixture_tab.isEnabled() is True
 
     # 锁定期间懒构造 → 构造即禁用,系统页不受影响
+    win._home.restore.setChecked(False)
     win2 = MainWindow(LatestCoordinator(), specs=specs)
+    assert win2._fixture_tab is None
     win2._set_business_tabs_locked(True)
     assert win2.navigate_to("fixture_tool")
     assert win2._fixture_tab is not None and win2._fixture_tab.isEnabled() is False
@@ -1036,10 +1046,11 @@ def test_system_pages_relocated_still_wired_by_stable_id(app, monkeypatch, tmp_p
     specs = list(TOOL_SPECS)
     about = next(s for s in specs if s.tool_id == "about")
     specs.remove(about)
-    specs.insert(1, about)  # 关于页(内嵌更新面板)挪到首屏业务页(重命名)之后
+    specs.insert(1, about)  # 关于页(内嵌更新面板)挪到重命名登记之后
     win = MainWindow(LatestCoordinator(), specs=specs)
 
-    # 业务首屏仍是重命名；关于必须从底部与更新入口到达。
+    # 从业务页出发，验证底部与更新入口仍可到达关于页。
+    assert win.navigate_to("rename")
     assert win._current_tool_id == "rename"
     assert isinstance(win._rename_tab, FileRenamerDialog)
     assert "about" not in win._navigation._items

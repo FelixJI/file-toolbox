@@ -531,6 +531,7 @@ def test_close_timeout_writes_report_then_waits_real_finish(app, monkeypatch, tm
             released_at["t"] = time_module.monotonic()
 
     def controlled_scenario(ctx):
+        assert ctx.window.navigate_to("rename")
         tab = ctx.window._rename_tab
         worker = _DelayedWorker(tab)  # 挂在页面下:closeEvent 按运行中 worker 协作延迟
         worker.start()
@@ -587,6 +588,7 @@ def test_close_timeout_report_write_failure_keeps_waiting_and_fails(app, monkeyp
             released_at["t"] = time_module.monotonic()
 
     def controlled_scenario(ctx):
+        assert ctx.window.navigate_to("rename")
         tab = ctx.window._rename_tab
         worker = _DelayedWorker(tab)  # 挂在页面下:closeEvent 按运行中 worker 协作延迟
         worker.start()

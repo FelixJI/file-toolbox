@@ -647,6 +647,7 @@ def test_download_flow_locks_business_but_not_update_page(app, monkeypatch, tmp_
     monkeypatch.chdir(tmp_path)
     coordinator = GatedCoordinator(_available("8.0.0"))
     win = MainWindow(coordinator)
+    assert win.navigate_to("rename")
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Apply)
     win._update_worker.start()
     try:
