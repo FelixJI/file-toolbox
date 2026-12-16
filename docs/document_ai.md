@@ -26,7 +26,8 @@ settings.set(SETTINGS_KEY, config.to_dict())                          # 只含�
 | `allow_plain_http` | `http://` 需显式为 `True`；预览以 `plaintext_http=True` 标识明文风险 |
 
 `from_dict` 拒绝任何未知键（含疑似凭据的键）和类型不符的值；实际请求目标固定为 `endpoint + /chat/completions`，
-不使用环境代理，不跟随重定向，失败不改投其他服务、不二次发送。
+不使用环境代理，不跟随重定向，失败不改投其他服务、不二次发送。HTTPS 要求 TLS 1.2 或更高版本，
+并使用系统信任根校验证书和主机名。
 
 ## 分析范围与授权
 

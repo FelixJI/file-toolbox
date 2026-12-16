@@ -189,12 +189,14 @@ def exchange(
     """返回 (HTTP 状态码, 正文)；非 2xx 只返回状态码，不读取正文。"""
     parts = urlsplit(url)
     host = parts.hostname or ""
-    context = ssl.create_default_context() if parts.scheme == "https" else None
-    connection = (
-        HTTPSConnection(host, parts.port, timeout=timeout, context=context)
-        if context is not None
-        else HTTPConnection(host, parts.port, timeout=timeout)
-    )
+    context = None
+    connection: HTTPConnection
+    if parts.scheme == "https":
+        context = ssl.create_default_context()
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        connection = HTTPSConnection(host, parts.port, timeout=timeout, context=context)
+    else:
+        connection = HTTPConnection(host, parts.port, timeout=timeout)
     deadline = time.monotonic() + timeout
     watchdog = _Watchdog(cancel, deadline)
 
