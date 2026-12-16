@@ -45,8 +45,8 @@ def test_python_requirement_matches_pyproject():
 def test_app_description_covers_all_capabilities():
     """简介必须覆盖 GUI 全部业务能力:能力增删时漂移可被检测(#129 AC5/#138 AC6)。
 
-    业务页清单、主窗口标签栏与简介均由统一工具登记派生,不硬编码总数;
-    三者交叉验证:标签栏与登记一一对应,简介覆盖每个业务页能力。
+    业务页清单、主窗口侧栏与简介均由统一工具登记派生，不硬编码总数；
+    三者交叉验证：业务导航与登记一一对应，简介覆盖每个业务页能力。
     """
     pytest.importorskip("PySide6.QtWidgets")
     from PySide6.QtWidgets import QApplication
@@ -57,10 +57,11 @@ def test_app_description_covers_all_capabilities():
     QApplication.instance() or QApplication([])
     win = MainWindow(_LatestCoordinator())
 
-    # 主窗口标签栏与登记一一对应(顺序即登记顺序)
-    labels = [win._tabs.tabText(i) for i in range(win._tabs.count())]
-    assert labels == [spec.label for spec in TOOL_SPECS]
-    business_labels = [spec.label for spec in TOOL_SPECS if spec.category is ToolCategory.BUSINESS]
+    registered = {s.tool_id: s.label for s in TOOL_SPECS if s.category is ToolCategory.BUSINESS}
+    visible = {tool_id: item.text(0) for tool_id, item in win._navigation._items.items()}
+    assert visible == registered
+    assert win._navigation._about.accessibleName() == "关于与更新"
+    business_labels = list(registered.values())
     assert business_labels  # 登记为唯一事实源,不以固定数量代替一致性校验
     description = metadata.APP_DESCRIPTION.replace(" ", "")
     for label in business_labels:

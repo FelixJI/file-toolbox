@@ -1,20 +1,25 @@
-"""File Toolbox 主窗口：QMainWindow + 10 个业务 Tab + 关于系统页(内嵌更新面板)。"""
+"""File Toolbox 主窗口：侧栏导航、惰性页面工作区和应用生命周期。"""
 
 from __future__ import annotations
 
 import logging
 import time
 from collections.abc import Callable, Sequence
-from functools import partial
 from typing import TYPE_CHECKING, cast
 
-from PySide6.QtCore import QByteArray, QMetaObject, QRect, Qt, QThread, QTimer
-from PySide6.QtGui import QCloseEvent, QGuiApplication
+from PySide6.QtCore import QByteArray, QEvent, QMetaObject, QObject, QRect, Qt, QThread, QTimer
+from PySide6.QtGui import QCloseEvent, QGuiApplication, QKeyEvent, QKeySequence, QResizeEvent
 from PySide6.QtWidgets import (
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
     QMainWindow,
     QMessageBox,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
     QStatusBar,
-    QTabWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -33,6 +38,8 @@ from file_toolbox.common.tool_registry import (
 )
 from file_toolbox.gui.freeze_watchdog import FreezeWatchdog
 from file_toolbox.gui.tab_factory import create_tab
+from file_toolbox.gui.task_lifecycle import TaskLifecycle
+from file_toolbox.gui.tool_navigation import ToolNavigation
 from file_toolbox.gui.updater_widget import UpdateBanner, UpdateWorker
 from file_toolbox.updater import create_update_coordinator
 from file_toolbox.updater.coordinator import UpdateCoordinator, UpdateRequest
@@ -68,16 +75,18 @@ _logger = logging.getLogger(__name__)
 _GEOMETRY_KEY = "window/geometry"
 
 
-def _construct_tab(factory: Callable[[], QWidget], name: str) -> QWidget:
-    """构造一个功能 Tab 并记录耗时(偶发启动卡顿时定位到具体 Tab)。"""
+def _construct_page(spec: ToolSpec) -> QWidget:
+    """维持首切构造耗时日志；重依赖仍由页面按需导入。"""
     t0 = time.perf_counter()
-    tab = factory()
-    _logger.debug("Tab 构造完成 tab=%s 耗时=%.0fms", name, (time.perf_counter() - t0) * 1000)
-    return tab
+    page = create_tab(spec)
+    _logger.debug(
+        "页面构造完成 tool=%s 耗时=%.0fms", spec.tool_id, (time.perf_counter() - t0) * 1000
+    )
+    return page
 
 
 class MainWindow(QMainWindow):
-    """工具箱主窗口，10 个业务 Tab + 关于系统页(内嵌更新面板)。"""
+    """按 tool_id 管理页面；导航控件只负责呈现与发出请求。"""
 
     def __init__(
         self,
@@ -88,37 +97,12 @@ class MainWindow(QMainWindow):
         """coordinator 可注入测试替身;specs 可注入 fixture 登记(测试缝隙)。"""
         super().__init__()
         self.setWindowTitle("File Toolbox")
-        self._restore_window_geometry()
-        # 统一工具登记:页面顺序/名称/历史/分类的唯一来源;系统页按稳定 ID 定位,
-        # 不再依赖固定标签序号(插入/重排工具无需修改主窗口)。
-        self._specs: tuple[ToolSpec, ...] = tuple(TOOL_SPECS if specs is None else specs)
-        self._spec_by_index: dict[int, ToolSpec] = dict(enumerate(self._specs))
-        # 更新面板内嵌关于页:横幅/导航的落点是关于页位置(按稳定 ID 解析)
-        about_index = next(
-            (i for i, spec in enumerate(self._specs) if spec.tool_id == ABOUT_TOOL_ID), -1
-        )
-        self._update_entry_index = about_index
-
+        self._specs = tuple(TOOL_SPECS if specs is None else specs)
+        self._spec_by_id = {spec.tool_id: spec for spec in self._specs}
+        self._page_containers: dict[str, QWidget] = {}
+        self._current_tool_id: str | None = None
+        self._navigating = False
         self._history = JsonHistoryStore()
-
-        central = QWidget()
-        layout = QVBoxLayout(central)
-        # 主区域不留外边距/间距,标签栏直接贴顶,上方不再出现空白带
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-
-        # 10 个业务 Tab + 关于(内嵌更新面板):Tab 类与重依赖(pypdfium2/pypdf/
-        # chardet/cattrs)均懒导入,首次构造某 Tab 时才 import;首屏只构造重命名 Tab。
-        # 打包形态下真实平台主窗口构造可达 ~1.7s,大头是首个控件初始化链
-        # 之后的各 Tab 陆续构造;懒掉非首屏 Tab 让首帧只付首 Tab 的成本。
-        tabs = QTabWidget()
-        self._tabs = tabs
-        # 历史按钮挂在标签栏右上角(与标签同行):不再为它单列一行,
-        # 消除标签栏上方整条空白带。
-        self.btn_history = QToolButton()
-        self.btn_history.setText("历史")
-        self.btn_history.clicked.connect(self._open_history_for_current_tab)
-        tabs.setCornerWidget(self.btn_history, Qt.Corner.TopRightCorner)
         self._tab_error_message: str | None = None
         self._status_before_tab_error = ""
         self._rename_tab: FileRenamerDialog | None = None
@@ -138,26 +122,15 @@ class MainWindow(QMainWindow):
         # 已知属性保留上方静态类型声明。
         for spec in self._specs:
             setattr(self, spec.attr, None)
-        # 懒构造登记:index -> (标签文本, Tab 工厂, 属性名);占位页被真实 Tab 原位替换。
-        # 工厂由统一工具登记的模块/类名经 tab_factory 懒导入生成,主窗口不再为
-        # 每个工具手写工厂。含首屏(重命名):由 __init__ 末尾的 _on_tab_changed 统一触发。
-        self._lazy_specs: dict[int, tuple[str, Callable[[], QWidget], str]] = {
-            index: (spec.label, partial(create_tab, spec), spec.attr)
-            for index, spec in enumerate(self._specs)
-        }
-        self._tab_attrs = tuple(spec.attr for spec in self._specs)
         self._closing_workers: set[QThread] = set()
+        self._cleaned_pages: set[QWidget] = set()
         self._restart_pending = False
         self._close_requested = False
-        for spec in self._specs:
-            tabs.addTab(QWidget(), spec.label)
-        # 各 Tab 对应的历史工具名(来自登记的 history_key);系统页无历史 → None(按钮禁用)
-        self._tab_tools: list[str | None] = [spec.history_key for spec in self._specs]
-        tabs.currentChanged.connect(self._on_tab_changed)
-        layout.addWidget(tabs, stretch=1)
-
-        central.setLayout(layout)
-        self.setCentralWidget(central)
+        self._close_retry_scheduled = False
+        self._close_finished = False
+        self._build_workspace()
+        self._restore_window_geometry()
+        self._navigation.adapt_to_width(self.width())
         self.setStatusBar(QStatusBar())
         self.statusBar().showMessage("就绪")
 
@@ -189,7 +162,11 @@ class MainWindow(QMainWindow):
         self._update_banner.clicked.connect(self._open_update_page)
         self._pending_update: UpdateCheckResult | None = None
         self._last_check: UpdateCheckResult | None = None
+        self._check_in_flight = False
+        self._check_revision = 0
         self._download_request: UpdateRequest | None = None
+        self._finished_download: UpdateRequest | None = None
+        self._cancelling_download: UpdateRequest | None = None
         self._last_progress: int = 0
         self._startup_outcome = ""
         self._business_tabs_locked = False
@@ -206,94 +183,196 @@ class MainWindow(QMainWindow):
         # 上次 apply 的跨启动对账(成功/未完成的准确结果,见 #128 AC5)。
         self._report_update_outcome()
 
-        # 历史按钮初始状态跟随当前(首个)标签页
-        self._on_tab_changed(self._tabs.currentIndex())
+        # 首屏仍只构造一页；登记顺序决定默认业务页，侧栏显示顺序独立。
+        default = next((s for s in self._specs if s.category is ToolCategory.BUSINESS), None)
+        if default is None and self._specs:
+            default = self._specs[0]
+        if default is not None:
+            self.navigate_to(default.tool_id)
 
-    def _ensure_tab(self, index: int) -> None:
-        """懒构造:用真实 Tab 原位替换占位页(标签与位置不变)。
+    def _build_workspace(self) -> None:
+        central = QWidget()
+        layout = QHBoxLayout(central)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self._navigation = ToolNavigation(self._specs)
+        self._navigation.tool_requested.connect(self._navigate_from_sidebar)
+        layout.addWidget(self._navigation)
 
-        blockSignals 防止 removeTab/insertTab 期间 currentChanged 跳到别的
-        占位页触发连锁构造;结束后恢复原 currentIndex(即被构造的 Tab)。
-        业务锁/系统页接线按登记分类与稳定 ID 判定,不枚举具体工具属性名。
-        """
+        workspace = QWidget()
+        body = QVBoxLayout(workspace)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
 
-        lazy = self._lazy_specs.get(index)
-        tool_spec = self._spec_by_index.get(index)
-        if lazy is None or tool_spec is None:
-            return
-        label, factory, attr = lazy
-        del self._lazy_specs[index]
+        header = QFrame()
+        header.setObjectName("workspaceHeader")
+        header.setStyleSheet(
+            "QFrame#workspaceHeader { border-bottom: 1px solid palette(midlight); }"
+        )
+        header_row = QHBoxLayout(header)
+        header_row.setContentsMargins(14, 8, 12, 8)
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        self._page_title = QLabel("工作区")
+        self._page_title.setTextFormat(Qt.TextFormat.PlainText)
+        font = self._page_title.font()
+        font.setPointSize(14)
+        font.setBold(True)
+        self._page_title.setFont(font)
+        titles.addWidget(self._page_title)
+        self._page_description = QLabel()
+        self._page_description.setTextFormat(Qt.TextFormat.PlainText)
+        self._page_description.setWordWrap(True)
+        self._page_description.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        titles.addWidget(self._page_description)
+        header_row.addLayout(titles, stretch=1)
+        self.btn_history = QToolButton()
+        self.btn_history.setText("历史")
+        self.btn_history.setMinimumSize(66, 32)
+        self.btn_history.setToolTip("查看当前工具的操作历史")
+        self.btn_history.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.btn_history.setEnabled(False)
+        self.btn_history.clicked.connect(self._open_history_for_current_tab)
+        header_row.addWidget(self.btn_history)
+        body.addWidget(header)
+
+        self._stack = QStackedWidget()
+        self._stack.setAccessibleName("工具工作区")
+        body.addWidget(self._stack, stretch=1)
+        layout.addWidget(workspace, stretch=1)
+        self.setCentralWidget(central)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._navigation.adapt_to_width(event.size().width())
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        # 旧有业务视图是 QDialog；嵌入后 Esc 不应调用 QDialog.reject() 隐藏页面。
+        # 只安装到这些页面本身，真正的弹窗和子控件优先处理自己的 Esc。
+        if (
+            isinstance(watched, QDialog)
+            and not watched.isWindow()
+            and event.type() == QEvent.Type.KeyPress
+            and isinstance(event, QKeyEvent)
+            and event.matches(QKeySequence.StandardKey.Cancel)
+        ):
+            event.accept()
+            return True
+        return super().eventFilter(watched, event)
+
+    def _ensure_page(self, tool_id: str) -> QWidget:
+        """只构造未打开的页面；构造、接线并入栈成功后才提交缓存。"""
+        if (container := self._page_containers.get(tool_id)) is not None:
+            return container
+        spec = self._spec_by_id[tool_id]
+        page = _construct_page(spec)
+        container = page  # 关于页本身已有滚动区。
         try:
-            tab = _construct_tab(factory, label)
-        except BaseException:
-            # 构造期间移出登记避免重入;失败必须恢复,让下次切换可以重试。
-            self._lazy_specs[index] = lazy
+            panel = None
+            if spec.tool_id == ABOUT_TOOL_ID:
+                panel = self._connect_update_panel(cast("AboutTab", page))
+            if spec.category is ToolCategory.BUSINESS:
+                # 下载期间仍允许浏览；首次打开的页面也不能启动业务写入。
+                page.setEnabled(not self._business_tabs_locked)
+                # 小屏不由最大页面的最小尺寸撑开；内容超出时仍可滚动及键盘到达。
+                scroll = QScrollArea()
+                scroll.setFrameShape(QFrame.Shape.NoFrame)
+                scroll.setWidgetResizable(True)
+                container = scroll
+                scroll.setWidget(page)
+                if isinstance(page, QDialog):
+                    page.installEventFilter(self)
+            if self._stack.addWidget(container) < 0:
+                raise RuntimeError("无法将页面加入工作区")
+        except Exception:
+            if self._stack.indexOf(container) >= 0:
+                self._stack.removeWidget(container)
+            if container is not page and page.parent() is None:
+                page.deleteLater()
+            container.deleteLater()
             raise
-        setattr(self, attr, tab)
-        if tool_spec.category is ToolCategory.BUSINESS and self._business_tabs_locked:
-            # 下载期间允许切页查看,但懒构造的业务页必须按锁状态禁用,
-            # 不能在下载中开始新的业务写入(#129 AC4)。
-            tab.setEnabled(False)
-        current = self._tabs.currentIndex()
-        self._tabs.blockSignals(True)
-        self._tabs.removeTab(index)
-        self._tabs.insertTab(index, tab, label)
-        self._tabs.setCurrentIndex(current)
-        self._tabs.blockSignals(False)
-        if tool_spec.tool_id == ABOUT_TOOL_ID:
-            # 关于页承载完整更新面板:面板请求信号接主窗口既有更新链;
-            # 页面可能晚于状态创建,构造后回放启动对账、最近检查与进行中的下载。
-            about_tab = cast("AboutTab", tab)
-            panel = about_tab.update_panel
+        self._page_containers[tool_id] = container
+        setattr(self, spec.attr, page)
+        if panel is not None:
             self._update_tab = panel
-            panel.check_requested.connect(self._on_check_requested)
-            panel.download_requested.connect(self._start_download)
-            panel.cancel_requested.connect(self._on_download_cancel)
-            if self._business_tabs_locked:
-                about_tab.setEnabled(True)
-            # 页面可能晚于状态创建:回放启动对账、最近检查与进行中的下载
-            panel.set_startup_outcome(self._startup_outcome)
-            if self._last_check is not None:
-                panel.display_check_result(self._last_check)
-            request = self._download_request
-            if request is not None:
-                version = self._pending_update.version if self._pending_update else ""
-                panel.begin_download(version)
-                panel.set_download_progress(self._last_progress)
-                if request.applying:
-                    panel.enter_apply_phase()
+        return container
 
-    def _materialize_all_tabs(self) -> None:
-        """立即构造全部懒 Tab(测试与预热场景使用)。"""
+    def _connect_update_panel(self, about: AboutTab) -> UpdateTab:
+        # 关于页可能晚于更新状态创建：补放检查、下载进度和启动对账。
+        panel = about.update_panel
+        panel.set_startup_outcome(self._startup_outcome)
+        if self._check_in_flight:
+            panel.set_checking()
+        elif self._last_check is not None:
+            panel.display_check_result(self._last_check)
+        request = self._download_request
+        if request is not None:
+            version = self._pending_update.version if self._pending_update else ""
+            panel.begin_download(version)
+            panel.set_download_progress(self._last_progress)
+            if request.applying:
+                panel.enter_apply_phase()
+        panel.check_requested.connect(self._on_check_requested)
+        panel.download_requested.connect(self._start_download)
+        panel.cancel_requested.connect(self._on_download_cancel)
+        return panel
 
-        for index in sorted(self._lazy_specs):
-            self._ensure_tab(index)
+    def _navigate_from_sidebar(self, tool_id: str) -> None:
+        if self.navigate_to(tool_id):
+            self._navigation.dismiss_on_narrow()
 
-    def _on_tab_changed(self, index: int) -> None:
-        """标签页切换:先补建懒 Tab,再更新历史按钮可用状态(关于页无历史 → 禁用)。"""
-
+    def navigate_to(self, tool_id: str) -> bool:
+        """按 ID 请求打开工具；失败时继续显示原页面和原历史目标，可原地重试。"""
+        spec = self._spec_by_id.get(tool_id)
+        if spec is None or self._close_requested or self._navigating:
+            return False
+        self._navigating = True
         try:
-            self._ensure_tab(index)
+            container = self._ensure_page(tool_id)
         except Exception as error:
-            _logger.exception("Tab 构造失败 index=%d", index)
+            _logger.exception("页面加载失败 tool=%s", tool_id)
             if self.statusBar().currentMessage() != self._tab_error_message:
                 self._status_before_tab_error = self.statusBar().currentMessage()
-            self._tab_error_message = f"页面加载失败，切换后可重试: {error}"
+            self._tab_error_message = f"无法打开“{spec.label}”，请再次选择重试：{error}"
             self.statusBar().showMessage(self._tab_error_message)
-            self.btn_history.setEnabled(False)
-            return
-        if self.statusBar().currentMessage() == self._tab_error_message:
-            self.statusBar().showMessage(self._status_before_tab_error)
-        self._tab_error_message = None
-        tool = self._tab_tools[index] if 0 <= index < len(self._tab_tools) else None
-        self.btn_history.setEnabled(
-            tool is not None and self._download_request is None and not self._close_requested
-        )
+            return False
+        else:
+            if self._close_requested:
+                return False
+            self._current_tool_id = tool_id
+            self._stack.setCurrentWidget(container)
+            self._navigation.select_tool(tool_id)
+            self._page_title.setText(spec.label)
+            self._page_description.setText(spec.description)
+            self._page_description.setVisible(bool(spec.description))
+            self._sync_history_button()
+            if self.statusBar().currentMessage() == self._tab_error_message:
+                self.statusBar().showMessage(self._status_before_tab_error)
+            self._tab_error_message = None
+            return True
+        finally:
+            self._navigating = False
+            if self._close_requested:
+                self._schedule_close_retry()
+
+    def _history_key(self) -> str | None:
+        if (
+            self._business_tabs_locked
+            or self._download_request is not None
+            or self._close_requested
+        ):
+            return None
+        spec = self._spec_by_id.get(self._current_tool_id or "")
+        return spec.history_key if spec is not None else None
+
+    def _sync_history_button(self) -> None:
+        self.btn_history.setEnabled(self._history_key() is not None)
 
     def _open_history_for_current_tab(self) -> None:
-        """点击历史按钮:直接打开当前标签页对应的历史(无需二次选择)。"""
-        index = self._tabs.currentIndex()
-        tool = self._tab_tools[index] if 0 <= index < len(self._tab_tools) else None
+        """直接打开当前工具的历史；更新、关闭与系统页都没有可用入口。"""
+        tool = self._history_key()
         if tool is None:
             return
         from file_toolbox.gui.dialogs.history_dialog import HistoryDialog
@@ -303,16 +382,38 @@ class MainWindow(QMainWindow):
 
     # --- 自更新槽方法 ---
 
-    def _trigger_check(self) -> None:
-        """向 worker 线程投递检查请求(跨线程 QueuedConnection)。"""
-        if not self._update_worker.isRunning():
-            return
-        QMetaObject.invokeMethod(
-            self._update_worker, "do_check", Qt.ConnectionType.QueuedConnection
+    def _can_check_updates(self) -> bool:
+        return (
+            not self._close_requested
+            and not self._business_tabs_locked
+            and self._download_request is None
         )
+
+    def _trigger_check(self) -> None:
+        """自动与手动检查共用一个在途请求；检查可能替换 worker 的下载候选。"""
+        if (
+            self._check_in_flight
+            or not self._can_check_updates()
+            or not self._update_worker.isRunning()
+        ):
+            return
+        self._check_in_flight = True
+        self._check_revision += 1
+        self._pending_update = None
+        self._update_banner.hide()
+        if self._update_tab is not None:
+            self._update_tab.set_checking()
+        if not QMetaObject.invokeMethod(
+            self._update_worker, "do_check", Qt.ConnectionType.QueuedConnection
+        ):
+            self._on_update_checked(
+                UpdateCheckResult(UpdateCheckStatus.FAILED, message="无法启动更新检查，请重试。")
+            )
 
     def _on_check_requested(self) -> None:
         """更新面板请求检查更新:确保 worker 运行并投递 do_check。"""
+        if self._check_in_flight or not self._can_check_updates():
+            return
         if not self._update_worker.isRunning():
             # 非便携形态(pip/dev):按需启动 worker(自动检查不会启)
             self._update_worker.start()
@@ -329,8 +430,12 @@ class MainWindow(QMainWindow):
 
         非 AVAILABLE 结果必须清掉旧候选并隐藏横幅:过期 banner 不能继续触发
         旧更新(coordinator 每轮检查已重置绑定候选)。关于页已构造时实时回放,
-        未构造时由 _ensure_tab 用 _last_check 补放。
+        未构造时由关于页接线逻辑用 _last_check 补放。下载锁定后不再接收
+        已排队的旧检查结果，不能覆盖下载、取消、应用或不确定状态。
         """
+        self._check_in_flight = False
+        if not self._can_check_updates():
+            return
         self._last_check = result
         if result.status is UpdateCheckStatus.AVAILABLE:
             self._pending_update = result
@@ -348,27 +453,26 @@ class MainWindow(QMainWindow):
         不依赖固定标签序号。切换(或本就在关于页)后把更新面板滚入可视
         区域:页面停留在下方时也能立刻看到检查/下载入口。
         """
-        if self._update_entry_index >= 0:
-            self._tabs.setCurrentIndex(self._update_entry_index)
-        about = self._about_tab
-        if about is not None:
-            about.ensure_update_visible()
+        if self.navigate_to(ABOUT_TOOL_ID) and self._about_tab is not None:
+            self._about_tab.ensure_update_visible()
 
     def _start_download(self) -> None:
         """更新面板"下载并更新" → 确认后锁业务页并向 worker 投递下载请求。
 
         进度、校验提示与取消都承载在关于页更新面板内(#129),不再弹独立进度对话框。
         """
+        update = self._pending_update
         if (
-            self._pending_update is None
-            or self._download_request is not None
-            or self._close_requested
+            update is None
+            or not update.version
+            or self._check_in_flight
+            or not self._can_check_updates()
         ):
             return
+        check_revision = self._check_revision
         if self._running_business_workers():
             QMessageBox.warning(self, "后台任务尚未结束", "请等待当前文件操作完成后再更新。")
             return
-        update = self._pending_update
         prompt = f"将下载并应用 v{update.version}，应用会在准备完成后退出并重启。是否继续？"
         if (
             QMessageBox.question(
@@ -380,8 +484,13 @@ class MainWindow(QMainWindow):
             != QMessageBox.StandardButton.Apply
         ):
             return
-        # 确认对话框有嵌套事件循环,返回后再次核对;不能在 SDK 接管后才等待业务。
-        if self._close_requested:
+        # 确认对话框有嵌套事件循环。若期间重新检查，即使显示版本相同，也需要重新确认。
+        if (
+            not self._can_check_updates()
+            or self._check_in_flight
+            or self._check_revision != check_revision
+            or self._pending_update is not update
+        ):
             return
         if self._running_business_workers():
             QMessageBox.warning(self, "后台任务尚未结束", "请等待当前文件操作完成后再更新。")
@@ -391,7 +500,6 @@ class MainWindow(QMainWindow):
             # 下载只能从更新面板发起;防御懒构造态异常路径
             return
         self._set_business_tabs_locked(True)
-        self.btn_history.setEnabled(False)
         self._update_banner.hide()
         # 先落对账记录再请求下载:apply 提交后跨启动才能比对目标版本;取消/
         # 未进入 apply 的失败在 _on_update_applied 清除,apply 阶段的不确定结果
@@ -412,6 +520,7 @@ class MainWindow(QMainWindow):
         if request is None:
             return
         if self._update_worker.cancel_download(request):
+            self._cancelling_download = request
             self.statusBar().showMessage("正在取消更新，请等待当前请求结束…")
             if self._update_tab is not None:
                 self._update_tab.set_cancelling()
@@ -433,9 +542,6 @@ class MainWindow(QMainWindow):
             self._update_banner.show()
         if not self._close_requested:
             self._set_business_tabs_locked(False)
-            index = self._tabs.currentIndex()
-            tool = self._tab_tools[index] if 0 <= index < len(self._tab_tools) else None
-            self.btn_history.setEnabled(tool is not None)
         if self._update_tab is not None:
             self._update_tab.finish_download(restored=self._pending_update is not None)
 
@@ -453,6 +559,7 @@ class MainWindow(QMainWindow):
             tab = getattr(self, spec.attr, None)
             if tab is not None:
                 tab.setEnabled(not locked)
+        self._sync_history_button()
 
     def _on_update_progress(self, request: UpdateRequest, value: int) -> None:
         if request is not self._download_request:
@@ -465,7 +572,11 @@ class MainWindow(QMainWindow):
         """只消费当前请求结果,旧结果不能关闭新请求或安排重复退出。"""
         if request is not self._download_request:
             return
+        self._finished_download = request
         self._download_request = None
+        self._cancelling_download = None
+        if self._close_requested:
+            self._schedule_close_retry()  # 已消费终态，现在才允许退出 worker 事件循环。
         if result.status is UpdateApplyStatus.CANCELLED:
             self._clear_pending_apply_record()
             self.statusBar().showMessage("更新已取消。")
@@ -482,20 +593,22 @@ class MainWindow(QMainWindow):
                 self._update_tab.set_uncertain(
                     "更新应用结果不确定，请检查更新状态后重新启动应用；不要重复提交更新。"
                 )
-            QMessageBox.warning(
-                self,
-                "更新应用结果不确定",
-                f"{result.message}\n\n已进入应用阶段，无法确认更新器是否接管；"
-                "请检查更新状态后重新启动应用，不要重复提交更新。",
-            )
+            if not self._close_requested:
+                QMessageBox.warning(
+                    self,
+                    "更新应用结果不确定",
+                    f"{result.message}\n\n已进入应用阶段，无法确认更新器是否接管；"
+                    "请检查更新状态后重新启动应用，不要重复提交更新。",
+                )
             return
         if result.status is UpdateApplyStatus.FAILED:
             self._clear_pending_apply_record()
-            QMessageBox.warning(
-                self,
-                "更新失败",
-                f"{result.message}\n\n原程序未受影响,可稍后重试。",
-            )
+            if not self._close_requested:
+                QMessageBox.warning(
+                    self,
+                    "更新失败",
+                    f"{result.message}\n\n原程序未受影响,可稍后重试。",
+                )
             if self._update_tab is not None:
                 self._update_tab.set_status_message(f"更新失败: {result.message}", "failed")
             self._restore_retry_affordances()
@@ -612,74 +725,108 @@ class MainWindow(QMainWindow):
     def _running_business_workers(self) -> list[QThread]:
         return [
             worker
-            for attr in self._tab_attrs
-            if (tab := getattr(self, attr)) is not None
+            for spec in self._specs
+            if (tab := getattr(self, spec.attr)) is not None
             for worker in tab.findChildren(QThread)
             if worker.isRunning() or worker is getattr(getattr(tab, "_task", None), "worker", None)
         ]
+
+    def _schedule_close_retry(self) -> None:
+        if not self._close_finished and not self._close_retry_scheduled:
+            self._close_retry_scheduled = True
+            QTimer.singleShot(0, self, self._retry_close)
+
+    def _retry_close(self) -> None:
+        self._close_retry_scheduled = False
+        if not self._close_finished:
+            self.close()
 
     def _on_closing_worker_finished(self) -> None:
         worker = self.sender()
         if isinstance(worker, QThread):
             self._closing_workers.discard(worker)
         if not self._closing_workers:
-            QTimer.singleShot(0, self.close)
+            self._schedule_close_retry()
+
+    def _await_close_workers(self, pages: Sequence[QWidget]) -> bool:
+        managed: set[QThread] = set()
+        waiting = False
+        for page in pages:
+            task = getattr(page, "_task", None)
+            if isinstance(task, TaskLifecycle):
+                if task.worker is not None:
+                    managed.add(task.worker)
+                # 任务句柄立即进入关闭状态。在页面消费 finished 前维持状态，
+                # 即使 OS 线程已退出、结果与 finished 仍排在 GUI 队列中。
+                waiting = task.begin_owner_close(self._schedule_close_retry) or waiting
+        request = self._download_request
+        if (
+            request is not None
+            and request is not self._finished_download
+            and self._update_worker.isRunning()
+        ):
+            if request is not self._cancelling_download:
+                # 原子取消门已提交时会拒绝；不提前 quit，确保排队的取消和终态仍被消费。
+                self._update_worker.cancel_download(request)
+                self._cancelling_download = request
+            managed.add(self._update_worker)
+            waiting = True
+        for worker in (*self._running_business_workers(), self._update_worker):
+            if worker in managed or worker in self._closing_workers or not worker.isRunning():
+                continue
+            worker.finished.connect(self._on_closing_worker_finished)
+            if not worker.isRunning():  # 订阅前后都可能恰好退出，复查避免永久等待。
+                continue
+            self._closing_workers.add(worker)
+            cancel = getattr(worker, "cancel", None)
+            if callable(cancel):
+                cancel()
+            if worker is self._update_worker:
+                worker.quit()  # 业务线程由各自取消契约结束，不请求 quit。
+        return waiting or bool(self._closing_workers)
 
     def closeEvent(self, event: QCloseEvent) -> None:
         from PySide6.QtWidgets import QApplication
 
-        # 登记表来自同一 Tab 注册源;getattr 不会构造尚未打开的页。
-        tabs = [getattr(self, attr) for attr in self._tab_attrs]
+        if self._close_finished:
+            super().closeEvent(event)
+            return
         self._close_requested = True
-        self._tabs.setEnabled(False)  # 关闭期间不再启动新的业务写入。
-        self.btn_history.setEnabled(False)
+        self._navigation.setEnabled(False)
+        self._stack.setEnabled(False)  # 关闭期间不再启动新的业务写入。
+        self._sync_history_button()
+        pages = [page for spec in self._specs if (page := getattr(self, spec.attr)) is not None]
         try:
-            workers = self._running_business_workers()
-            workers.append(self._update_worker)
-            for worker in workers:
-                if not worker.isRunning():
-                    continue
-                if worker not in self._closing_workers:
-                    worker.finished.connect(self._on_closing_worker_finished)
-                    # 订阅前后都可能恰好退出:复查避免错过 finished 后永久等待。
-                    if not worker.isRunning():
-                        continue
-                    self._closing_workers.add(worker)
-                cancel = getattr(worker, "cancel", None)
-                if callable(cancel):
-                    cancel()
-                # 只请求更新线程的事件循环退出;业务线程由其取消契约结束。
-                if worker is self._update_worker:
-                    worker.quit()
+            waiting = self._await_close_workers(pages)
         except Exception:
             _logger.exception("请求线程安全退出失败")
             event.ignore()
             return
-        if self._closing_workers:
+        if waiting or self._navigating:
+            # 页面构造进入嵌套事件循环时，也延迟到构造完成再清理。
             self.statusBar().showMessage("正在等待后台任务安全结束,完成后自动关闭…")
             event.ignore()
             return
 
+        for page in pages:
+            if page in self._cleaned_pages:
+                continue
+            page_event = QCloseEvent()
+            try:
+                page.closeEvent(page_event)
+            except Exception:
+                _logger.exception("关闭页面失败 tab=%s", type(page).__name__)
+                page_event.ignore()
+            if page_event.isAccepted() and not getattr(page, "close_pending", False):
+                self._cleaned_pages.add(page)
+        if any(page not in self._cleaned_pages for page in pages):
+            event.ignore()
+            return
         try:
             self._persist_window_geometry()
         except Exception:
             _logger.exception("保存窗口几何失败,继续安全关闭")
-        pending = False
-        for tab in tabs:
-            if tab is None:
-                continue
-            tab_event = QCloseEvent()
-            try:
-                tab.closeEvent(tab_event)
-            except Exception:
-                _logger.exception("关闭 Tab 失败 tab=%s", type(tab).__name__)
-                tab_event.ignore()
-            pending = (
-                pending or not tab_event.isAccepted() or bool(getattr(tab, "close_pending", False))
-            )
-        if pending:
-            event.ignore()
-            return
+        self._close_finished = True
         super().closeEvent(event)
         if self._restart_pending:
             self._restart_pending = False

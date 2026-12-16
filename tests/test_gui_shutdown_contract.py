@@ -87,7 +87,7 @@ def exercise(scenario):
     try:
         if scenario in {"orphan-thread", "finish-during-close"}:
             window = main_window.MainWindow()
-            window._ensure_tab(7)
+            window.navigate_to("pdf_sort")
             tab = window._pdf_sort_tab
             window.show()
 
@@ -126,15 +126,15 @@ def exercise(scenario):
             window = main_window.MainWindow()
             window.show()
             if scenario == "registry":
-                window._ensure_tab(7)
+                window.navigate_to("pdf_sort")
                 tab = window._pdf_sort_tab
-                unopened = set(window._lazy_specs)
+                unopened = set(window._page_containers)
                 calls = []
                 with patch.object(type(tab), "closeEvent", side_effect=lambda e: calls.append(e)):
                     event = QCloseEvent()
                     window.closeEvent(event)
                 assert len(calls) == 1, "遗漏已实例化 PDF 排序页"
-                assert set(window._lazy_specs) == unopened, "关闭不应构造懒加载页"
+                assert set(window._page_containers) == unopened, "关闭不应构造懒加载页"
                 assert event.isAccepted()
             else:
                 with patch.object(
@@ -170,7 +170,7 @@ def exercise(scenario):
                         return UpdateApplyResult(UpdateApplyStatus.APPLY_STARTED)
 
                 window = main_window.MainWindow(FakeCoordinator())
-                window._ensure_tab(7)
+                window.navigate_to("pdf_sort")
                 tab = window._pdf_sort_tab
             else:
                 tab = module.PdfSortTab() if is_pdf else module.ExcelMergeTab()

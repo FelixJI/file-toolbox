@@ -174,7 +174,7 @@ def test_lifecycle_reusable_task_and_late_signals():
         item.progress.connect(page.progress)
         item.finished.connect(page.finished)
     page.task.track(worker)
-    window = SimpleNamespace(_tab_attrs=["_test_page"], _test_page=page)
+    window = SimpleNamespace(_specs=(SimpleNamespace(attr="_test_page"),), _test_page=page)
     assert MainWindow._running_business_workers(window) == [worker]
     worker.start()
     try:

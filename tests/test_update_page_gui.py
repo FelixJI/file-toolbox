@@ -354,7 +354,7 @@ def test_banner_click_navigates_without_download(app, monkeypatch, tmp_path):
     win, coordinator = _window_with_available(app, monkeypatch, tmp_path)
     win._on_update_checked(_available("8.0.0"))
     win._update_banner.click()
-    assert win._tabs.currentIndex() == 10
+    assert win._current_tool_id == "about"
     assert coordinator.download_calls == 0
     assert win._download_request is None
 
@@ -369,7 +369,7 @@ def test_banner_click_scrolls_update_panel_into_view(app, monkeypatch, tmp_path)
     win.show()
     app.processEvents()
     win._on_update_checked(_available("8.0.0"))
-    win._tabs.setCurrentIndex(10)  # 关于页
+    win.navigate_to("about")  # 关于页
     about = win._about_tab
     assert about is not None
     boxes = {b.title(): b for b in about.findChildren(QGroupBox)}
@@ -399,7 +399,7 @@ def test_banner_click_scrolls_update_panel_into_view(app, monkeypatch, tmp_path)
 def test_about_page_hosts_update_panel(app, monkeypatch, tmp_path):
     """关于页直接内嵌更新面板:进入关于页即可用更新功能,无需二次导航(AC1)。"""
     win, coordinator = _window_with_available(app, monkeypatch, tmp_path)
-    win._tabs.setCurrentIndex(10)  # 关于页(内嵌更新面板)
+    win.navigate_to("about")  # 关于页(内嵌更新面板)
     about = win._about_tab
     assert about is not None
     assert win._update_tab is about.update_panel
@@ -411,14 +411,14 @@ def test_update_page_reachable_without_new_version(app, monkeypatch, tmp_path):
     """无新版/未检查时关于页更新面板仍可正常进入(AC1)。"""
     monkeypatch.chdir(tmp_path)
     win = MainWindow(CountingCoordinator(UpdateCheckResult(UpdateCheckStatus.LATEST)))
-    win._tabs.setCurrentIndex(10)
+    win.navigate_to("about")
     assert win._update_tab is not None
     assert win._update_tab.btn_download_update.isHidden() is True
 
 
 def test_check_result_displays_on_constructed_page(app, monkeypatch, tmp_path):
     win, _ = _window_with_available(app, monkeypatch, tmp_path)
-    win._tabs.setCurrentIndex(10)
+    win.navigate_to("about")
     win._update_worker.do_check()  # coordinator 注入 → AVAILABLE 8.0.0
     app.processEvents()
     assert "8.0.0" in win._update_tab._status_lbl.text()
@@ -429,7 +429,7 @@ def test_auto_result_replayed_on_lazy_construction(app, monkeypatch, tmp_path):
     """自动检查先于页面创建 → 构造后回放完整状态(AC3)。"""
     win, _ = _window_with_available(app, monkeypatch, tmp_path)
     win._on_update_checked(_available("8.0.0", notes="- 内容"))
-    win._tabs.setCurrentIndex(10)
+    win.navigate_to("about")
     assert "8.0.0" in win._update_tab._status_lbl.text()
     assert win._update_tab.btn_download_update.isHidden() is False
     assert "内容" in win._update_tab._notes_view.toPlainText()
@@ -468,6 +468,180 @@ def _wait_until(predicate, timeout: float = 5.0, pump: QApplication | None = Non
     raise TimeoutError("condition not met")
 
 
+@pytest.mark.parametrize(
+    "timing", ["already_checking", "confirmation_inflight", "confirmation_completed"]
+)
+def test_download_uses_only_the_version_from_current_check(app, monkeypatch, tmp_path, timing):
+    from file_toolbox.gui import main_window as mw
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mw, "is_packaged_runtime", lambda: True)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: None)
+    first_entered, first_release = threading.Event(), threading.Event()
+    second_entered, second_release = threading.Event(), threading.Event()
+
+    class TwoChecks(CountingCoordinator):
+        check_calls = 0
+        cached_version = None
+
+        def check(self):
+            self.check_calls += 1
+            if self.check_calls == 1:
+                first_entered.set()
+                assert first_release.wait(5)
+                self.cached_version = "8.0.0"
+            else:
+                second_entered.set()
+                assert second_release.wait(5)
+                self.cached_version = "8.1.0"
+            return _available(self.cached_version)
+
+        def download_and_apply(
+            self, progress=None, *, request=None, before_apply=None, expected_version=None
+        ):
+            expected_versions.append((expected_version, self.cached_version))
+            if expected_version is None or expected_version != self.cached_version:
+                return UpdateApplyResult(UpdateApplyStatus.FAILED, "候选版本已变化")
+            if len(expected_versions) == 1:
+                return UpdateApplyResult(UpdateApplyStatus.FAILED, "注入临时下载失败")
+            return UpdateApplyResult(UpdateApplyStatus.CANCELLED)
+
+    expected_versions = []
+    questions = []
+    coordinator = TwoChecks()
+    win = MainWindow(coordinator)
+    try:
+        _wait_until(first_entered.is_set, pump=app)
+        win.navigate_to("about")
+        panel = win._update_tab
+        assert not panel.btn_check_update.isEnabled()
+        win._on_check_requested()  # 模拟已经进入事件队列的手动请求：合并到自动检查。
+        first_release.set()
+        _wait_until(lambda: win._pending_update is not None, pump=app)
+        assert win._pending_update.version == "8.0.0" and not second_entered.is_set()
+
+        def begin_second_check():
+            panel.btn_check_update.click()
+            _wait_until(second_entered.is_set, pump=app)
+            assert win._pending_update is None and win._update_banner.isHidden()
+            assert panel.btn_download_update.isHidden()
+
+        def question(_parent, _title, prompt, _choices):
+            questions.append(prompt)
+            if len(questions) == 1 and timing != "already_checking":
+                begin_second_check()
+                if timing == "confirmation_completed":
+                    second_release.set()
+                    _wait_until(lambda: win._pending_update is not None, pump=app)
+            return QMessageBox.StandardButton.Apply
+
+        monkeypatch.setattr(QMessageBox, "question", question)
+        if timing == "already_checking":
+            begin_second_check()
+        win._start_download()  # 即使旧下载信号已在队列中，或旧确认框返回 Apply，也不能启动。
+        assert win._download_request is None and expected_versions == []
+        if timing == "already_checking":
+            assert questions == []
+        else:
+            assert len(questions) == 1 and "8.0.0" in questions[0]
+        second_release.set()
+        _wait_until(lambda: win._pending_update is not None, pump=app)
+        assert win._pending_update.version == "8.1.0"
+        for attempt in (1, 2):
+            panel.btn_download_update.click()
+            _wait_until(
+                lambda attempt=attempt: (
+                    len(expected_versions) == attempt and win._download_request is None
+                ),
+                pump=app,
+            )
+            assert win._pending_update.version == "8.1.0" and panel.btn_download_update.isEnabled()
+        assert expected_versions == [("8.1.0", "8.1.0")] * 2
+        assert all("8.1.0" in prompt for prompt in questions[-2:]) and coordinator.check_calls == 2
+    finally:
+        first_release.set()
+        second_release.set()
+        win.close()
+        _wait_until(lambda: win._close_finished, pump=app)
+
+
+def test_close_cancels_queued_download_without_second_check(app, monkeypatch, tmp_path):
+    win, coordinator = _window_with_available(app, monkeypatch, tmp_path)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Apply)
+    entered, release = threading.Event(), threading.Event()
+
+    def hold_worker_after_check(_result):
+        # 检查结果已发给主窗口；独立阻塞 worker 事件循环，确保下载尚未出队。
+        entered.set()
+        assert release.wait(5)
+
+    terminal = []
+    win._update_worker.checked.connect(hold_worker_after_check, Qt.ConnectionType.DirectConnection)
+    win._update_worker.applied.connect(
+        lambda request, result: terminal.append((request, result.status)),
+        Qt.ConnectionType.DirectConnection,
+    )
+    try:
+        win.navigate_to("about")
+        win._on_check_requested()
+        _wait_until(lambda: entered.is_set() and win._pending_update is not None, pump=app)
+        win._update_tab.btn_download_update.click()
+        request = win._download_request
+        assert request is not None and not win.close()
+        release.set()
+        _wait_until(lambda: win._close_finished, pump=app)
+        assert coordinator.download_calls == 0
+        assert win._finished_download is request and win._download_request is None
+        assert terminal == [(request, UpdateApplyStatus.CANCELLED)]
+    finally:
+        release.set()
+        win.close()
+        _wait_until(lambda: win._close_finished, pump=app)
+
+
+@pytest.mark.parametrize("phase", ["cancelling", "applying", "uncertain"])
+def test_late_check_cannot_replace_inflight_update_state(app, monkeypatch, tmp_path, phase):
+    win, _ = _window_with_available(app, monkeypatch, tmp_path)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Apply)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: None)
+    win.navigate_to("about")
+    win._on_update_checked(_available("8.0.0"))
+    win._start_download()
+    request = win._download_request
+    panel = win._update_tab
+    assert request is not None
+    if phase == "cancelling":
+        win._on_download_cancel()
+        assert "正在取消" in panel._status_lbl.text()
+    else:
+        request.begin_apply()
+        win._on_update_applying(request)
+        assert "正在应用" in panel._status_lbl.text()
+        if phase == "uncertain":
+            win._on_update_applied(request, UpdateApplyResult(UpdateApplyStatus.FAILED, "未知"))
+            assert "不确定" in panel._status_lbl.text()
+    snapshot = (
+        panel._status_lbl.text(),
+        panel.btn_cancel_update.isHidden(),
+        panel.btn_cancel_update.isEnabled(),
+    )
+    check = win._last_check
+    win._update_worker.checked.emit(_available("9.1.0", notes="旧检查返回"))
+    app.processEvents()
+    assert (
+        panel._status_lbl.text(),
+        panel.btn_cancel_update.isHidden(),
+        panel.btn_cancel_update.isEnabled(),
+    ) == snapshot
+    assert not panel.btn_check_update.isEnabled() and not panel.btn_download_update.isEnabled()
+    assert (
+        win._last_check is check
+        and win._download_request is request
+        and win._update_banner.isHidden()
+    )
+    win.close()
+
+
 def test_download_flow_locks_business_but_not_update_page(app, monkeypatch, tmp_path):
     """下载期间:业务页禁用、更新面板可操作、取消可用;容器不禁用(AC4)。"""
     monkeypatch.chdir(tmp_path)
@@ -476,13 +650,13 @@ def test_download_flow_locks_business_but_not_update_page(app, monkeypatch, tmp_
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Apply)
     win._update_worker.start()
     try:
-        win._tabs.setCurrentIndex(10)
+        win.navigate_to("about")
         win._on_update_checked(_available("8.0.0"))
         win._start_download()
 
         _wait_until(lambda: coordinator.download_calls == 1)
 
-        assert win._tabs.isEnabled() is True  # 容器未被整体禁用
+        assert win._stack.isEnabled() is True  # 容器未被整体禁用
         assert win._update_tab.isEnabled() is True
         assert win._update_tab.btn_cancel_update.isHidden() is False
         rename_tab = win._rename_tab
@@ -507,16 +681,16 @@ def test_page_switch_does_not_restart_transaction(app, monkeypatch, tmp_path):
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Apply)
     win._update_worker.start()
     try:
-        win._tabs.setCurrentIndex(10)
+        win.navigate_to("about")
         win._on_update_checked(_available("8.0.0"))
         win._start_download()
         request = win._download_request
         assert request is not None
         _wait_until(lambda: coordinator.download_calls == 1)
 
-        win._tabs.setCurrentIndex(0)
+        win.navigate_to("rename")
         app.processEvents()
-        win._tabs.setCurrentIndex(10)
+        win.navigate_to("about")
         app.processEvents()
 
         assert win._download_request is request
@@ -536,7 +710,7 @@ def test_repeated_download_clicks_single_transaction(app, monkeypatch, tmp_path)
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Apply)
     win._update_worker.start()
     try:
-        win._tabs.setCurrentIndex(10)
+        win.navigate_to("about")
         win._on_update_checked(_available("8.0.0"))
         win._start_download()
         _wait_until(lambda: coordinator.download_calls == 1)
@@ -557,13 +731,13 @@ def test_lazy_constructed_business_tab_stays_locked_during_download(app, monkeyp
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Apply)
     win._update_worker.start()
     try:
-        win._tabs.setCurrentIndex(10)
+        win.navigate_to("about")
         win._on_update_checked(_available("8.0.0"))
         win._start_download()
         _wait_until(lambda: coordinator.download_calls == 1)
 
         assert win._mkdir_tab is None  # 尚未构造
-        win._tabs.setCurrentIndex(1)  # 下载中切到未打开过的业务页
+        win.navigate_to("mkdir")  # 下载中切到未打开过的业务页
         app.processEvents()
 
         assert win._mkdir_tab is not None
@@ -584,7 +758,7 @@ def test_uncertain_apply_result_shown_on_update_page(app, monkeypatch, tmp_path)
     monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: None)
     win._update_worker.start()
     try:
-        win._tabs.setCurrentIndex(10)
+        win.navigate_to("about")
         win._on_update_checked(_available("8.0.0"))
         win._start_download()
         request = win._download_request
@@ -613,7 +787,7 @@ def test_update_page_lazy_construction_replays_active_download(app, monkeypatch,
     win._last_progress = 62
     win._set_business_tabs_locked(True)
 
-    win._tabs.setCurrentIndex(10)
+    win.navigate_to("about")
     app.processEvents()
 
     assert win._update_tab._progress.isHidden() is False

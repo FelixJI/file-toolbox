@@ -79,6 +79,15 @@ uv run file-toolbox rename --dir ./samples --op "add_suffix:text=_done" --yes
 
 具体参数以 `uv run file-toolbox <command> --help` 为准。
 
+### 桌面导航
+
+左侧按「文件管理」「文档处理」「表格处理」「票据处理」分组，可滚动并收起分组。
+用 `Tab` 将焦点移到工具列表，方向键移动，`Enter` 或空格打开工具或展开、收起分组。
+窄窗口默认收起侧栏；可用左上按钮展开，成功选页后自动收回。工具首次打开才加载，
+加载失败会保留当前页面，再选一次即可重试。
+
+工作区右上角的「历史」查看当前工具的记录；侧栏底部的「关于与更新」提供版本信息和更新设置，没有业务历史。
+
 ### Markdown 批量转 Word / Excel
 
 在 GUI 的“Markdown转换”页添加 `.md` / `.markdown` 文件或目录，选择目标格式后开始转换。

@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 from file_toolbox.common import metadata, tool_registry
-from file_toolbox.common.tool_registry import TOOL_SPECS, ToolCategory
+from file_toolbox.common.tool_registry import TOOL_SPECS, NavigationGroup, ToolCategory
 
 
 def test_registry_and_metadata_imports_stay_pure():
@@ -69,6 +69,15 @@ def test_categories_history_keys_and_summaries():
     system = [spec for spec in TOOL_SPECS if spec.category is ToolCategory.SYSTEM]
     assert {spec.tool_id for spec in system} == {"about"}
     assert all(spec.history_key is None and spec.cli_command is None for spec in system)
+
+
+def test_navigation_metadata_is_present_without_changing_business_categories():
+    business = [spec for spec in TOOL_SPECS if spec.category is ToolCategory.BUSINESS]
+    assert {spec.group for spec in business} == set(NavigationGroup)
+    assert len({(spec.group, spec.order) for spec in business}) == len(business)
+    for spec in TOOL_SPECS:
+        assert spec.icon_name and spec.description and spec.keywords
+        assert all(isinstance(keyword, str) and keyword for keyword in spec.keywords)
 
 
 def test_cli_commands_match_real_cli_surface():

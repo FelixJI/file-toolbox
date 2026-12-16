@@ -9,7 +9,7 @@ import pytest
 pytest.importorskip("PySide6.QtWidgets")
 
 from gui_model_helpers import cell, wait_page
-from PySide6.QtCore import QEventLoop, QThread, QTimer
+from PySide6.QtCore import QEventLoop, QThread, QTimer, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QApplication, QMessageBox, QTabWidget, QWidget
 
@@ -312,7 +312,9 @@ def test_cancel_interrupts_rename_preflight_before_all_stats(tmp_path, monkeypat
 
 
 def test_scan_parent_and_finished_queue_block_update(isolated, tmp_path, monkeypatch):
-    page = FileRenamerDialog()
+    owner = MainWindow()
+    owner._on_update_checked(UpdateCheckResult(UpdateCheckStatus.AVAILABLE, "9.9.9"))
+    page = owner._rename_tab
     source = tmp_path / "a.txt"
     source.write_text("synthetic")
     entered, release = threading.Event(), threading.Event()
@@ -326,27 +328,19 @@ def test_scan_parent_and_finished_queue_block_update(isolated, tmp_path, monkeyp
 
     monkeypatch.setattr(Path, "stat", held)
     page._queue_import([source], page._is_file_supported)
-    owner = SimpleNamespace(
-        _tab_attrs=("page",),
-        page=page,
-        _pending_update=UpdateCheckResult(UpdateCheckStatus.AVAILABLE, "9.9.9"),
-        _download_request=None,
-        _close_requested=False,
-    )
-    owner._running_business_workers = lambda: MainWindow._running_business_workers(owner)
     warnings = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
     worker = page.worker
     try:
         until(entered.is_set)
         assert owner._running_business_workers() == [worker]
-        MainWindow._start_download(owner)
+        owner._start_download()
         assert warnings and owner._download_request is None
         release.set()
         assert worker.wait(5000)
         # OS线程已退出但finished尚未消费时仍禁止更新/下一轮。
         assert page.worker is worker and worker in owner._running_business_workers()
-        MainWindow._start_download(owner)
+        owner._start_download()
         assert len(warnings) == 2
         wait_page(page)
         assert page.worker is None and not owner._running_business_workers()
@@ -354,6 +348,64 @@ def test_scan_parent_and_finished_queue_block_update(isolated, tmp_path, monkeyp
         release.set()
         page._task.cancel()
         wait_page(page)
+        owner.close()
+
+
+@pytest.mark.parametrize("finished_in_queue", [False, True])
+def test_main_close_suppresses_late_result_dialog_and_queued_scan(
+    isolated, tmp_path, monkeypatch, finished_in_queue
+):
+    source = tmp_path / "queued.txt"
+    source.write_text("synthetic")
+    window = MainWindow()
+    page = window._rename_tab
+    window.show()
+    entered, release = threading.Event(), threading.Event()
+    dialogs, cancelled, started, cleaned = [], [], [], []
+
+    class HeldBusiness(QThread):
+        result = Signal(object)
+
+        def cancel(self):
+            cancelled.append(True)
+            self.requestInterruption()
+
+        def run(self):
+            entered.set()
+            assert release.wait(5)
+            self.result.emit(rename_execution.RenameResult(cancelled=True))
+
+    worker = HeldBusiness(page)
+    worker.result.connect(page._on_execute_ok)
+    worker.finished.connect(page._on_worker_finished)
+    page._task.track(worker)
+    page._task.on_worker_tracked = lambda worker: started.append(type(worker).__name__)
+    monkeypatch.setattr(QMessageBox, "information", lambda *args: dialogs.append(args))
+    original_close = page.closeEvent
+
+    def cleanup(event):
+        cleaned.append(True)
+        original_close(event)
+
+    monkeypatch.setattr(page, "closeEvent", cleanup)
+    worker.start()
+    try:
+        assert entered.wait(5)
+        page._queue_import([source], page._is_file_supported)
+        assert len(page._import_pending) == 1
+        if finished_in_queue:
+            release.set()
+            assert worker.wait(5000) and page.worker is worker
+        assert not window.close() and not window.close()
+        assert page._task.close_pending and cleaned == [] and cancelled == [True]
+    finally:
+        release.set()
+        until(lambda: not window.isVisible())
+    window.close()  # 已排队的自动续关或重复关闭不能再执行页面清理。
+    assert dialogs == started == []
+    assert cleaned == cancelled == [True]
+    assert page.worker is None and not page._import_pending
+    assert source.read_text() == "synthetic"
 
 
 def test_pdf_parameter_edit_reuses_metadata_and_model(isolated, tmp_path, monkeypatch):

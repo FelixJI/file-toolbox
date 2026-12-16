@@ -411,17 +411,17 @@ def test_main_window_registers_markdown_tab(app, monkeypatch, tmp_path):
             raise AssertionError("不应触发下载")
 
     win = MainWindow(_Latest())
-    assert win._tabs.tabText(9) == "Markdown转换"
-    assert win._tab_tools[9] == "markdown_convert"
+    assert win._navigation._items["markdown_convert"].text(0) == "Markdown转换"
+    assert win._spec_by_id["markdown_convert"].history_key == "markdown_convert"
     assert win._markdown_tab is None  # 未切换不构造
 
-    win._tabs.setCurrentIndex(9)
+    win.navigate_to("markdown_convert")
     app.processEvents()
     assert isinstance(win._markdown_tab, MarkdownConvertTab)
-    assert win._tabs.widget(9) is win._markdown_tab
+    assert win._stack.currentWidget().widget() is win._markdown_tab
 
-    win._tabs.setCurrentIndex(10)
-    assert win._tabs.tabText(10) == "关于"
+    win.navigate_to("about")
+    assert win._page_title.text() == "关于" and win._navigation._about.isChecked()
     assert win.btn_history.isEnabled() is False
 
 
@@ -574,7 +574,7 @@ def test_markdown_tab_disabled_when_lazily_built_during_download(app, monkeypatc
 
     win = MainWindow(_latest_coordinator())
     win._set_business_tabs_locked(True)
-    win._tabs.setCurrentIndex(9)
+    win.navigate_to("markdown_convert")
     assert win._markdown_tab is not None and win._markdown_tab.isEnabled() is False
     win._open_update_page()
     assert win._update_tab is not None and win._update_tab.isEnabled() is True
@@ -589,7 +589,7 @@ def test_running_markdown_worker_blocks_update_start(app, monkeypatch, tmp_path)
 
     monkeypatch.chdir(tmp_path)
     win = MainWindow(_latest_coordinator())
-    win._tabs.setCurrentIndex(9)
+    win.navigate_to("markdown_convert")
     assert win._markdown_tab is not None
     thread = QThread(win._markdown_tab)  # 父子关系使其进入 findChildren 收尾扫描
     thread.start()
