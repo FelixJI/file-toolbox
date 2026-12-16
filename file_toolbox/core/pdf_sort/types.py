@@ -1,9 +1,48 @@
 """PDF 排序数据类型(纯数据,不依赖 pypdf/Qt,便于单测)。"""
 
 from dataclasses import dataclass, field
+from os import name as os_name
+from os import stat_result
 from pathlib import Path
+from stat import S_ISREG
 
 from file_toolbox.core.pdf_sort.constants import ORDER_ASC, UNMATCHED_LAST
+
+
+@dataclass(frozen=True, slots=True)
+class PdfFileVersion:
+    """交接与预览的文件版本元数据；不读取正文。"""
+
+    device: int
+    inode: int
+    size: int
+    modified_ns: int
+    changed_ns: int
+
+    @classmethod
+    def from_stat(cls, info: stat_result) -> "PdfFileVersion | None":
+        if not S_ISREG(info.st_mode):
+            return None
+        return cls(info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def matches_handle(self, info: stat_result) -> bool:
+        handle = self.from_stat(info)
+        if handle is None:
+            return False
+        # Windows 上 CPython 的 stat / fstat 对 st_ctime 来源不同；路径复核仍比较它。
+        return (handle.device, handle.inode, handle.size, handle.modified_ns) == (
+            self.device,
+            self.inode,
+            self.size,
+            self.modified_ns,
+        ) and (os_name == "nt" or handle.changed_ns == self.changed_ns)
+
+    @classmethod
+    def read(cls, path: Path) -> "PdfFileVersion | None":
+        try:
+            return cls.from_stat(path.stat())
+        except OSError:
+            return None
 
 
 @dataclass(frozen=True)

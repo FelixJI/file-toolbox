@@ -9,6 +9,7 @@
 ## 也不会自动接管(要改走 .ui 生成链路须先更新 regen_ui.py 登记)。
 ## 本文件与仓库普通代码一样遵守 Ruff/mypy 规则,由人工维护。
 ################################################################################
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -129,6 +130,11 @@ class Ui_PdfSortDialog:
         btn_row = QHBoxLayout()
         btn_row.setObjectName("horizontalLayout_buttons")
 
+        self.btn_preview = QPushButton("预览排序", PdfSortDialog)
+        self.btn_preview.setObjectName("btn_preview")
+        self.btn_preview.setToolTip("只读取文字层和计算页序，不写文件")
+        btn_row.addWidget(self.btn_preview)
+
         self.btn_sort = QPushButton("开始排序", PdfSortDialog)
         self.btn_sort.setObjectName("btn_sort")
         btn_row.addWidget(self.btn_sort)
@@ -137,6 +143,8 @@ class Ui_PdfSortDialog:
 
         self.lbl_status = QLabel("就绪", PdfSortDialog)
         self.lbl_status.setObjectName("lbl_status")
+        self.lbl_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.lbl_status.setWordWrap(True)
         btn_row.addWidget(self.lbl_status)
 
         layout.addLayout(btn_row)

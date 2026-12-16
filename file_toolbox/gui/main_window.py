@@ -6,6 +6,8 @@ import logging
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from html import escape
+from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from PySide6.QtCore import QByteArray, QEvent, QMetaObject, QObject, QRect, Qt, QThread, QTimer
@@ -66,6 +68,7 @@ if TYPE_CHECKING:
 
     # Tab 类仅在类型标注中使用;运行时导入延迟到 gui.tab_factory 懒工厂,
     # 避免 dialogs 包(及其重依赖 pypdfium2/pypdf/chardet/cattrs)进入启动链。
+    from file_toolbox.core.pdf_sort.types import PdfFileVersion
     from file_toolbox.gui.dialogs.about_tab import AboutTab
     from file_toolbox.gui.dialogs.attendance_tab import AttendanceTab
     from file_toolbox.gui.dialogs.excel_merge_tab import ExcelMergeTab
@@ -308,6 +311,11 @@ class MainWindow(QMainWindow):
             panel = None
             if spec.tool_id == ABOUT_TOOL_ID:
                 panel = self._connect_update_panel(cast("AboutTab", page))
+            elif spec.tool_id == "pdf":
+                from file_toolbox.gui.dialogs.pdf_tab import PDFGeneratorDialog
+
+                if isinstance(page, PDFGeneratorDialog):
+                    page.sort_output_requested.connect(self._open_pdf_output_in_sort)
             if spec.category is ToolCategory.BUSINESS:
                 # 下载期间仍允许浏览；首次打开的页面也不能启动业务写入。
                 page.setEnabled(not self._business_tabs_locked)
@@ -508,17 +516,7 @@ class MainWindow(QMainWindow):
         else:
             if self._close_requested:
                 return False
-            self._current_tool_id = tool_id
-            self._search_return_tool_id = None
-            self._search_return_to_tasks = False
-            self._escape_home.setEnabled(False)
-            self._stack.setCurrentWidget(container)
-            self._navigation.select_tool(tool_id)
-            self._page_title.setText(spec.label)
-            self._page_description.setText(spec.description)
-            self._page_description.setVisible(bool(spec.description))
-            self._sync_history_button()
-            self._clear_tab_error()
+            self._show_tool_page(spec, container)
             if tool_id in self._business_ids:
                 self._update_home_preferences(self._home_preferences.visited(tool_id))
             return True
@@ -526,6 +524,94 @@ class MainWindow(QMainWindow):
             self._navigating = False
             if self._close_requested:
                 self._schedule_close_retry()
+
+    def _show_tool_page(self, spec: ToolSpec, container: QWidget) -> None:
+        self._current_tool_id = spec.tool_id
+        self._search_return_tool_id = None
+        self._search_return_to_tasks = False
+        self._escape_home.setEnabled(False)
+        self._stack.setCurrentWidget(container)
+        self._navigation.select_tool(spec.tool_id)
+        self._page_title.setText(spec.label)
+        self._page_description.setText(spec.description)
+        self._page_description.setVisible(bool(spec.description))
+        self._sync_history_button()
+        self._clear_tab_error()
+
+    def _open_pdf_output_in_sort(self) -> None:
+        source = self._pdf_tab
+        if self._navigating or self._current_tool_id != "pdf" or source is None:
+            return
+        self._navigating = True  # 确认弹窗有嵌套事件循环；重复请求不能再打开弹窗。
+        try:
+            if self._business_actions_blocked():
+                raise ValueError("更新锁定或窗口正在关闭，暂不能交接。")
+            selection = source.selected_sort_output()
+            if selection is None:
+                raise ValueError("请只选中当前批次的一条成功结果。")
+            _, selected_path, generated_version, batch = selection
+            path, version = self._existing_pdf_output(selected_path)
+            if version != generated_version:
+                raise ValueError("选中的输出文件已变更，不再是本批次生成的文件。")
+            spec = self._spec_by_id.get("pdf_sort")
+            if spec is None:
+                raise ValueError("PDF 排序页不可用。")
+            container = self._ensure_page(spec.tool_id)
+            target = self._pdf_sort_tab
+            if target is None:
+                raise ValueError("PDF 排序页不可用。")
+            if reason := target.handoff_block_reason():
+                raise ValueError(reason)
+            revision = target.handoff_revision
+            if (
+                target.handoff_needs_confirmation(path, batch)
+                and QMessageBox.question(
+                    self,
+                    "替换 PDF 排序输入？",
+                    "<p>PDF 排序页已有输入。是否用以下输出替换输入并清除旧预览或结果？</p>"
+                    f"<p>{escape(str(path))}</p>",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel,
+                )
+                != QMessageBox.StandardButton.Yes
+            ):
+                return
+            if self._business_actions_blocked():
+                raise ValueError("更新锁定或窗口正在关闭，暂不能交接。")
+            if reason := target.handoff_block_reason():
+                raise ValueError(reason)
+            if target.handoff_revision != revision:
+                raise ValueError("PDF 排序页的输入或状态已变更，请重新发起交接。")
+            if source.selected_sort_output() != selection:
+                raise ValueError("生成结果或选择已变更，请重新选择。")
+            if self._existing_pdf_output(selected_path) != (path, version):
+                raise ValueError("选中的输出文件已变更，请重新选择。")
+            target.accept_handoff(path, batch)
+        except (OSError, ValueError) as error:
+            self.statusBar().showMessage(f"未交接：{error}", 10000)
+        except Exception:
+            _logger.exception("打开生成的 PDF 到排序页失败")
+            self.statusBar().showMessage("未交接：无法打开 PDF 排序页，请重试。", 10000)
+        else:
+            # 交接只切页和预填，不保存偏好或增加历史。
+            self._show_tool_page(spec, container)
+            self._navigation.dismiss_on_narrow()
+        finally:
+            self._navigating = False
+            if self._close_requested:
+                self._schedule_close_retry()
+
+    @staticmethod
+    def _existing_pdf_output(path: Path) -> tuple[Path, PdfFileVersion]:
+        from file_toolbox.core.pdf_sort.types import PdfFileVersion
+
+        try:
+            path = path.resolve(strict=True)
+            if (version := PdfFileVersion.read(path)) is not None:
+                return path, version
+        except OSError as error:
+            raise ValueError("选中的 PDF 已不存在或无法访问。") from error
+        raise ValueError("选中的 PDF 已不存在或无法访问。")
 
     def _business_actions_blocked(self) -> bool:
         return (
@@ -545,6 +631,12 @@ class MainWindow(QMainWindow):
 
     def _sync_history_button(self) -> None:
         self.btn_history.setEnabled(self._history_key() is not None)
+        if self._current_tool_id == "pdf":
+            description = self._spec_by_id["pdf"].description
+            if self._business_tabs_locked or self._download_request is not None:
+                description += " 更新期间页面已锁定，不能交接到 PDF 排序。"
+            self._page_description.setText(description)
+            self._page_description.setVisible(bool(description))
         if self._task_center is not None:
             self._task_center.set_business_locked(self._business_actions_blocked())
 

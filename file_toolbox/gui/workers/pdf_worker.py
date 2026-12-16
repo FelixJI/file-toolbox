@@ -31,6 +31,7 @@ from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.office_session import ComSession
 from file_toolbox.common.operation_errors import HistorySaveError
 from file_toolbox.common.paths import DataRootPolicy, current_data_root_policy, use_data_root_policy
+from file_toolbox.core.pdf_sort.types import PdfFileVersion
 
 
 class PdfGenerateWorker(QThread, LoggableMixin):
@@ -68,6 +69,7 @@ class PdfGenerateWorker(QThread, LoggableMixin):
         self._config = config
         self._cancel = False
         self.cancellation_observed = False
+        self.output_versions: dict[int, PdfFileVersion | None] = {}
         # 在构造线程(GUI 线程)捕获数据根 policy 快照,run() 内重入(F8)
         self._data_root_policy: DataRootPolicy = current_data_root_policy()
 
@@ -84,7 +86,13 @@ class PdfGenerateWorker(QThread, LoggableMixin):
         if not self.cancellation_observed:
             self.progress.emit(current, total, message)
 
+    def _capture_output(self, path: Path, rows: tuple[int, ...]) -> None:
+        version = PdfFileVersion.read(path)
+        for row in rows:
+            self.output_versions[row] = version
+
     def _generate(self) -> None:
+        self.output_versions.clear()
         warning = ""
         try:
             results = self._svc.batch_generate(
@@ -92,6 +100,7 @@ class PdfGenerateWorker(QThread, LoggableMixin):
                 self._config,
                 progress_callback=self._progress,
                 cancel_check=self._cancel_check,
+                on_output=self._capture_output,
             )
         except HistorySaveError as error:
             results = error.result

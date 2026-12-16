@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
@@ -19,6 +21,39 @@ from PySide6.QtWidgets import QWidget
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.operation_errors import HistorySaveError
 from file_toolbox.core.pdf_sort import PdfSortService, SortOptions
+from file_toolbox.core.pdf_sort.types import FilePlan, PdfFileVersion
+
+
+class PdfSortPreviewWorker(QThread):
+    """只读预览，沿用排序页的 TaskLifecycle；绝不调用执行接口。"""
+
+    progress = Signal(int, int, str)
+    finished_ok = Signal(object, object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        svc: PdfSortService,
+        files: list[Path],
+        options: SortOptions,
+        versions: Mapping[Path, PdfFileVersion],
+        parent: QWidget,
+    ) -> None:
+        super().__init__(parent)
+        self._svc = svc
+        self._files = files
+        self._options = options
+        self._versions = versions
+
+    def run(self) -> None:
+        try:
+            plans, failed = self._svc.plan_pages(
+                self._files, self._options, self.progress.emit, expected_versions=self._versions
+            )
+        except Exception as error:
+            self.failed.emit(str(error))
+        else:
+            self.finished_ok.emit(plans, failed)
 
 
 class PdfSortWorker(QThread, LoggableMixin):
@@ -44,6 +79,9 @@ class PdfSortWorker(QThread, LoggableMixin):
         output: Path | None,
         options: SortOptions,
         parent: QWidget | None = None,
+        *,
+        expected_versions: Mapping[Path, PdfFileVersion] | None = None,
+        approved_plans: Mapping[Path, FilePlan] | None = None,
     ) -> None:
         super().__init__(parent)
         self._svc = svc
@@ -51,6 +89,8 @@ class PdfSortWorker(QThread, LoggableMixin):
         self._output = output
         self._options = options
         self._cancel = False
+        self._expected_versions = expected_versions
+        self._approved_plans = approved_plans
 
     def cancel(self) -> None:
         """请求取消(下一个源文件前生效)。"""
@@ -63,7 +103,14 @@ class PdfSortWorker(QThread, LoggableMixin):
         """worker 入口(在后台线程执行)。"""
         try:
             self.logger.info("PDF 排序 worker 开始 files=%d", len(self._files))
-            result = self._svc.sort(
+            sort = self._svc.sort
+            if self._expected_versions is not None or self._approved_plans is not None:
+                sort = partial(
+                    sort,
+                    expected_versions=self._expected_versions,
+                    approved_plans=self._approved_plans,
+                )
+            result = sort(
                 self._files,
                 self._options,
                 output=self._output,

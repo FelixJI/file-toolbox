@@ -291,6 +291,8 @@ class PDFGeneratorService:
         config: dict[str, Any],
         progress_callback: Callable[[int, int, str], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        *,
+        on_output: Callable[[Path, tuple[int, ...]], None] | None = None,
     ) -> list[dict[str, Any]]:
         """
         批量生成PDF
@@ -301,6 +303,7 @@ class PDFGeneratorService:
             progress_callback: 进度回调函数 (current, total, message)
             cancel_check: 取消检查回调(返回 True 则中断循环,已生成的结果照常返回)。
                 默认 None,行为与旧版完全一致(其它调用方零影响)。
+            on_output: 最终产物成功时同步通知 (路径, 对应结果行号)，不通知合并中间文件。
 
         Returns:
             结果列表 [{'source': Path, 'output': Path, 'success': bool, 'error': str}, ...]
@@ -342,8 +345,11 @@ class PDFGeneratorService:
             }
             results.append(result)
 
-            if success and output_mode == OUTPUT_MERGE:
-                temp_pdfs.append(output_path)
+            if success:
+                if output_mode == OUTPUT_MERGE:
+                    temp_pdfs.append(output_path)
+                elif on_output is not None:
+                    on_output(output_path, (idx,))
 
         # 合并模式：合并所有PDF
         if output_mode == OUTPUT_MERGE and temp_pdfs:
@@ -373,6 +379,9 @@ class PDFGeneratorService:
                 scale_mode=config.get("scale_mode", SCALE_DEFAULT),
                 rotate=config.get("rotate", ROTATE_DEFAULT),
             )
+
+            if success and on_output is not None:
+                on_output(merge_output, tuple(i for i, row in enumerate(results) if row["success"]))
 
             # 每个输入的成功状态表示最终产物,不能指向即将删除的中间文件。
             for result in results:
