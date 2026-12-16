@@ -1,6 +1,7 @@
 """文档 AI：本机模拟端点覆盖两种输出模式、畸形结果、超时、取消、脱敏与关闭零请求。"""
 
 import json
+import socket
 import sys
 import threading
 import time
@@ -386,17 +387,47 @@ def test_continuous_slow_stream_is_bounded_by_total_timeout(endpoint):
     _no_watchdog_left()
 
 
+def test_cancel_interrupts_stalled_tls_handshake():
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    cancelled, release = threading.Event(), threading.Event()
+
+    def hold():  # 接受 TCP 连接后不回应 ClientHello
+        conn, _ = listener.accept()
+        with conn:
+            conn.settimeout(5.0)
+            if conn.recv(1):
+                cancelled.set()
+                release.wait(5)
+
+    peer = threading.Thread(target=hold, daemon=True)
+    peer.start()
+    cfg = config(f"https://127.0.0.1:{listener.getsockname()[1]}/v1", timeout_seconds=2.0)
+    approved = prepare_preview(cfg, scope())
+    started = time.monotonic()
+    try:
+        with pytest.raises(RequestCancelled):
+            request_suggestions(
+                cfg, scope(), approved, credential_resolver=resolver([]), cancel=cancelled.is_set
+            )
+        assert cancelled.is_set() and time.monotonic() - started < 1.5
+        _no_watchdog_left()
+    finally:
+        release.set()
+        listener.close()
+        peer.join(5)
+
+
 def test_cancel_during_connect_delay_never_sends_document(endpoint, monkeypatch):
     _, state = endpoint
-    from http.client import HTTPConnection
+    real_getaddrinfo = socket.getaddrinfo
 
-    real_connect = HTTPConnection.connect
+    def slow_dns(*args, **kwargs):
+        time.sleep(0.5)  # 受控连接延迟，模拟 DNS 等待（标准库不可中断）
+        return real_getaddrinfo(*args, **kwargs)
 
-    def slow_connect(self):
-        time.sleep(0.5)  # 受控连接延迟，模拟 DNS/握手等待
-        real_connect(self)
-
-    monkeypatch.setattr(HTTPConnection, "connect", slow_connect)
+    monkeypatch.setattr(socket, "getaddrinfo", slow_dns)
     flag = threading.Event()
     threading.Timer(0.2, flag.set).start()
     cfg = config(endpoint[0], timeout_seconds=3.0)

@@ -54,6 +54,7 @@ scope = AnalysisScope(
   `//server/share`、`~/x.pdf` 和盘符路径。文本匹配无法识别所有敏感内容，发送前仍需核对预览。
 - schema 为 json_schema **strict** 子集：类型 `object/array/string/integer/number/boolean/null`（可为数组，
   如 `["string","null"]`），键 `properties/required/additionalProperties/items/enum/description`；
+  枚举只允许符合声明类型的字符串、整数、有限数值、布尔值或 null。
   每个 object 必须列出全部 `required` 并显式 `additionalProperties: false`（嵌套递归检查），array 必须声明 `items`，
   嵌套不超过 8 层。两种输出模式都把完整 `output_schema`（含枚举）交给模型；修改 schema 会改变预览，必须重新授权。
 - `prepare_preview(config, scope)` 返回 `AnalysisPreview`：目标 `url`、`model`、`output_mode`、`plaintext_http`、

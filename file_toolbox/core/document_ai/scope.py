@@ -12,6 +12,7 @@ import re
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from math import isfinite
 from typing import cast
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
@@ -22,7 +23,7 @@ _ABSOLUTE_PATH = re.compile(
     rf"{_AT_BOUNDARY}(?:file:[/\\]|(?<!https:)(?<!http:)//|~[/\\]|/(?!/)\S|\\\S|[A-Za-z][:：][/\\])",
     re.IGNORECASE,
 )
-_SCHEMA_TYPES = frozenset({"object", "array", "string", "integer", "number", "boolean", "null"})
+SCHEMA_TYPES = frozenset({"object", "array", "string", "integer", "number", "boolean", "null"})
 _SCHEMA_KEYS = frozenset(
     {"type", "properties", "required", "additionalProperties", "items", "enum", "description"}
 )
@@ -44,6 +45,25 @@ def _check_text(value: object, label: str, limit: int, *, allow_empty: bool = Fa
         raise ValueError(f"{label} 含绝对路径，默认不得发送；请改用相对描述")
 
 
+def matches_type(value: object, expected: str) -> bool:
+    """schema 子集的类型规则，枚举与结果校验共用：bool 不是 integer/number，number 必须有限。"""
+    if expected == "object":
+        return type(value) is dict
+    if expected == "array":
+        return type(value) is list
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "boolean":
+        return type(value) is bool
+    if expected == "integer":
+        return type(value) is int
+    if expected == "number":
+        return type(value) is int or (type(value) is float and isfinite(value))
+    if expected == "null":
+        return value is None
+    return False
+
+
 def _validate_schema(schema: object, label: str, *, top: bool = False, depth: int = 0) -> None:
     """json_schema strict 子集：所有 object 属性必填且禁止未声明属性，array 必须声明 items。"""
     if not isinstance(schema, Mapping) or schema.keys() - _SCHEMA_KEYS:
@@ -55,7 +75,7 @@ def _validate_schema(schema: object, label: str, *, top: bool = False, depth: in
     if (
         not isinstance(types, list)
         or not types
-        or not all(isinstance(t, str) and t in _SCHEMA_TYPES for t in types)
+        or not all(isinstance(t, str) and t in SCHEMA_TYPES for t in types)
     ):
         raise ValueError(f"{label} 的 type 须为支持的类型或其数组")
     if "description" in schema:
@@ -64,8 +84,13 @@ def _validate_schema(schema: object, label: str, *, top: bool = False, depth: in
         options = schema["enum"]
         if not isinstance(options, list) or not options:
             raise ValueError(f"{label}.enum 须为非空数组")
-        for option in options:
-            _check_text(option, f"{label}.enum", 200)
+        for option in options:  # 按声明的 type 校验选项；只有字符串做长度与路径检查
+            if isinstance(option, (dict, list)):
+                raise ValueError(f"{label}.enum 只支持标量选项")
+            if not any(matches_type(option, kind) for kind in types):
+                raise ValueError(f"{label}.enum 的选项与声明的 type 不符（或非有限数值）")
+            if isinstance(option, str):
+                _check_text(option, f"{label}.enum", 200)
     properties = schema.get("properties", {})
     if "object" in types:
         if not isinstance(properties, dict) or not properties:
@@ -204,6 +229,7 @@ __all__ = [
     "AnalysisScope",
     "Evidence",
     "freeze_scope",
+    "matches_type",
     "response_schema",
     "validate_scope",
 ]

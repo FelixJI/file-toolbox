@@ -228,6 +228,38 @@ def test_schema_subset_is_strict(schema, message):
         )  # 嵌套在合法顶层下同样递归拒绝
 
 
+def test_enum_options_follow_declared_types():
+    def typed(option):
+        return scope(
+            item_schema=cast(dict, SCHEMA) | {"properties": {"x": option}} | {"required": ["x"]}
+        )
+
+    for option in (
+        {"type": "integer", "enum": [1, 2, 3]},
+        {"type": ["string", "null"], "enum": ["contract", "report", None]},
+        {"type": "boolean", "enum": [True, False]},
+        {"type": "number", "enum": [1, 2.5]},
+    ):
+        typed(option)
+    for option in (
+        {"type": "integer", "enum": [1, True]},  # bool/int 不混淆
+        {"type": "number", "enum": [1.5, float("inf")]},  # 非有限数值
+        {"type": "string", "enum": [1]},
+        {"type": "string", "enum": ["a", None]},  # 未声明 null
+    ):
+        with pytest.raises(ValueError, match="type"):
+            typed(option)
+    with pytest.raises(ValueError, match="标量"):
+        typed({"type": "array", "items": {"type": "string"}, "enum": [["/data"]]})
+    scoped = typed({"type": "integer", "enum": [1, 2, 3]})
+    base = {"item_id": "doc-1", "evidence_ids": ["ev-1"]}
+    accepted = parse_response(envelope({"suggestions": [base | {"x": 2}]}), scoped)
+    assert accepted.suggestions[0].data["x"] == 2
+    for value in (4, True, "2"):
+        with pytest.raises(InvalidResponse):
+            parse_response(envelope({"suggestions": [base | {"x": value}]}), scoped)
+
+
 def test_strict_nested_schema_round_trips():
     schema = {
         "type": "object",

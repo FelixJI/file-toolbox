@@ -14,7 +14,7 @@ from types import MappingProxyType
 from typing import cast
 
 from .errors import InvalidResponse
-from .scope import AnalysisScope, response_schema
+from .scope import SCHEMA_TYPES, AnalysisScope, matches_type, response_schema
 
 _MAX_SUGGESTIONS = 5000
 
@@ -68,21 +68,9 @@ def _load_json(text: str, label: str) -> object:
 
 
 def _matches_type(value: object, expected: str) -> bool:
-    if expected == "object":
-        return type(value) is dict
-    if expected == "array":
-        return type(value) is list
-    if expected == "string":
-        return isinstance(value, str)
-    if expected == "boolean":
-        return type(value) is bool
-    if expected == "integer":
-        return type(value) is int
-    if expected == "number":
-        return type(value) in (int, float)
-    if expected == "null":
-        return value is None
-    raise InvalidResponse("输出结构声明含不支持的类型")
+    if expected not in SCHEMA_TYPES:
+        raise InvalidResponse("输出结构声明含不支持的类型")
+    return matches_type(value, expected)
 
 
 def _validate(value: object, schema: object, path: str) -> None:
