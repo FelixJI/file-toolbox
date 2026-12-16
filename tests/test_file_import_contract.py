@@ -312,7 +312,9 @@ def test_cancel_interrupts_rename_preflight_before_all_stats(tmp_path, monkeypat
 
 
 def test_scan_parent_and_finished_queue_block_update(isolated, tmp_path, monkeypatch):
-    page = FileRenamerDialog()
+    owner = MainWindow()
+    owner._on_update_checked(UpdateCheckResult(UpdateCheckStatus.AVAILABLE, "9.9.9"))
+    page = owner._rename_tab
     source = tmp_path / "a.txt"
     source.write_text("synthetic")
     entered, release = threading.Event(), threading.Event()
@@ -326,27 +328,19 @@ def test_scan_parent_and_finished_queue_block_update(isolated, tmp_path, monkeyp
 
     monkeypatch.setattr(Path, "stat", held)
     page._queue_import([source], page._is_file_supported)
-    owner = SimpleNamespace(
-        _specs=(SimpleNamespace(attr="page"),),
-        page=page,
-        _pending_update=UpdateCheckResult(UpdateCheckStatus.AVAILABLE, "9.9.9"),
-        _download_request=None,
-        _close_requested=False,
-    )
-    owner._running_business_workers = lambda: MainWindow._running_business_workers(owner)
     warnings = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
     worker = page.worker
     try:
         until(entered.is_set)
         assert owner._running_business_workers() == [worker]
-        MainWindow._start_download(owner)
+        owner._start_download()
         assert warnings and owner._download_request is None
         release.set()
         assert worker.wait(5000)
         # OS线程已退出但finished尚未消费时仍禁止更新/下一轮。
         assert page.worker is worker and worker in owner._running_business_workers()
-        MainWindow._start_download(owner)
+        owner._start_download()
         assert len(warnings) == 2
         wait_page(page)
         assert page.worker is None and not owner._running_business_workers()
@@ -354,6 +348,7 @@ def test_scan_parent_and_finished_queue_block_update(isolated, tmp_path, monkeyp
         release.set()
         page._task.cancel()
         wait_page(page)
+        owner.close()
 
 
 @pytest.mark.parametrize("finished_in_queue", [False, True])
