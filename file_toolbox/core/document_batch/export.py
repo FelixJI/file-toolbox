@@ -38,16 +38,24 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal, cast
 
 from file_toolbox.common.store_lock import file_transaction_lock, lock_path_for
 from file_toolbox.core.rename_execution import rename_no_replace
 
+from .ai_fields import AcceptedField, accepted_map, check_accepted, validate_accepted_value
 from .comparison import Comparison, EvidenceGroup
 from .decisions import GroupState, ManualReview, ReviewDecisions, validate_decisions
 from .extraction import ExtractionInfo
-from .models import RootMap, ScanRecord, SourceRef, normalize_scan_path, validate_root_id
+from .models import (
+    RootMap,
+    ScanRecord,
+    SourceRef,
+    normalize_scan_path,
+    validate_category,
+    validate_root_id,
+)
 from .review import ReviewBinding, ReviewDocument, ReviewReport
 from .rules import _array, _object, _string, _unique_keys
 from .scanner import (
@@ -73,7 +81,6 @@ _REPORT_NAME_ATTEMPTS = 1000
 _EXPORT_LOCK_SIDECAR = ".file-toolbox-export"
 _EXPORT_LOCK_TIMEOUT_SECONDS = 10.0
 _EXPORT_LOCK_POLL_SECONDS = 0.25
-_MAX_CATEGORY = 64
 _MAX_ANCESTORS = 512
 ChainState = Literal["ok", "missing", "unsafe"]
 _PREVIOUS_STATUSES = frozenset({"published", "exists_same"})
@@ -82,18 +89,6 @@ ExportStatus = Literal[
     "publish", "published", "exists_same", "conflict", "skip", "unprocessed", "failed"
 ]
 TargetState = Literal["new", "same", "conflict"]
-
-
-def validate_category(name: str) -> None:
-    """分类是目标路径的单个目录名；拒绝分隔符、保留名、控制字符与工具内部名称。"""
-    if not name or name != name.strip() or len(name) > _MAX_CATEGORY or not name.isprintable():
-        raise ValueError("分类须为 1–64 位可见字符，且首尾无空白")
-    if name in {".", ".."} or name.lower().startswith((".file_toolbox", ".ft-", ".file-toolbox-")):
-        raise ValueError("分类不能使用工具内部或暂存名称")
-    if any(char in name for char in '\\/:*?"<>|') or name.endswith("."):
-        raise ValueError("分类不能含路径分隔符或 Windows 保留字符")
-    if os.name == "nt" and (Path(name).name != name or os.path.isreserved(name)):
-        raise ValueError("分类不能是 Windows 保留名称")
 
 
 def _key(relative: str) -> str:
@@ -195,6 +190,8 @@ class ExportItem:
     error: str | None = None
     members: tuple[SourceRef, ...] = ()
     """所属人工分组的全部成员（含未选），供报告对齐。"""
+    ai_fields: Mapping[str, AcceptedField] = field(default_factory=dict)
+    """已采纳的 AI 字段（按字段名）；与人工值、规则值分开保存。"""
 
     @property
     def source_sha256(self) -> str | None:
@@ -249,12 +246,27 @@ class ExportResult:
         return self.count("failed", "unprocessed", "conflict") > 0 or self.cancelled
 
 
-def _target_relative(category: str, source: SourceRef, root: Path) -> str:
-    """目标 = publish/<分类>/<relative_path>；单文件根（relative_path 为 .）用根文件名。"""
+def _target_relative(
+    category: str, source: SourceRef, root: Path, ai: Mapping[str, AcceptedField] = {}
+) -> str:
+    """目标 = publish/<分类>/<relative_path>；采纳了 AI 的名称/目标目录时改为
+    publish/<分类>/<target_dir>/<name>，名称必须保留原扩展名。"""
     validate_category(category)
     validate_root_id(source.root_id)
     relative = root.name if source.relative_path == "." else source.relative_path
-    parts = [PUBLISH_DIR, category, *relative.split("/")]
+    original = PurePosixPath(relative).name
+    directory = ai.get("target_dir")
+    name = ai.get("name")
+    if name is not None:
+        validate_accepted_value("name", name.value, source, original)
+        leaf = name.value
+    else:
+        leaf = original
+    if directory is not None:
+        validate_accepted_value("target_dir", directory.value, source)
+        parts = [PUBLISH_DIR, category, *directory.value.split("/"), leaf]
+    else:
+        parts = [PUBLISH_DIR, category, *relative.split("/")[:-1], leaf]
     if any("\\" in part or ":" in part or any(ord(char) < 32 for char in part) for part in parts):
         raise ValueError("目标路径含不允许的字符")
     if os.name == "nt" and any(
@@ -432,11 +444,22 @@ def _suggestion(doc: ReviewDocument, group: EvidenceGroup | None) -> Suggestion 
 
 
 def _category(
-    doc: ReviewDocument, group_state: GroupState, config: ExportConfig
+    doc: ReviewDocument,
+    group_state: GroupState,
+    config: ExportConfig,
+    ai: Mapping[str, AcceptedField],
 ) -> tuple[str | None, str, str]:
-    """返回 (分类, 理由码, 说明)；字段冲突或缺省均显式可见。"""
+    """返回 (分类, 理由码, 说明)；人工设置 > 已采纳的 AI 分类 > 已确认字段 > 缺省映射。
+    字段冲突或缺省均显式可见；AI 分类不会覆盖人工值。"""
     if doc.scan.source in config.manual:
         return config.manual[doc.scan.source], "manual_category", "人工设置的分类"
+    adopted = ai.get("category")
+    if adopted is not None:
+        try:
+            validate_category(adopted.value)
+        except ValueError:
+            return None, "ai_category_invalid", "采纳的 AI 分类不是有效分类名"
+        return adopted.value, "ai_category", f"采纳的 AI 建议分类（模型 {adopted.model or '未知'}）"
     named = doc.scan.fields.get(config.category_field) if config.category_field else None
     if named is not None and not named.conflict:
         try:
@@ -485,6 +508,7 @@ def plan_export(
     """只读计划：复核决定绑定、拦下扫描失败、解析分类并检查目标是否已存在；不写任何文件。"""
     validate_decisions(report, decisions)
     _check_scan_complete(report)
+    check_accepted(report, decisions.ai_fields, roots=roots)
     export_dir = check_export_location(roots, export_dir)
     docs = {doc.scan.source: doc for doc in report.documents}
     if any(source not in docs for source in config.manual):
@@ -522,6 +546,7 @@ def plan_export(
             manual_review=reviews.get(source),
             suggestion=_suggestion(doc, evidence.get(source)),
             members=tuple(group.members),
+            ai_fields=accepted_map(decisions.ai_fields, source),
         )
         if not selected:
             if group.state == "pending":
@@ -543,12 +568,12 @@ def plan_export(
                 reason="无可核验的扫描指纹，未导出",
             )
             continue
-        category, code, note = _category(doc, group.state, config)
+        category, code, note = _category(doc, group.state, config, base.ai_fields)
         if category is None:
             finalized[source] = replace(base, status="unprocessed", reason_code=code, reason=note)
             continue
         try:
-            target = _target_relative(category, source, roots.paths[source.root_id])
+            target = _target_relative(category, source, roots.paths[source.root_id], base.ai_fields)
         except ValueError as error:
             finalized[source] = replace(
                 base, status="unprocessed", reason_code="path_invalid", reason=str(error)
@@ -657,6 +682,7 @@ def _entry(item: ExportItem) -> dict[str, object]:
             "validity": review.validity,
         },
         "suggestion": item.suggestion.kind if item.suggestion is not None else None,
+        "ai_fields": {name: field.report_json() for name, field in sorted(item.ai_fields.items())},
         "differences": [
             {
                 "kind": comparison.kind,
@@ -694,6 +720,8 @@ class _Previous:
     fields: tuple[tuple[str, str, str, bool], ...] = ()
     """旧报告里的分类与命名字段（名、值、来源、是否冲突，按名排序）：命名规则或人工字段
     变化时旧报告不再代表当前结果。"""
+    ai_fields: tuple[tuple[str, str, str, bool], ...] = ()
+    """旧报告里已采纳的 AI 字段（字段名、值、来源模型、是否编辑过）；旧版报告无此键为空。"""
 
     @property
     def identity(self) -> tuple[object, ...]:
@@ -707,6 +735,7 @@ class _Previous:
             frozenset(self.members),
             self.category,
             self.fields,
+            self.ai_fields,
         )
 
 
@@ -803,6 +832,20 @@ def _load_reports(paths: Sequence[Path]) -> tuple[dict[SourceRef, _Previous], li
                     fields.append(
                         (name, _string(record, "value"), _string(record, "source"), _flag(record))
                     )
+                raw_ai, ai_fields = row.get("ai_fields", {}), []
+                if not isinstance(raw_ai, dict):
+                    raise ValueError("报告条目的 AI 字段无效")
+                for name, record in raw_ai.items():
+                    if not isinstance(record, dict) or not isinstance(record.get("edited"), bool):
+                        raise ValueError("报告条目的 AI 字段无效")
+                    evidence, model = record.get("evidence_ids", []), record.get("model")
+                    if (
+                        not isinstance(evidence, list)
+                        or not all(isinstance(item, str) for item in evidence)
+                        or not isinstance(model, str)
+                    ):
+                        raise ValueError("报告条目的 AI 字段无效")
+                    ai_fields.append((name, _string(record, "value"), model, record["edited"]))
                 ref = SourceRef(str(source["root_id"]), str(source["relative_path"]))
                 if ref in entries:
                     raise ValueError("报告中有重复来源")
@@ -829,6 +872,7 @@ def _load_reports(paths: Sequence[Path]) -> tuple[dict[SourceRef, _Previous], li
                             ),
                             category,
                             tuple(sorted(fields)),
+                            tuple(sorted(ai_fields)),
                         ),
                     )
                 )
@@ -1031,6 +1075,15 @@ def _changed_fields(entry: _Previous, item: ExportItem) -> list[str]:
     changed = [name for name in sorted(set(old) | set(now)) if old.get(name) != now.get(name)]
     if entry.category != item.category:
         changed.append("分类")
+    old_ai = {name: (value, model, edited) for name, value, model, edited in entry.ai_fields}
+    now_ai = {
+        name: (field.value, field.model, field.edited) for name, field in item.ai_fields.items()
+    }
+    changed.extend(
+        f"AI {name}"
+        for name in sorted(set(old_ai) | set(now_ai))
+        if old_ai.get(name) != now_ai.get(name)
+    )
     return changed
 
 

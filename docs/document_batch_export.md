@@ -121,6 +121,25 @@ GUI 中「指定为代表」支持跨组多选、逐组各指定一个代表；�
 须为 1，`type` 须为 `document_export_config`；`manual` 条目只引用 `root_id` + `relative_path`，
 不解析任何路径，引用不存在的来源会被拒绝。
 
+## 离线 CLI 请求建议（`--ai-*`）
+
+`document-batch` 可对**显式选中**的文件请求建议，流程与 GUI 相同（见[文档 AI 建议接口](document_ai.md#文档整理建议192)）：
+
+```text
+document-batch --root r=D:/docs --ai-config ai.json --ai-select "r:甲项目_2023_REF-123_V1.txt" \
+  --ai-mode empty --ai-preview preview.json            # 离线构建范围并展示将发送的内容，不联网、不写文件
+document-batch ... --ai-preview preview.json --yes    # 写入发送预览（含正文片段，分享前请脱敏；不覆盖）
+document-batch ... --ai-send preview.json --ai-output suggestions.json        # 只校验：重建内容与预览一致
+document-batch ... --ai-send preview.json --ai-output suggestions.json --yes  # 发送一次请求并新建建议文件
+```
+
+- `--ai-config` 显式给出服务配置（与设置页同格式），不读取用户设置；`--ai-select` 可重复，未指定就拒绝请求。
+- `--ai-mode` 为 `empty`（仅补空字段）、`conflicts`（仅处理冲突）或 `selected`（全部字段）。
+- `--ai-send` 指定的预览文件是发送授权：重建内容与预览不一致、文件/规则/服务配置已变化都拒绝发送；
+  发送前后按扫描快照核对输入文件，期间被改写即作废并提示重新扫描。
+- `--yes` 只控制本地写入与是否真的发出请求，缺省只读。建议文件与采纳分开：建议只保存原始结果与证据，
+  采纳仍在 GUI/人工决定中完成（决定文件的可选 `ai_fields`）。
+
 ## GUI 页面：分步复核工作区（#201）
 
 GUI 里只有一个 `document_batch` 工具，页面按四个步骤组织：① 扫描 → ② 归组与复核 → ③ 导出 → ④ 报告。
@@ -149,4 +168,7 @@ GUI 里只有一个 `document_batch` 工具，页面按四个步骤组织：① 
 
 ### 决定仍由人工作出
 
-页面没有 AI 或"自动决定"入口；扫描后所有分组一律待定，代表、补充协议、人工复核与人工分类都只能人工指定。
+页面没有“自动决定”入口；扫描后所有分组一律待定，代表、补充协议、人工复核与人工分类都只能人工指定。
+服务启用后出现的“AI 建议”面板只提供逐字段的建议值与证据（见[文档 AI 建议接口](document_ai.md#文档整理建议192)），
+采纳只写入导出计划且随时可撤销；重扫、更换来源根或规则，或修改缺省/补充协议分类、分类字段、
+人工分类都会使旧建议作废，已采纳的值仍可单独撤销。
