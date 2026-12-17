@@ -28,7 +28,7 @@ from file_toolbox.core.document_ai import (
 from file_toolbox.core.document_ai.scope import freeze_scope  # 包级未导出，直接取模块
 
 from .comparison import Comparison, OriginalSlice
-from .models import RootMap, SourceRef
+from .models import RootMap, ScanRecord, SourceRef
 from .relations_schema import ITEM_ID, ITEM_SCHEMA, OVERVIEW_EVIDENCE, SIDES, TASK
 from .review import ReviewReport
 
@@ -418,6 +418,13 @@ def input_guard(
     校验负责。返回 None 表示未变化；否则返回说明，调用方必须拒绝发送或拒绝采纳。
     """
     docs = {doc.scan.source: doc.scan for doc in report.documents}
+    return pair_guard(roots, docs, before, after)
+
+
+def pair_guard(
+    roots: RootMap, docs: Mapping[SourceRef, ScanRecord], before: SourceRef, after: SourceRef
+) -> Callable[[], str | None]:
+    """单次比较与批次共用文件状态检查，批次只需索引一次扫描记录。"""
     snapshot = tuple(
         (label, source, docs.get(source)) for label, source in (("A", before), ("B", after))
     )

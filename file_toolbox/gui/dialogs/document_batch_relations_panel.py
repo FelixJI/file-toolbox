@@ -30,6 +30,7 @@ from file_toolbox.core.document_batch.relations_decisions import (
     group_of,
     plan_choice,
 )
+from file_toolbox.core.document_batch.relations_result import RelationResult
 from file_toolbox.gui.dialogs.document_batch_relations import (
     RelationAction,
     RelationDialog,
@@ -213,6 +214,29 @@ class RelationsCoordinator(QObject):
         )
         if not dialog.isVisible():
             dialog.show()  # 非模态：主页面可见；会改动决定的按钮在主页面忙时被锁定
+
+    def show_batch_result(
+        self, pair: tuple[SourceRef, SourceRef], result: RelationResult, service: ServiceConfig
+    ) -> None:
+        """批量对话框复核：只打开所选材料之间已有的本地候选对并载入结果，不发送、不自动采纳。
+
+        只对当前这一对操作：先把它绑定到对话框与主页面快照，再由对话框按当前服务、输入与人工决定
+        重建请求核对；服务配置已变或核对不过就不载入。"""
+        tab = self._tab
+        review = tab._review
+        if review is None:
+            tab.lbl_status.setText("扫描结果已失效，未打开候选关系；请重新扫描。")
+            return
+        if service != self._service():
+            tab.lbl_status.setText("AI 服务配置在批量建议之后已变更：结果未载入，请重新请求。")
+            return
+        existing = _find(review.report, pair[0], pair[1])
+        if existing is None:
+            tab.lbl_status.setText("这一对已不在当前扫描的候选关系中，未打开；请重新准备批量预览。")
+            return
+        self._show(existing)
+        if self._dialog is not None and not self._dialog.adopt_result(result):
+            tab.lbl_status.setText("批量结果未载入：请在候选关系对话框里查看原因，必要时重新分析。")
 
     # ------------------------------------------------------------------ 动作
     def _displayed(self) -> tuple[RelationDialog, Comparison] | None:

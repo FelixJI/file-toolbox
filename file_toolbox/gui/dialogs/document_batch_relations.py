@@ -40,6 +40,7 @@ from file_toolbox.core.document_ai import (
     AnalysisPreview,
     CredentialResolver,
     DocumentAIError,
+    NotEnabled,
     ServiceConfig,
     environment_credential,
 )
@@ -368,6 +369,55 @@ class RelationDialog(QDialog):
         self._sync_actions()
         self.analysis_started.emit(worker)  # 宿主先登记（TaskLifecycle：track 严格先于 start）
         worker.start()
+        return True
+
+    def adopt_result(self, result: RelationResult) -> bool:
+        """载入批量对话框已拿到的这一对的结果（不发送）。
+
+        ``request.key`` 只认方向与片段 ID，不含事实、证据正文与配置；所以这里按当前候选对、当前
+        服务与当前人工决定重建请求，逐项核对比较对象、实际发送范围与事实，任一不同即丢弃。"""
+        if self.busy or self._host_busy or self._comparison is None:
+            self._set_status("对话框正忙或未绑定候选对，未载入批量结果。")
+            return False
+        self._refresh_service()
+        if not self._config.enabled:
+            self._set_status("文档 AI 未启用：未载入批量结果；本地差异不受影响。")
+            return False
+        if self._input_guard is not None and (changed := self._input_guard()) is not None:
+            self._set_status(f"输入已变化：{changed}（批量结果未载入）")
+            return False
+        try:
+            request, _preview = prepare_relation(
+                self._config, self._comparison, extra_facts=self._extra_facts
+            )
+        except (NotEnabled, RelationError, ValueError) as error:
+            self._set_status(f"无法核对批量结果：{error}")
+            return False
+        sent = result.request
+        same_pair = sent.comparison is self._comparison or sent.comparison == self._comparison
+        if (
+            not same_pair
+            or sent.scope != request.scope
+            or sent.facts != request.facts
+            or sent.local_changes != request.local_changes
+        ):
+            self._set_status(
+                "批量结果与当前候选对的输入、服务配置或人工决定不一致，已丢弃；请重新请求。"
+            )
+            return False
+        self._clear_pending()
+        self._token += 1
+        self._request = request
+        self._input_key = request.key
+        self._result = result
+        self._stale = False
+        self._render_result()
+        self.tabs.setCurrentWidget(self.page_model)
+        self._set_status(
+            "已载入批量建议的结果：请对照原文核对后记录人工判断；未确认前不改任何分组。"
+        )
+        self.analyzed.emit(result)
+        self._sync_actions()
         return True
 
     def _on_swap(self) -> None:
