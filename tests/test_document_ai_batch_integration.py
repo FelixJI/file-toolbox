@@ -12,7 +12,7 @@ import pytest
 from document_batch_gui_helpers import make_tab, row_of, scan
 from document_batch_gui_helpers import quiet_boxes as _quiet_boxes
 from PySide6.QtCore import QItemSelectionModel
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QFileDialog
 from test_document_ai_batch_dialog import PLAN, _result
 from test_document_batch_gui_ai import A, B, _enable, _Server, _write
 from test_document_batch_relations import fragment, make_comparison
@@ -103,6 +103,55 @@ def test_batch_entry_previews_offline_sends_after_confirm_and_reviews_into_main_
         assert tab._batch_sets == {} and not tab._batch_fresh()
         assert not dlg._authorized and not dlg.btn_send.isEnabled()
         assert "回主页面重新打开" in dlg.status.text()
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("reload_file", [False, True])
+def test_batch_result_rejection_survives_refresh_and_reopen(
+    app, tmp_path, monkeypatch, quiet_boxes, reload_file
+):
+    server = _Server()
+    _enable(monkeypatch, tmp_path, server)
+    _write(tmp_path)
+    path = tmp_path / "batch.json"
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *args: (str(path), ""))
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
+    try:
+        tab = make_tab(monkeypatch, tmp_path)
+        tab.edt_default.setText("合同")
+        scan(app, tab)
+        tab.table.selectRow(row_of(tab, A))
+        tab.btn_ai_batch.click()
+        dlg = tab._batch_dialog
+        _idle(app, dlg)
+        dlg.btn_send.click()
+        _idle(app, dlg)
+        if reload_file:
+            dlg.btn_save.click()
+            assert path.exists()
+            dlg.close()
+            scan(app, tab)
+            tab.btn_ai_load.click()
+        else:
+            dlg.btn_review.click()
+        assert tab._suggestions is not None, quiet_boxes
+        source = tab._ai_source
+        document = tab._suggestions.for_source(source)
+        assert document.field("category").adoptable
+        tab.ai_table.selectRow(0)
+        tab.btn_ai_reject.click()
+        assert tab._suggestions.is_rejected(source, "category")
+        if not reload_file:
+            dlg.btn_save.click()
+            assert path.exists()
+            dlg.close()
+            scan(app, tab)
+            tab.btn_ai_load.click()
+        assert tab._suggestions.is_rejected(source, "category")
+        tab.btn_ai_adopt_all.click()
+        assert all(one.name != "category" for one in tab._decisions.ai_fields)
+        assert len(server.requests) == 1
     finally:
         server.close()
 

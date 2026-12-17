@@ -82,7 +82,6 @@ from file_toolbox.core.document_batch import (
     load_decisions,
     load_export_config,
     load_rules,
-    load_suggestions,
     plan_export,
     reject_fields,
     to_accepted,
@@ -91,6 +90,7 @@ from file_toolbox.core.document_batch import (
     write_decisions,
     write_suggestions,
 )
+from file_toolbox.core.document_batch.ai_batch import load_for_review
 from file_toolbox.core.document_batch.ai_fields import FIELD_LABELS, accepted_map, original_name
 from file_toolbox.core.document_batch.decisions import Approval, Signature, Validity
 from file_toolbox.core.document_batch.extraction import extract_text
@@ -1579,6 +1579,7 @@ class DocumentBatchTab(QWidget):
         if self._stale("ai_send", revision):
             return
         self._ai_scope = None
+        self._batch_sets.clear()
         self._suggestions = outcome.suggestions
         self._ai_context = self._category_context()
         counts = {"valid": 0, "pending": 0, "invalid": 0, "empty": 0}
@@ -1811,12 +1812,17 @@ class DocumentBatchTab(QWidget):
             return
         decisions, document, name = picked
         assert self._suggestions is not None
+        previous = self._suggestions
         self._suggestions = self._suggestions.with_rejected(
             {
                 *self._suggestions.rejected,
                 (f"{document.source.root_id}:{document.source.relative_path}", name),
             }
         )
+        if self._batch_sets.get(document.source) is previous:
+            self._batch_sets[document.source] = self._suggestions
+            if self._batch_dialog is not None:
+                self._batch_dialog.record_rejection(document.source, previous, name)
         label = FIELD_LABELS.get(name, name)
         changed, kept = self._ai_undo_adopted(decisions, document.source, name)
         if kept:
@@ -1926,10 +1932,17 @@ class DocumentBatchTab(QWidget):
             config = self._config()
             if config is None:
                 raise ValueError("请先修正导出配置")
-            self._suggestions = load_suggestions(Path(path), review.report, config)
+            loaded = load_for_review(Path(path), review.report, config)
+            if not loaded:
+                raise ValueError("批次没有可复核的成功项")
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "建议无效", str(error))
             return
+        self._batch_sets.clear()
+        if isinstance(loaded, tuple):
+            self._on_batch_review(loaded)
+            return
+        self._suggestions = loaded
         self._ai_context = self._category_context()
         self._refresh_ai_panel()
         self.lbl_status.setText(

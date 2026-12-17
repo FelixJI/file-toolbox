@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -32,7 +33,14 @@ from PySide6.QtWidgets import (
 )
 
 from file_toolbox.core.document_ai import SuggestionCache
-from file_toolbox.core.document_batch import FieldBatch, FieldBatchResult, write_batch_suggestions
+from file_toolbox.core.document_batch import (
+    FieldBatch,
+    FieldBatchOutcome,
+    FieldBatchResult,
+    SourceRef,
+    SuggestionSet,
+    write_batch_suggestions,
+)
 from file_toolbox.gui.dialogs.document_ai_batch_settings import (
     BatchSettings,
     BatchSettingsPanel,
@@ -279,6 +287,7 @@ class DocumentAIBatchDialog(QDialog):
             self.status.setText("任务尚未结束：完成后再重新准备预览。")
             return
         self._revoke()
+        self._sync()
         self._pending = None
         if self._context is None:
             self._context_stale = (
@@ -665,6 +674,27 @@ class DocumentAIBatchDialog(QDialog):
             )
             return
         self.review_requested.emit(items)
+
+    def record_rejection(self, source: SourceRef, previous: SuggestionSet, name: str) -> None:
+        """只同步仍对应当前复核结果的拒绝，不覆盖已经重跑的建议。"""
+        if self._plan is None or self._plan.mode != BatchMode.FIELDS:
+            return
+        for row, outcome in enumerate(self._merged().outcomes):
+            if (
+                isinstance(outcome, FieldBatchOutcome)
+                and outcome.source == source
+                and outcome.suggestions == previous
+            ):
+                original = self._outcomes.get(row)
+                if isinstance(original, FieldBatchOutcome) and original.suggestions is not None:
+                    old = original.suggestions
+                    self._outcomes[row] = replace(
+                        original,
+                        suggestions=old.with_rejected(
+                            {*old.rejected, (f"{source.root_id}:{source.relative_path}", name)}
+                        ),
+                    )
+                return
 
     def _save(self) -> None:
         if (

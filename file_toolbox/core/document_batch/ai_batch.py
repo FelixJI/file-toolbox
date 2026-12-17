@@ -38,6 +38,7 @@ from .review import ReviewReport
 from .rules import _array, _object, _string, _unique_keys
 from .scanner import check_cancel
 from .suggestions import (
+    _MAX_SUGGESTION_BYTES,
     MODE_LABELS,
     SCHEMA_VERSION,
     SUGGESTIONS_TYPE,
@@ -468,7 +469,7 @@ def write_batch_suggestions(
     )
 
 
-def _batch_items(path: Path, label: str) -> tuple[str, ScopeMode, list[dict[str, object]]]:
+def _read_result(path: Path) -> object:
     with path.open("rb") as stream:
         data = stream.read(_MAX_BATCH_BYTES + 1)
     if len(data) > _MAX_BATCH_BYTES:
@@ -477,7 +478,15 @@ def _batch_items(path: Path, label: str) -> tuple[str, ScopeMode, list[dict[str,
         raw: object = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_unique_keys)
     except (ValueError, RecursionError) as error:
         raise ValueError("批次建议文件须为无重复键的 UTF-8 JSON") from error
-    header = _object(raw, {"schema_version", "type", "model", "mode", "items"}, label)
+    if len(data) > _MAX_SUGGESTION_BYTES and not (
+        isinstance(raw, dict) and raw.get("type") == BATCH_SUGGESTIONS_TYPE
+    ):
+        raise ValueError("建议文件超过大小上限")
+    return raw
+
+
+def _batch_items(raw: object) -> tuple[str, ScopeMode, list[dict[str, object]]]:
+    header = _object(raw, {"schema_version", "type", "model", "mode", "items"}, "批次建议文件")
     if (
         header.get("schema_version") != SCHEMA_VERSION
         or header.get("type") != BATCH_SUGGESTIONS_TYPE
@@ -496,7 +505,7 @@ def _batch_items(path: Path, label: str) -> tuple[str, ScopeMode, list[dict[str,
 def read_batch_statuses(path: Path) -> dict[SourceRef, Status]:
     """只读逐项状态（供“只重跑失败项”）；不核对建议，不读取配置。"""
     statuses: dict[SourceRef, Status] = {}
-    for entry in _batch_items(path, "批次建议文件")[2]:
+    for entry in _batch_items(_read_result(path))[2]:
         source = _source(entry.get("source"), "来源")
         status = entry.get("status")
         if status not in _STATUS or source in statuses:
@@ -505,15 +514,31 @@ def read_batch_statuses(path: Path) -> dict[SourceRef, Status]:
     return statuses
 
 
+def load_for_review(
+    path: Path, report: ReviewReport, config: ExportConfig
+) -> SuggestionSet | tuple[tuple[SourceRef, SuggestionSet], ...]:
+    """单次和批量文件共用入口，只解析一次，按声明类型走各自的完整校验。"""
+    raw = _read_result(path)
+    if isinstance(raw, dict) and raw.get("type") == BATCH_SUGGESTIONS_TYPE:
+        return _batch_suggestions(raw, report, config)
+    return parse_suggestions_file(raw, report, config)
+
+
 def load_batch_suggestions(
     path: Path, report: ReviewReport, config: ExportConfig
 ) -> tuple[tuple[SourceRef, SuggestionSet], ...]:
     """载入成功的单项建议并按当前扫描与配置逐份重新核对；失败/取消/跳过项不返回。
 
     跨项目标同名校验与 ``run_field_batch`` 一致：GUI 载入的结论与 CLI 当时的结果口径相同。"""
+    return _batch_suggestions(_read_result(path), report, config)
+
+
+def _batch_suggestions(
+    raw: object, report: ReviewReport, config: ExportConfig
+) -> tuple[tuple[SourceRef, SuggestionSet], ...]:
     sources: list[SourceRef] = []
     sets: list[SuggestionSet] = []
-    model, mode, items = _batch_items(path, "批次建议文件")
+    model, mode, items = _batch_items(raw)
     seen: set[SourceRef] = set()
     for entry in items:
         source = _source(entry.get("source"), "来源")
