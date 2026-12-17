@@ -143,7 +143,7 @@ _REF_WORD = re.compile(r"引用|参见|参照|详见|另见|依据|根据|转自
 _YEAR_UNITS = re.compile(
     r"^(?:万元|亿元|元|万|亿|美元|美金|人民币|份|天|日|人|个|条|页|米|吨|次|%)"
 )
-_NAME_TOKEN = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]+")
+_NAME_TOKEN = re.compile(r"[^\W_]+")  # 所有语种的字母和数字，下划线分隔片段
 _REF_HINT = "证据疑似引用其他文件（引用/参见/依据），不能直接作为本文件的值"
 _PDF_CHUNK_CHARS = 240
 _SENTENCE_END = re.compile(r"(?<=[。；;！？!?])\s*")
@@ -943,27 +943,26 @@ def _verify_value(
         )
     )
     compact = _norm(value)
+    # 只用单个引用片段核验，不拼接：跨块凑出来的值（“REF-”+“888”）不算有证据
     cited_texts = [item.block_text(one) for one in cited_ids]
-    cited_norm = _norm(" ".join(cited_texts))
     needles = [compact]
     if name == "year":
-        # 年度按单个片段核验（拼接两个无关片段可能凑出年度）：独立数字、非金额/数量
+        # 年度：独立数字、非金额/数量（按单片段）
         hint = _year_hint(value, cited_texts)
         if hint:
             return hint
     if name == "name":
         stem = value.rsplit(".", 1)[0] if "." in value else value
-        tokens = [one for one in _NAME_TOKEN.findall(stem) if len(_norm(one)) >= 2]
-        if not tokens and len(compact) < 2:
-            return "名称没有有意义的片段，待核实"
+        # 去掉扩展名后的全部片段都核验（中文纯文字、单字、数字都算），每个片段可由不同块支撑；
+        # 但没有任何有意义（≥2 字符）片段的名称，要求整个名称（含扩展名）出现在证据里
+        tokens = _NAME_TOKEN.findall(stem)
+        if not any(len(_norm(one)) >= 2 for one in tokens):
+            tokens = []
+            if len(compact) < 2:
+                return "名称没有有意义的片段，待核实"
         missing = [one for one in tokens if _norm(one) not in haystack]
         if missing or (not tokens and compact not in haystack):
             return f"名称片段「{missing[0] if missing else compact}」未在证据或文件名中出现，待核实"
-        # 文件名可来自路径，但含数字的片段不能来自对其他文件的引用
-        for one in tokens:
-            if any(char.isdigit() for char in one) and _context_verdict(block_texts, _norm(one)):
-                return _REF_HINT
-        # 每个片段都要在引用的证据里出现；没有片段时要求整个主干出现
         needles = [_norm(one) for one in tokens] or [compact]
     if name == "target_dir":
         parts = [part for part in value.split("/") if part]
@@ -982,22 +981,20 @@ def _verify_value(
         needles = [_norm(part) for part in parts if _norm(part) not in path_dirs] or [
             _norm(parts[0])
         ]
+    # 逐片段核对引用上下文：模型引用的任一证据片段里，该值/名称片段所在分句含引用词，
+    # 就可能是其他文件的值（如附件标题），不能直接采纳——名称的每个片段都查，不只含数字的
     for needle in needles:
-        # 年度只在单个引用片段里找（不拼接）：两段各凑半个数字不算出现在证据里
-        present = (
-            any(needle in _norm(text) for text in cited_texts)
-            if name == "year"
-            else needle in cited_norm
-        )
-        if not present:
+        hint = _context_verdict(cited_texts, needle)
+        if hint:
+            return hint
+    for needle in needles:
+        # 每个完整值/片段都必须在单个引用片段内出现（年度亦然）：跨块凑出来的值不算有证据
+        if not any(needle in _norm(text) for text in cited_texts):
             if needle not in haystack:
                 return "建议值未在所给证据或文件名中出现，待核实"
             if not cited_ids:
                 return "模型未引用支撑该值的证据，待核实"
             return "引用的证据片段中未找到该值，待核实"
-    hint = _context_verdict(block_texts, compact)
-    if hint:
-        return hint
     named = item.fields.get(name)
     if named is not None and named.selected.value != value:
         return f"与已有值「{named.selected.value}」（{named.selected.source}）不同，待核实"

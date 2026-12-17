@@ -1640,3 +1640,71 @@ def test_suggestion_file_rejects_non_string_state_and_duplicate_item_ids(tmp_pat
     path.write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
     with pytest.raises(ValueError, match="条目编号重复"):
         load_suggestions(path, report, ExportConfig())
+
+
+def test_attachment_titles_and_values_spanning_blocks_stay_pending(tmp_path: Path) -> None:
+    """名称取自附件标题（纯文字片段）→ 待核实；跨两个证据块拼出的编号 → 待核实；
+    多片段名称可由不同块分别支撑，单字片段同样要核验。"""
+    one = SourceRef("r", "说明.txt")
+    attached = _scope_for(
+        tmp_path, {"说明.txt": "参见附件《采购合同》。本文件是情况说明。"}, sources=[one]
+    )
+    cited = _block_of(attached, "采购合同")
+    parsed = _parse(
+        attached,
+        _suggest("d1", _data(name="采购合同.txt", field_evidence={"name": [cited]}), [cited]),
+    )
+    field = parsed.documents[0].field("name")
+    assert field.state == "pending" and "引用其他文件" in field.reason
+    assert "name" not in {one.name for one in to_accepted(parsed.documents[0], "m")}
+
+    split = _scope_for(
+        tmp_path,
+        {"编号.txt": "本文件编号：REF-\n\n888天后付款。"},
+        sources=[SourceRef("r", "编号.txt")],
+    )
+    head, tail = _block_of(split, "REF-"), _block_of(split, "888天")
+    assert head != tail
+    parsed = _parse(
+        split,
+        _suggest(
+            "d1",
+            _data(document_number="REF-888", field_evidence={"document_number": [head, tail]}),
+            [head, tail],
+        ),
+    )
+    field = parsed.documents[0].field("document_number")
+    assert field.state == "pending" and "未找到该值" in field.reason
+
+    combined = _scope_for(
+        tmp_path, {"说明.txt": "甲方采购\n\n本文件为合同说明\n\n文件 A"}, sources=[one]
+    )
+    buy, explain, letter = (
+        _block_of(combined, needle) for needle in ("甲方采购", "合同说明", "文件 A")
+    )
+    parsed = _parse(
+        combined,
+        _suggest(
+            "d1",
+            _data(name="采购_合同说明.txt", field_evidence={"name": [buy, explain]}),
+            [buy, explain],
+        ),
+    )
+    assert parsed.documents[0].field("name").state == "valid"  # 不同块分别支撑两个片段
+    parsed = _parse(
+        combined,
+        _suggest(
+            "d1",
+            _data(name="A_合同.txt", field_evidence={"name": [letter, explain]}),
+            [letter, explain],
+        ),
+    )
+    assert parsed.documents[0].field("name").state == "valid", (  # 单字片段在引用的证据里
+        parsed.documents[0].field("name").reason
+    )
+    parsed = _parse(
+        combined,
+        _suggest("d1", _data(name="A_合同.txt", field_evidence={"name": [explain]}), [explain]),
+    )
+    field = parsed.documents[0].field("name")
+    assert field.state == "pending" and "未找到该值" in field.reason  # 单字片段不能跳过
