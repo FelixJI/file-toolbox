@@ -50,6 +50,10 @@ uv run --offline --frozen --no-sync file-toolbox document-batch --review --root 
 
 ## 人工决定 v1
 
+可选的 `relations` 数组按材料对记录有方向的候选关系。同一对只保留一条，交换方向再改判会替换原记录。
+记录包括 `before`、`after`、`relation`、`source`、`basis`、`confidence`。模型建议采纳时只写入本地依据摘要和证据定位信息，不复制模型自由文本。旧文件缺少该数组表示没有关系记录。
+关系独立于分组和人工审核，CLI 与桌面都以保存的组和代表决定实际导出范围。参见[比较两份材料](document_batch_export.md#比较两份材料)。
+
 人工值独立于匹配建议。编辑草稿的 `groups` 和 `manual_reviews`，不编辑 `binding`。文件根为 `schema_version: 1` / `type: document_review_decisions`：
 
 - `binding` 包含审阅规则版本、根 ID、有序命名规则、**纳入本次审阅**的人工命名值、各材料的相对来源、#187 指纹、扫描状态与命名候选，以及影响扫描覆盖的失败项。再次显式扫描后重建并对照；新增、移除、内容或字段变化、规则更改都会使旧决定失效。仅改 mtime 不使相同字节失效。相同根 ID 可迁移到内容、路径和绑定字段都相同的新根，无需复用原绝对路径。

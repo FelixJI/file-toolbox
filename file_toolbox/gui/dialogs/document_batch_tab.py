@@ -94,6 +94,8 @@ from file_toolbox.core.document_batch import (
 from file_toolbox.core.document_batch.ai_fields import FIELD_LABELS, accepted_map, original_name
 from file_toolbox.core.document_batch.decisions import Approval, Signature, Validity
 from file_toolbox.core.document_batch.extraction import extract_text
+from file_toolbox.core.document_batch.relations_decisions import relations_of
+from file_toolbox.core.document_batch.relations_schema import RELATION_LABELS
 from file_toolbox.core.document_batch.suggestions import MODE_LABELS
 from file_toolbox.gui.dialogs.document_batch_panels import (
     AiPreviewDialog,
@@ -101,6 +103,10 @@ from file_toolbox.gui.dialogs.document_batch_panels import (
     group_caption,
     member_caption,
     member_role,
+)
+from file_toolbox.gui.dialogs.document_batch_relations_panel import (
+    COMPARE_KIND,
+    RelationsCoordinator,
 )
 from file_toolbox.gui.task_lifecycle import TaskLifecycle
 from file_toolbox.gui.workers.document_batch_worker import (
@@ -179,6 +185,7 @@ _WIDGET_NAMES = (
     "btn_pending",
     "btn_reviewed",
     "btn_supplement",
+    "btn_relations",
     "btn_apply_review",
     "btn_clear_review",
     "btn_category",
@@ -268,6 +275,7 @@ class DocumentBatchTab(QWidget):
         self._ai_confirming = False
         self._ai_finished_sender: QObject | None = None
         """发送预览确认框是嵌套事件循环：worker 的 finished 会先于确认结果到达，先暂存再收尾。"""
+        self._relations = RelationsCoordinator(self)
         self._build_ui()
         self._connect()
         self._sync_actions()
@@ -497,6 +505,11 @@ class DocumentBatchTab(QWidget):
         self.btn_pending = QPushButton("设为待定")
         self.btn_reviewed = QPushButton("指定为代表")
         self.btn_supplement = QPushButton("设为补充协议")
+        self.btn_relations = QPushButton("候选关系…")
+        self.btn_relations.setObjectName("btn_relations")
+        self.btn_relations.setToolTip(
+            "选中两行（靠上者为 A、靠下者为 B）后比较并记录候选关系；可拆组或保留全部"
+        )
         for column, button in enumerate(
             (
                 self.btn_split,
@@ -504,6 +517,7 @@ class DocumentBatchTab(QWidget):
                 self.btn_pending,
                 self.btn_reviewed,
                 self.btn_supplement,
+                self.btn_relations,
             )
         ):
             grid.addWidget(button, column // 3, column % 3)
@@ -582,6 +596,7 @@ class DocumentBatchTab(QWidget):
             (self.btn_supplement, "supplement"),
         ):
             button.clicked.connect(lambda _checked=False, kind=action: self._regroup(kind))
+        self.btn_relations.clicked.connect(self._relations.open)
         self.btn_apply_review.clicked.connect(self._apply_review)
         self.btn_clear_review.clicked.connect(self._clear_review)
         self.btn_category.clicked.connect(self._set_category)
@@ -594,6 +609,7 @@ class DocumentBatchTab(QWidget):
     def _changed(self, *, rescan: bool = False) -> None:
         """任何输入或决定变化都使预览失效；根/规则变化还要求重新扫描。"""
         self._revision += 1
+        self._relations.decisions_changed(self._revision)  # 关系对话框：在途/已显示的模型建议作废
         # 原文预览只取决于所选文件与报告版本：决定变更不作废它，_sync_preview 按身份重新校验。
         if rescan:
             self._invalidate_preview()
@@ -612,6 +628,7 @@ class DocumentBatchTab(QWidget):
             self._input_revision += 1
             self._review = None
             self._decisions = None
+            self._relations.input_changed()  # 在途按需比较作废，关系对话框关闭
             # 原始建议与发送范围绑定在旧扫描上：重扫后作废，可从建议文件重新加载。
             self._suggestions = None
             self._ai_scope = None
@@ -820,9 +837,10 @@ class DocumentBatchTab(QWidget):
         """消费 worker 的真实 finished；已确认的 AI 发送要等到这一刻才启动（页面空闲）。"""
         if not self._task.finish(sender):
             return
-        self._pending = None
+        pending, self._pending = self._pending, None
         self._sync_actions()
-        if self._ai_scope is not None:
+        # 只有范围构建任务自己收尾才续接发送；关系对话框线程的 finished 不得触发 AI 发送。
+        if pending is not None and pending[0] == "ai_scope" and self._ai_scope is not None:
             self._ai_send()
 
     def _stale(self, kind: str, revision: int) -> bool:
@@ -842,6 +860,7 @@ class DocumentBatchTab(QWidget):
         self._inputs.setEnabled(idle)
         self._export_inputs.setEnabled(idle)
         self._decision_controls.setEnabled(idle)
+        self._relations.host_busy_changed(not idle)
         reviewed = idle and self._review is not None and self._decisions is not None
         current = reviewed and self._plan is not None and self._plan[0] == self._revision
         self.btn_scan.setEnabled(idle)
@@ -894,6 +913,7 @@ class DocumentBatchTab(QWidget):
         if self._stale("review", revision):
             return
         roots, rules, report = result.roots, result.rules, result.report
+        self._relations.input_changed()
         self._review = _Review(self._input_revision, roots, rules, report)
         self._invalidate_preview()  # 新报告：旧报告的在途读取不得回写
         self._decisions = draft_decisions(report)
@@ -1949,6 +1969,9 @@ class DocumentBatchTab(QWidget):
             self._on_ai_scoped(result, revision)
         elif kind == "ai_send" and isinstance(result, SendOutcome):
             self._on_ai_sent(result, revision)
+        elif kind == COMPARE_KIND:
+            # 由页面槽以 self.sender() 上报任务中心：Coordinator 自己不是信号接收者。
+            self._relations.compared(result, revision, sender)
         elif kind == "execute" and isinstance(result, ExportResult):
             self._on_executed(result, revision)
         else:
@@ -2183,6 +2206,14 @@ class DocumentBatchTab(QWidget):
         if review is not None:
             lines.append(
                 f"人工复核：签章{_LABELS[review.signature]} 确认{_LABELS[review.approval]} 有效{_LABELS[review.validity]}"
+            )
+        for relation in relations_of(decisions, source) if decisions else ():
+            # 已记录的候选关系离线可读（随人工决定保存），不依赖 AI 状态。
+            direction = "→" if relation.before == source else "←"
+            other = relation.after if relation.before == source else relation.before
+            lines.append(
+                f"候选关系 {direction} {other.relative_path}：{RELATION_LABELS.get(relation.relation, relation.relation)}"
+                f"（{'模型建议' if relation.source == 'model' else '人工判断'}）{relation.basis}"
             )
         self._ai_source = source
         self._refresh_ai_panel()
@@ -2447,6 +2478,7 @@ class DocumentBatchTab(QWidget):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """协作取消后异步等待 finished，保留窗口及正在写入的线程。"""
+        self._relations.close_dialog()  # 先关关系对话框：其线程已由 TaskLifecycle 跟踪，关闭会被一起延迟
         if self._task.defer_close(event):
             self.lbl_status.setText("正在等待后台任务安全结束，完成后自动关闭…")
             return

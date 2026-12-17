@@ -161,6 +161,9 @@ uv run file-toolbox document-batch --root 'a=./目录甲' --review --output ./�
 审阅预览不显示正文；显式写出的报告含差异原文，分享前请脱敏。签章、审批、有效性和检索代表都由人确认，
 工具不自动删除、覆盖或替换材料。见[离线审阅、差异契约及人工决定样例](docs/document_batch_review.md)。
 
+要比较两个版本，在「归组与复核」中选中两行，打开[候选关系](docs/document_batch_export.md#比较两份材料)。
+可离线核对原文、记录关系或保留两份。可选的 AI 解读需要单独预览和确认发送。
+
 ```powershell
 uv run file-toolbox document-batch --root 'a=./目录甲' --review --decisions ./人工决定.json --export-dir ./导出
 uv run file-toolbox document-batch --root 'a=./目录甲' --review --decisions ./人工决定.json --export-dir ./导出 --yes
