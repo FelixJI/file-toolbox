@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import re
 import stat
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Literal, cast
@@ -276,25 +276,35 @@ def _valid_category(value: str) -> bool:
     return True
 
 
-def known_categories(report: ReviewReport, config: ExportConfig) -> tuple[str, ...]:
-    """用户已有的分类：缺省、补充协议、人工分类与已确认的分类字段值。"""
-    found = {config.default_category, config.supplement_category, *config.manual.values()}
+def known_categories(
+    report: ReviewReport, config: ExportConfig, selected: Iterable[SourceRef] = ()
+) -> tuple[str, ...]:
+    """可发给模型的候选分类：缺省、补充协议、**选中文件**的人工分类与已确认的分类字段值。
+
+    不从其他未选文件取任何值（人工分类、目录/项目名等），避免把未选文件的信息发给服务；
+    数量上限只作用于这份外发清单，不影响文件自身已有分类的合法性。"""
+    base = {config.default_category, config.supplement_category}
+    wanted = set(selected)  # 调用方可传生成器：只遍历一次
+    base.update(category for source, category in config.manual.items() if source in wanted)
+    fixed = sorted(name for name in base if _valid_category(name))
     if config.category_field:
         for doc in report.documents:
+            if doc.scan.source not in wanted:
+                continue
             named = doc.scan.fields.get(config.category_field)
-            if named is not None and not named.conflict:
-                found.add(named.selected.value)
-    return tuple(sorted(name for name in found if _valid_category(name))[:_MAX_KNOWN_CATEGORIES])
+            if named is not None and not named.conflict and named.selected.value not in base:
+                base.add(named.selected.value)
+    # 缺省/补充协议/人工分类始终在清单里，上限只截断文件推导出的部分
+    extra = sorted(name for name in base - set(fixed) if _valid_category(name))
+    return (*fixed, *extra[: max(0, _MAX_KNOWN_CATEGORIES - len(fixed))])
 
 
-def current_category(
-    doc: ReviewDocument, config: ExportConfig, categories: Collection[str]
-) -> str | None:
-    """不含 AI 的当前分类依据：人工 > 已确认字段；落到缺省时为 None。"""
+def current_category(doc: ReviewDocument, config: ExportConfig) -> str | None:
+    """不含 AI 的当前分类依据：人工 > 合法且无冲突的分类字段值；落到缺省时为 None。"""
     if doc.scan.source in config.manual:
         return config.manual[doc.scan.source]
     named = doc.scan.fields.get(config.category_field) if config.category_field else None
-    if named is not None and not named.conflict and named.selected.value in categories:
+    if named is not None and not named.conflict and _valid_category(named.selected.value):
         return named.selected.value
     return None
 
@@ -305,9 +315,7 @@ def _named(doc: ReviewDocument, config: ExportConfig, name: str) -> NamedField |
     return doc.scan.fields.get(name)
 
 
-def requested_fields(
-    doc: ReviewDocument, mode: ScopeMode, config: ExportConfig, categories: Collection[str]
-) -> tuple[str, ...]:
+def requested_fields(doc: ReviewDocument, mode: ScopeMode, config: ExportConfig) -> tuple[str, ...]:
     """按范围模式逐字段决定请求哪些字段：``empty`` 只请求没有值的，``conflict`` 只请求冲突的。"""
     if mode == "selected":
         return FIELD_NAMES
@@ -319,7 +327,7 @@ def requested_fields(
                 chosen.append(name)
             continue
         if name == "category":
-            empty = current_category(doc, config, categories) is None
+            empty = current_category(doc, config) is None
         else:
             empty = named is None or not named.selected.value
         if empty:
@@ -342,11 +350,7 @@ def plan_selection(
         raise ValueError("选中项不在当前扫描中；请重新扫描")
     if mode not in MODE_LABELS:
         raise ValueError("未知的范围模式")
-    categories = set(known_categories(report, config))
-    planned = [
-        (docs[source], requested_fields(docs[source], mode, config, categories))
-        for source in unique
-    ]
+    planned = [(docs[source], requested_fields(docs[source], mode, config)) for source in unique]
     kept = tuple((doc, names) for doc, names in planned if names)
     if not kept:
         raise ValueError(f"选中项中没有符合「{MODE_LABELS[mode]}」的字段")
@@ -579,8 +583,7 @@ def build_scope(
             f"选中 {len(planned)} 个文件超出单次输入预算（{service_config.max_input_chars} 字符），"
             "请减少选中文件或在设置中提高输入上限"
         )
-    categories = known_categories(report, config)
-    category_set = set(categories)
+    categories = known_categories(report, config, (doc.scan.source for doc, _ in planned))
     items: list[SampledItem] = []
     analysis_items: list[AnalysisItem] = []
     evidence: list[Evidence] = []
@@ -607,7 +610,7 @@ def build_scope(
             evidence_id = f"{item_id}-b{block.index}"
             evidence.append(Evidence(evidence_id, block.text))
             evidence_ids.append(evidence_id)
-        category = current_category(doc, config, category_set)
+        category = current_category(doc, config)
         basis = "default"
         if category is not None:
             basis = "manual" if source in config.manual else "rule"
@@ -839,15 +842,13 @@ def _verify_value(
     七个字段一视同仁：值（名称/目录按片段）须出现在模型为该字段引用的证据块中；模型自标
     pending、引用其他文件的上下文、与人工/规则已有值不同、目录与当前所在项目不一致，都不能
     成为“可采纳”。只有与文件当前所在目录相同的目录片段可免于引用（那是事实，不是模型的主张）。"""
-    if name == "category" and value not in categories:
+    if name == "category" and item.category_source in {"manual", "rule"}:
+        if item.current_category != value:
+            basis = "人工" if item.category_source == "manual" else "规则"
+            return f"与已有分类「{item.current_category}」（{basis}）不同，待核实"
+    elif name == "category" and value not in {*categories, item.current_category}:
+        # 候选清单只含选中文件自己的分类：来自其他文件的值不能直接采纳
         return "不在已有分类中，待确认"
-    if (
-        name == "category"
-        and item.category_source in {"manual", "rule"}
-        and item.current_category != value
-    ):
-        basis = "人工" if item.category_source == "manual" else "规则"
-        return f"与已有分类「{item.current_category}」（{basis}）不同，待核实"
     if model_pending:
         return "模型标记为待核实"
     block_texts = [block.text for block in item.blocks]
@@ -1238,7 +1239,6 @@ def load_suggestions(path: Path, report: ReviewReport, config: ExportConfig) -> 
     if not model or not batch_id:
         raise ValueError("建议文件缺少模型或批次编号")
     docs = {doc.scan.source: doc for doc in report.documents}
-    categories = known_categories(report, config)
     evidence: dict[str, str] = {}
     documents: list[DocumentSuggestion] = []
     seen: set[SourceRef] = set()
@@ -1332,7 +1332,8 @@ def load_suggestions(path: Path, report: ReviewReport, config: ExportConfig) -> 
             if state == "empty":
                 if value or ids:
                     raise ValueError(f"{ref(source)} 的字段 {name} 状态为空却带值")
-            elif not value or (state == "valid" and not ids):
+            # invalid 由本地判定产生，值可能被清空（如改扩展名的名称）；保存与载入口径一致
+            elif state != "invalid" and (not value or (state == "valid" and not ids)):
                 raise ValueError(f"{ref(source)} 的字段 {name} 状态与记录不一致")
             if name not in requested and state != "empty":
                 raise ValueError(f"{ref(source)} 未请求的字段 {name} 却带有建议")
@@ -1347,7 +1348,8 @@ def load_suggestions(path: Path, report: ReviewReport, config: ExportConfig) -> 
         if cited_all != set(raw_evidence):
             raise ValueError(f"{ref(source)} 含未被任何字段引用的证据片段")
         doc = docs[source]
-        ruled = current_category(doc, config, categories)
+        categories = known_categories(report, config, (source,))
+        ruled = current_category(doc, config)
         category = ruled
         basis = (
             "manual" if source in config.manual else ("rule" if ruled is not None else "default")

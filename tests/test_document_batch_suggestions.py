@@ -58,6 +58,7 @@ from file_toolbox.core.document_batch import (
     write_decisions,
     write_suggestions,
 )
+from file_toolbox.core.document_batch.suggestions import requested_fields
 
 DOCS = {
     "甲项目/甲项目_2023_REF-123_V1.txt": (
@@ -1186,3 +1187,85 @@ def test_validate_decisions_with_roots_rejects_extension_change_early(
         replace(_reviewed(batch.report, CONTRACT), ai_fields=(good,)),
         roots=batch.roots,
     )
+
+
+# ---------------------------------------------------------- #214 追加修订回归
+
+
+def test_saved_invalid_field_with_empty_value_reloads(tmp_path: Path) -> None:
+    """改扩展名的名称建议解析为 value=""、state=invalid；自己保存的建议文件必须能重新加载。"""
+    src = tmp_path / "src"
+    _write(src, {"a.txt": "a 文档\n编号：REF-1\n版本：V1\n"})
+    roots = RootMap({"r": src})
+    report = ReviewSession().build(roots, rules=RULES)
+    config = ExportConfig()
+    prepared = build_scope(roots, report, config, [SourceRef("r", "a.txt")], "selected", _service())
+    number = _block_of(prepared, "编号：REF-1")
+    title = _block_of(prepared, "a 文档")
+    parsed = _parse(
+        prepared,
+        _suggest(
+            "d1",
+            _data(
+                document_number="REF-1",
+                name="a.pdf",
+                field_evidence={"document_number": [number], "name": [title]},
+            ),
+            [number, title],
+        ),
+    )
+    field = parsed.documents[0].field("name")
+    assert field.state == "invalid" and field.value == ""
+    assert parsed.documents[0].field("document_number").state == "valid"
+    path = tmp_path / "suggestions.json"
+    write_suggestions(path, parsed)
+    loaded = load_suggestions(path, report, config)
+    assert loaded.documents[0].field("name").state == "invalid"
+    assert loaded.documents[0].field("document_number").state == "valid"
+
+
+def test_rule_category_is_valid_regardless_of_candidate_cap_and_no_leak_from_unselected(
+    tmp_path: Path,
+) -> None:
+    """已有分类的合法性直接按文件校验；数量上限只作用于发给模型的候选清单，且清单不含未选文件的值。"""
+    docs = {f"C{index:02d}.txt": f"C{index:02d} 文档\n编号：REF-{index}\n" for index in range(41)}
+    docs["C40.txt"] = "C40 文档\n编号：REF-40\n关联：C00\n"
+    src = tmp_path / "src"
+    _write(src, docs)
+    roots = RootMap({"r": src})
+    rules = NamingRules(rules=(NamingRule("kind", "filename", re.compile(r"^(?P<kind>C\d{2})")),))
+    report = ReviewSession().build(roots, rules=rules)
+    # 未选文件（C01）的人工分类同样不外发
+    config = ExportConfig(category_field="kind", manual={SourceRef("r", "C01.txt"): "人工类"})
+    c40 = SourceRef("r", "C40.txt")
+    # 仅选 C40：缺省/补充协议始终在前，再是它自己的分类；未选文件（C00…）的值不外发
+    alone = build_scope(roots, report, config, [c40], "selected", _service())
+    assert alone.known_categories == ("未分类", "补充协议", "C40")
+    assert "C00" not in alone.scope.task and "人工类" not in alone.scope.task
+    assert "C40" in alone.scope.task
+    # “仅补空字段”：排在候选清单之外的合法分类仍算已有，不再请求分类
+    assert "category" not in requested_fields(report.documents[40], "empty", config)
+    # 选中全部 41 个：清单截断到 40 个，但 C40 文件的当前分类与依据不受影响
+    everyone = [SourceRef("r", name) for name in sorted(docs)]
+    prepared = build_scope(
+        roots, report, config, everyone, "selected", _service(max_input_chars=200_000)
+    )
+    assert len(prepared.known_categories) == 40 and "C40" not in prepared.known_categories
+    assert "人工类" in prepared.known_categories  # 选中后它自己的人工分类才进入清单
+    last = prepared.items[-1]
+    assert last.current_category == "C40" and last.category_source == "rule"
+    # 模型引用正文里的 C00：与规则分类不同只能待核实，不能批量采纳
+    cited = _block_of(prepared, "关联：C00", index=len(prepared.items) - 1)
+    parsed = _parse(
+        prepared,
+        _suggest(
+            last.item_id, _data(category="C00", field_evidence={"category": [cited]}), [cited]
+        ),
+    )
+    field = parsed.documents[-1].field("category")
+    assert field.state == "pending" and "与已有分类「C40」（规则）不同" in field.reason
+    # 保存后重新加载也按同样的口径核对
+    path = tmp_path / "suggestions.json"
+    write_suggestions(path, parsed)
+    loaded = load_suggestions(path, report, config)
+    assert loaded.documents[-1].field("category").state == "pending"

@@ -265,6 +265,9 @@ class DocumentBatchTab(QWidget):
         self.lbl_ai_file: QLabel | None = None
         self._ai_context: tuple[str, ...] | None = None
         """建议/范围建立时的分类上下文快照；上下文一变旧建议即作废。"""
+        self._ai_confirming = False
+        self._ai_finished_sender: QObject | None = None
+        """发送预览确认框是嵌套事件循环：worker 的 finished 会先于确认结果到达，先暂存再收尾。"""
         self._build_ui()
         self._connect()
         self._sync_actions()
@@ -806,10 +809,21 @@ class DocumentBatchTab(QWidget):
 
     def _on_worker_finished(self) -> None:
         """结果不释放线程；只消费当前 worker 的真实 finished，恢复按钮/续接关闭。"""
-        if not self._task.finish(self.sender()):
+        sender = self.sender()
+        if self._ai_confirming:
+            # 此时若直接收尾，确认结果还没上报，任务中心会把这次范围构建记成“未确认结果”。
+            self._ai_finished_sender = sender
+            return
+        self._consume_finished(sender)
+
+    def _consume_finished(self, sender: QObject | None) -> None:
+        """消费 worker 的真实 finished；已确认的 AI 发送要等到这一刻才启动（页面空闲）。"""
+        if not self._task.finish(sender):
             return
         self._pending = None
         self._sync_actions()
+        if self._ai_scope is not None:
+            self._ai_send()
 
     def _stale(self, kind: str, revision: int) -> bool:
         # 扫描、AI 范围与发送只取决于输入（根/规则/配置/人工分类），决定变化不作废它们。
@@ -1273,12 +1287,27 @@ class DocumentBatchTab(QWidget):
         self._ai_scope = outcome
         self._ai_context = self._category_context()
         dialog = AiPreview(outcome.prepared.describe(outcome.preview), self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            self._ai_scope = None
-            self.lbl_status.setText("已取消发送；未发出任何请求。")
+        self._ai_confirming = True
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        finally:
+            self._ai_confirming = False
+            sender, self._ai_finished_sender = self._ai_finished_sender, None
+        # 嵌套循环里 finished 多半已送到（暂存）；先上报确认结果，再按正常顺序收尾。
+        worker = sender if sender is not None else self.sender()
+        if accepted:
+            self._task.report_result(worker, "发送预览已确认，即将请求 AI 建议。")
+            if sender is not None:
+                self._consume_finished(sender)  # 未送到时由真正的 finished 启动发送
             return
-        # 范围线程的 finished 尚未送达（页面仍 busy），下一轮事件循环再启动发送。
-        QTimer.singleShot(0, self._ai_send)
+        self._ai_scope = None
+        self._ai_context = None
+        self._task.report_result(worker, "已取消发送；未发出任何请求。", cancelled=True)
+        if sender is not None:
+            self._consume_finished(sender)
+        if self._task.closing:
+            return
+        self.lbl_status.setText("已取消发送；未发出任何请求。")
 
     def _ai_send(self) -> None:
         outcome = self._ai_scope
@@ -1310,12 +1339,16 @@ class DocumentBatchTab(QWidget):
         for document in outcome.suggestions.documents:
             for name in document.requested:
                 counts[document.field(name).state] += 1
-        self.lbl_status.setText(
+        summary = (
             f"AI 建议已返回：{len(outcome.suggestions.documents)} 个文件，"
             f"可采纳 {counts['valid']}、待核实 {counts['pending']}（需逐个确认）、"
-            f"无效 {counts['invalid']}、未给出 {counts['empty']}；"
-            "建议不会自动生效，请逐字段核对证据后采纳。"
+            f"无效 {counts['invalid']}、未给出 {counts['empty']}"
         )
+        # 与扫描/导出回调一样上报结果；待核实/无效值是建议的正常状态，不算部分失败。
+        self._task.report_result(self.sender(), summary)
+        if self._task.closing:
+            return
+        self.lbl_status.setText(f"{summary}；建议不会自动生效，请逐字段核对证据后采纳。")
         self._refresh_ai_panel()
 
     def _ai_status(self, source: SourceRef, name: str, document: DocumentSuggestion | None) -> str:
@@ -1425,8 +1458,13 @@ class DocumentBatchTab(QWidget):
                 QMessageBox.warning(self, "提示", "当前文件还没有 AI 建议")
             return None
         document = self._suggestions.for_source(self._ai_source)
+        if document is None:
+            QMessageBox.warning(
+                self, "提示", "当前文件没有 AI 建议（建议集来自其他文件），请重新请求"
+            )
+            return None
         row = self.ai_table.currentRow()
-        if document is None or row < 0:
+        if row < 0:
             QMessageBox.warning(self, "提示", "请先在建议表中选择一行")
             return None
         return current[1], document, FIELD_NAMES[row]
@@ -1516,8 +1554,9 @@ class DocumentBatchTab(QWidget):
 
     def _ai_reject(self) -> None:
         """拒绝只记录在原始建议里并撤销已采纳项；不改人工值、规则值，也不改来源文件。
-        人工编辑过的采纳值不会被拒绝新建议连带撤销。"""
-        if self._suggestions is None:
+        人工编辑过的采纳值不会静默删除：用户主动拒绝时另行询问（默认 No）。"""
+        # 回退条件按当前文件判断：建议集属于别的文件时，已采纳值仍要能单独撤销。
+        if not self._ai_has_document():
             self._ai_reject_adopted()
             return
         picked = self._ai_picked()
@@ -1531,50 +1570,84 @@ class DocumentBatchTab(QWidget):
                 (f"{document.source.root_id}:{document.source.relative_path}", name),
             }
         )
-        current = accepted_map(decisions.ai_fields, document.source).get(name)
-        if current is not None:
-            self._decisions = replace(
-                decisions, ai_fields=reject_fields(decisions.ai_fields, ((document.source, name),))
-            )
-            if not self._validate():
-                self._decisions = decisions
-                return
-            self._changed()
-            self._refresh_table()
         label = FIELD_LABELS.get(name, name)
-        self.lbl_status.setText(
-            f"已拒绝「{label}」的 AI 建议；人工编辑过的采纳值保留。"
-            if current is not None and current.edited
-            else f"已拒绝「{label}」的 AI 建议。"
-        )
+        changed, kept = self._ai_undo_adopted(decisions, document.source, name)
+        if kept:
+            self.lbl_status.setText(f"已拒绝「{label}」的 AI 建议；人工编辑过的采纳值保留。")
+        else:
+            self.lbl_status.setText(
+                f"已拒绝「{label}」的 AI 建议{'，并撤销了已采纳的值' if changed else ''}。"
+            )
         self._show_detail()
 
+    def _ai_has_document(self) -> bool:
+        """当前文件在自己的原始建议里（建议集可能已被其他文件的结果替换）。"""
+        source = self._ai_source
+        return (
+            source is not None
+            and self._suggestions is not None
+            and self._suggestions.for_source(source) is not None
+        )
+
+    def _ai_confirm_drop_edited(self, existing: AcceptedField, label: str) -> bool:
+        """人工编辑过的采纳值：用户主动拒绝时另行询问是否连人工编辑一起撤销；默认 No。"""
+        buttons = QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        return (
+            QMessageBox.question(
+                self,
+                "撤销人工编辑？",
+                f"「{label}」的采纳值 {existing.value} 经过人工编辑。\n"
+                "是否连同人工编辑一起撤销？选「No」则保留当前值，不撤销。",
+                buttons,
+                QMessageBox.StandardButton.No,
+            )
+            is QMessageBox.StandardButton.Yes
+        )
+
+    def _ai_undo_adopted(
+        self, decisions: ReviewDecisions, source: SourceRef, name: str
+    ) -> tuple[bool, bool]:
+        """撤销当前文件一个已采纳字段，返回（是否改动， 是否因人工编辑而保留）。"""
+        existing = accepted_map(decisions.ai_fields, source).get(name)
+        if existing is None:
+            return False, False
+        drop_edited = False
+        if existing.edited:
+            if not self._ai_confirm_drop_edited(existing, FIELD_LABELS.get(name, name)):
+                return False, True
+            drop_edited = True
+        self._decisions = replace(
+            decisions,
+            ai_fields=reject_fields(
+                decisions.ai_fields, ((source, name),), drop_edited=drop_edited
+            ),
+        )
+        if not self._validate():
+            self._decisions = decisions
+            return False, False
+        self._changed()
+        self._refresh_table()
+        return True, False
+
     def _ai_reject_adopted(self) -> None:
-        """原始建议已作废（重扫、分类上下文变更）时，已采纳的 AI 值仍可单独撤销。"""
+        """原始建议已作废（重扫、分类上下文变更、建议集来自其他文件）时，已采纳值仍可单独撤销。"""
         current = self._require_review()
         row = self.ai_table.currentRow()
         if current is None or self._ai_source is None or row < 0:
             QMessageBox.warning(self, "提示", "请先在建议表中选择一行")
             return
-        decisions = current[1]
         source, name = self._ai_source, FIELD_NAMES[row]
-        existing = accepted_map(decisions.ai_fields, source).get(name)
-        if existing is None:
+        changed, kept = self._ai_undo_adopted(current[1], source, name)
+        if kept:
+            self.lbl_status.setText(
+                f"保留了「{FIELD_LABELS.get(name, name)}」的人工编辑值；未撤销。"
+            )
+        elif not changed:
             QMessageBox.warning(self, "提示", "当前文件没有可撤销的 AI 采纳值")
             return
-        if existing.edited:
-            QMessageBox.warning(self, "提示", "人工编辑过的采纳值不会被拒绝撤销")
-            return
-        self._decisions = replace(
-            decisions, ai_fields=reject_fields(decisions.ai_fields, ((source, name),))
-        )
-        if not self._validate():
-            self._decisions = decisions
-            return
-        self._changed()
-        self._refresh_table()
+        else:
+            self.lbl_status.setText(f"已撤销「{FIELD_LABELS.get(name, name)}」的 AI 采纳值。")
         self._show_detail()
-        self.lbl_status.setText(f"已撤销「{FIELD_LABELS.get(name, name)}」的 AI 采纳值。")
 
     def _ai_save(self) -> None:
         if self._suggestions is None:

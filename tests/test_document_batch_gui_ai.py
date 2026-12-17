@@ -17,13 +17,17 @@ from document_batch_gui_helpers import (
 from document_batch_gui_helpers import (
     quiet_boxes as _quiet_boxes,
 )
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QMessageBox, QPlainTextEdit
 
 from file_toolbox.core.document_ai import SETTINGS_KEY
 from file_toolbox.core.document_batch.ai_fields import accepted_map
+from file_toolbox.gui.dialogs.document_batch_panels import AiPreviewDialog
 
 TEXT = "甲项目采购合同\n项目：甲项目\n文件编号：REF-123\n版本：V1\n甲方：某某公司\n2023年5月10日\n"
 OTHER = "乙项目服务协议\n项目：乙项目\n文件编号：REF-222\n"
+A = "甲项目_2023_REF-123_V1.txt"
+B = "乙项目_2024_REF-222_V2.txt"
 
 
 @pytest.fixture(scope="module")
@@ -123,18 +127,36 @@ class _Server:
         self._server.server_close()
 
 
-class FakePreview:
-    """可控的发送预览替身：记录展示文本，按预设结果确认或取消。"""
+class PreviewDriver:
+    """驱动真实模态发送预览（QDialog.exec 的嵌套事件循环）：定时器轮询到对话框后点击。
 
-    lines: list[list[str]] = []
-    result = QDialog.DialogCode.Accepted
+    记录对话框展示的行（摘要各行 + 完整 JSON），与 AiPreview 收到的 lines 结构一致。"""
 
-    def __init__(self, lines, parent=None) -> None:
-        self.lines = list(lines)
-        FakePreview.lines.append(self.lines)
+    def __init__(self, app, accept: bool) -> None:
+        self.accept = accept
+        self.shown: list[list[str]] = []
+        self.timer = QTimer()
+        self.timer.setInterval(5)
+        self.timer.timeout.connect(self._tick)
 
-    def exec(self):
-        return FakePreview.result
+    def _tick(self) -> None:
+        for widget in QApplication.topLevelWidgets():
+            if not isinstance(widget, AiPreviewDialog) or not widget.isVisible():
+                continue
+            if getattr(widget, "_driven", False):
+                continue
+            widget._driven = True
+            summary = widget.findChild(QPlainTextEdit)
+            head = summary.toPlainText().splitlines() if summary is not None else []
+            self.shown.append([*head, widget.body.toPlainText()])
+            (widget.btn_send if self.accept else widget.btn_cancel).click()
+
+    def __enter__(self):
+        self.timer.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.timer.stop()
 
 
 def _enable(monkeypatch, tmp_path, server):
@@ -156,8 +178,8 @@ def _enable(monkeypatch, tmp_path, server):
 def _write(tmp_path):
     source = tmp_path / "src"
     source.mkdir()
-    (source / "甲项目_2023_REF-123_V1.txt").write_text(TEXT, encoding="utf-8")
-    (source / "乙项目_2024_REF-222_V2.txt").write_text(OTHER, encoding="utf-8")
+    (source / A).write_text(TEXT, encoding="utf-8")
+    (source / B).write_text(OTHER, encoding="utf-8")
     return source
 
 
@@ -166,7 +188,7 @@ def _rows(tab):
 
 
 def _settle_ai(app, tab, done) -> None:
-    """范围 → 预览 → 发送是两段线程，中间靠零定时器衔接：等到条件满足且页面空闲。"""
+    """范围 → 预览 → 发送是两段线程：等到条件满足且页面空闲。"""
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         if tab._worker is not None:
@@ -197,6 +219,31 @@ def _table_text(app, tab, name: str, column: int) -> str:
     raise AssertionError(f"表格里没有 {name}")
 
 
+def _final(snapshots: list) -> list:
+    """任务中心看到的每个任务最终快照（按序号）：同一序号取最后一份。"""
+    latest: dict[int, object] = {}
+    for snapshot in snapshots:
+        latest[snapshot.sequence] = snapshot
+    return sorted(latest.values(), key=lambda s: s.sequence)
+
+
+def _history(snapshots: list) -> list[tuple[str, str]]:
+    return [(one.operation, one.status) for one in _final(snapshots)]
+
+
+def _summaries(snapshots: list) -> list[str]:
+    return [one.summary for one in _final(snapshots)]
+
+
+def _answer(monkeypatch, shown: list, result) -> None:
+    """替换确认框：记录参数并返回指定按钮。"""
+    monkeypatch.setattr(
+        QMessageBox,
+        "question",
+        lambda *args, **kwargs: shown.append(args) or result,
+    )
+
+
 def test_no_ai_entry_until_service_enabled(app, tmp_path, monkeypatch, quiet_boxes):
     monkeypatch.setattr(
         "file_toolbox.gui.dialogs.document_batch_tab.settings.get", lambda key, default=None: None
@@ -219,19 +266,18 @@ def test_request_needs_explicit_selection_then_preview_then_send(
     app, tmp_path, monkeypatch, quiet_boxes
 ):
     server = _Server()
-    FakePreview.lines = []
-    FakePreview.result = QDialog.DialogCode.Accepted
-    monkeypatch.setattr("file_toolbox.gui.dialogs.document_batch_tab.AiPreview", FakePreview)
     _enable(monkeypatch, tmp_path, server)
     _write(tmp_path)
     try:
         tab = make_tab(monkeypatch, tmp_path)
+        snapshots: list = []
+        tab._task.observe_session("document_batch", snapshots.append)
         assert tab.btn_ai is not None and not tab.btn_ai.isEnabled()  # 未扫描前只灰显
         assert tab._ai_panel is not None and tab._suggestions is None
         tab.edt_default.setText("合同")  # 已有分类，模型建议的分类才能被核实
         scan(app, tab)
         assert tab.btn_ai is not None and tab._ai_panel is not None and tab.btn_ai.isEnabled()
-        tab.table.selectRow(row_of(tab, "乙项目_2024_REF-222_V2.txt"))
+        tab.table.selectRow(row_of(tab, B))
         tab.table.clearSelection()
         tab.btn_ai.click()
         app.processEvents()
@@ -239,18 +285,23 @@ def test_request_needs_explicit_selection_then_preview_then_send(
         assert tab._worker is None and not server.requests
         # 只选中甲：预览展示实际采样范围与完整内容，确认后才发送一次
         tab.table.clearSelection()
-        tab.table.selectRow(row_of(tab, "甲项目_2023_REF-123_V1.txt"))
-        tab.btn_ai.click()
-        _settle_ai(app, tab, lambda: tab._suggestions is not None)
-        assert len(FakePreview.lines) == 1
-        shown = FakePreview.lines[0]
+        tab.table.selectRow(row_of(tab, A))
+        with PreviewDriver(app, accept=True) as driver:
+            tab.btn_ai.click()
+            _settle_ai(app, tab, lambda: tab._suggestions is not None)
+        assert len(driver.shown) == 1
+        # 与扫描/导出一样上报结果：任务中心把范围构建与发送都记为已完成
+        assert _history(snapshots)[-2:] == [
+            ("构建 AI 发送范围", "已完成"),
+            ("请求 AI 建议", "已完成"),
+        ]
+        assert _summaries(snapshots)[-1].startswith("AI 建议已返回")
+        shown = driver.shown[0]
         assert any("标题" in line for line in shown) and any("REF-123" in line for line in shown)
         assert len(server.requests) == 1
         body = server.requests[0]
         material = json.loads(body["messages"][1]["content"])
-        assert [item["fields"]["relative_path"] for item in material["items"]] == [
-            "甲项目_2023_REF-123_V1.txt"
-        ]
+        assert [item["fields"]["relative_path"] for item in material["items"]] == [A]
         assert "AI 建议已返回" in tab.lbl_status.text()
         assert _rows(tab) == ["分类", "项目", "年度", "文件编号", "版本", "名称", "目标相对目录"]
         assert _status(tab, "文件编号") == "可采纳"
@@ -284,6 +335,20 @@ def test_request_needs_explicit_selection_then_preview_then_send(
         assert _status(tab, "文件编号") == "已采纳（编辑）"
         # 表格分类列与详情以人工分类为准，同时显示已采纳的 AI 编号
         assert "已采纳 AI 文件编号：REF-123-改[编辑]" in tab.detail.toPlainText()
+        # 人工编辑过的采纳值不会静默删除：主动拒绝时另行询问，默认 No → 保留；Yes 才撤销
+        asked: list = []
+        _answer(monkeypatch, asked, QMessageBox.StandardButton.No)
+        tab.btn_ai_reject.click()
+        assert accepted_map(tab._decisions.ai_fields, tab._ai_source)["document_number"].edited
+        assert "人工编辑过的采纳值保留" in tab.lbl_status.text()
+        assert asked[-1][3] == (QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        assert asked[-1][4] is QMessageBox.StandardButton.No
+        _answer(monkeypatch, asked, QMessageBox.StandardButton.Yes)
+        tab.btn_ai_reject.click()
+        assert "document_number" not in accepted_map(tab._decisions.ai_fields, tab._ai_source)
+        assert "并撤销了已采纳的值" in tab.lbl_status.text()
+        tab.btn_ai_edit.click()  # 重新编辑采纳，供下面作废后的撤销场景使用
+        assert accepted_map(tab._decisions.ai_fields, tab._ai_source)["document_number"].edited
         # 人工分类属于分类上下文：一变旧建议整份作废，不能再按修改前的状态采纳；
         # 已采纳的值仍是决定，表格与详情以人工分类为准
         tab.edt_category.setText("协议")
@@ -295,32 +360,80 @@ def test_request_needs_explicit_selection_then_preview_then_send(
         tab.ai_table.selectRow(1)
         tab.btn_ai_adopt.click()
         assert quiet_boxes[-1].endswith("当前文件还没有 AI 建议")
-        # 建议作废后已采纳值仍可单独撤销；人工分类不受影响，编辑过的值不撤销
+        # 建议作废后已采纳值仍可单独撤销；人工分类不受影响
         tab.ai_table.selectRow(0)
         tab.btn_ai_reject.click()
         assert "category" not in accepted_map(tab._decisions.ai_fields, tab._ai_source)
         assert tab._manual_categories[tab._ai_source] == "协议"
         assert _status(tab, "分类") == "尚未请求建议"
         # 表格分类列仍以人工分类为准
-        assert _table_text(app, tab, "甲项目_2023_REF-123_V1.txt", 4) == "协议"
+        assert _table_text(app, tab, A, 4) == "协议"
+        # 没有原始建议时同样不静默删除人工编辑值：默认 No 保留，Yes 才撤销
         tab.ai_table.selectRow(3)
+        _answer(monkeypatch, asked, QMessageBox.StandardButton.No)
         tab.btn_ai_reject.click()
         assert accepted_map(tab._decisions.ai_fields, tab._ai_source)["document_number"].edited
-        assert quiet_boxes[-1].endswith("人工编辑过的采纳值不会被拒绝撤销")
+        assert "保留了" in tab.lbl_status.text() and "未撤销" in tab.lbl_status.text()
+        assert asked[-1][4] is QMessageBox.StandardButton.No
+        _answer(monkeypatch, asked, QMessageBox.StandardButton.Yes)
+        tab.btn_ai_reject.click()
+        assert "document_number" not in accepted_map(tab._decisions.ai_fields, tab._ai_source)
+        assert "已撤销" in tab.lbl_status.text()
         # 缺省分类变化同样作废建议：重新请求后再改缺省分类
-        tab.btn_ai.click()
-        _settle_ai(app, tab, lambda: tab._suggestions is not None)
-        assert len(server.requests) == 2
+        with PreviewDriver(app, accept=True):
+            tab.btn_ai.click()
+            _settle_ai(app, tab, lambda: len(server.requests) == 2)
+        assert tab._suggestions is not None
         tab.edt_default.setText("协议类")
         assert tab._suggestions is None and tab._ai_context is None
         assert "旧 AI 建议已作废" in tab.lbl_status.text()
         # 导出预览可重新生成（组仍待定所以跳过，但不再是“预览失效”）
         tab.btn_preview.click()
         settle(app, tab)
-        assert (
-            tab._plan is not None
-            and "甲项目_2023_REF-123_V1.txt → skip" in tab.plan_view.toPlainText()
-        )
+        assert tab._plan is not None and f"{A} → skip" in tab.plan_view.toPlainText()
+    finally:
+        server.close()
+
+
+def test_task_center_records_every_ai_task_with_real_modal_preview(
+    app, tmp_path, monkeypatch, quiet_boxes
+):
+    """主窗口 _session_tasks 看到的每条任务：取消 → 已取消；确认 → 范围已完成、发送已完成。
+
+    确认框是嵌套事件循环，worker 的 finished 会先于确认结果到达；待核实/无效值是建议的正常状态，
+    不算部分失败。"""
+    server = _Server()
+    _enable(monkeypatch, tmp_path, server)
+    _write(tmp_path)
+    try:
+        tab = make_tab(monkeypatch, tmp_path)
+        tab.edt_default.setText("合同")
+        snapshots: list = []
+        tab._task.observe_session("document_batch", snapshots.append)
+        scan(app, tab)
+        tab.table.selectRow(row_of(tab, A))
+        with PreviewDriver(app, accept=False) as driver:
+            tab.btn_ai.click()
+            settle(app, tab)
+        assert len(driver.shown) == 1 and not server.requests
+        with PreviewDriver(app, accept=True) as driver:
+            tab.btn_ai.click()
+            _settle_ai(app, tab, lambda: tab._suggestions is not None)
+            tab.btn_ai.click()
+            _settle_ai(app, tab, lambda: len(server.requests) == 2)
+        assert len(driver.shown) == 2
+        assert _history(snapshots) == [
+            ("扫描并审阅文档", "已完成"),
+            ("构建 AI 发送范围", "已取消"),
+            ("构建 AI 发送范围", "已完成"),
+            ("请求 AI 建议", "已完成"),
+            ("构建 AI 发送范围", "已完成"),
+            ("请求 AI 建议", "已完成"),
+        ]
+        summaries = _summaries(snapshots)
+        assert summaries[1] == "已取消发送；未发出任何请求。"
+        assert "发送预览已确认" in summaries[2] and summaries[3].startswith("AI 建议已返回")
+        assert "AI 建议已返回" in tab.lbl_status.text() and _status(tab, "文件编号") == "可采纳"
     finally:
         server.close()
 
@@ -330,55 +443,74 @@ def test_suggestions_are_discarded_when_a_file_changes_during_request(
 ):
     """服务在处理期间改写了文件：返回的建议整份作废并提示重扫，不能按旧状态显示“可采纳”。"""
     server = _Server()
-    FakePreview.lines = []
-    FakePreview.result = QDialog.DialogCode.Accepted
-    monkeypatch.setattr("file_toolbox.gui.dialogs.document_batch_tab.AiPreview", FakePreview)
     _enable(monkeypatch, tmp_path, server)
     source = _write(tmp_path)
-    target = source / "甲项目_2023_REF-123_V1.txt"
+    target = source / A
     server.on_request = lambda: target.write_text(TEXT + "\n（服务改写）", encoding="utf-8")
     try:
         tab = make_tab(monkeypatch, tmp_path)
+        snapshots: list = []
+        tab._task.observe_session("document_batch", snapshots.append)
         tab.edt_default.setText("合同")
         scan(app, tab)
-        tab.table.selectRow(row_of(tab, "甲项目_2023_REF-123_V1.txt"))
-        tab.btn_ai.click()
-        _settle_ai(app, tab, lambda: "重新扫描" in tab.lbl_status.text())
-        assert len(server.requests) == 1 and len(FakePreview.lines) == 1
+        tab.table.selectRow(row_of(tab, A))
+        with PreviewDriver(app, accept=True) as driver:
+            tab.btn_ai.click()
+            _settle_ai(app, tab, lambda: "重新扫描" in tab.lbl_status.text())
+        assert len(server.requests) == 1 and len(driver.shown) == 1
         assert tab._suggestions is None and tab._ai_scope is None and tab._ai_context is None
         assert "在请求期间已变化" in tab.lbl_status.text()
         assert quiet_boxes and "重新扫描" in quiet_boxes[-1]
         assert _status(tab, "文件编号") == "尚未请求建议"
         assert tab._decisions is None or tab._decisions.ai_fields == ()
+        # 输入变化导致的作废是失败任务，范围构建本身仍是已完成
+        assert _history(snapshots)[-2:] == [
+            ("构建 AI 发送范围", "已完成"),
+            ("请求 AI 建议", "失败"),
+        ]
     finally:
         server.close()
 
 
-def test_cancelled_preview_sends_nothing(app, tmp_path, monkeypatch, quiet_boxes):
+def test_adopted_value_can_be_rejected_after_requesting_another_file(
+    app, tmp_path, monkeypatch, quiet_boxes
+):
+    """建议集只属于最后一次请求：为 B 重新请求后，A 已采纳的值仍要能单独撤销。"""
     server = _Server()
-    FakePreview.lines = []
-    FakePreview.result = QDialog.DialogCode.Rejected
-    monkeypatch.setattr("file_toolbox.gui.dialogs.document_batch_tab.AiPreview", FakePreview)
     _enable(monkeypatch, tmp_path, server)
     _write(tmp_path)
     try:
         tab = make_tab(monkeypatch, tmp_path)
+        tab.edt_default.setText("合同")
         scan(app, tab)
-        tab.table.selectRow(row_of(tab, "甲项目_2023_REF-123_V1.txt"))
-        tab.btn_ai.click()
-        settle(app, tab)
-        assert len(FakePreview.lines) == 1 and not server.requests
-        assert "已取消发送" in tab.lbl_status.text() and tab._ai_scope is None
-        assert _status(tab, "文件编号") == "尚未请求建议"
+        tab.table.selectRow(row_of(tab, A))
+        with PreviewDriver(app, accept=True):
+            tab.btn_ai.click()
+            _settle_ai(app, tab, lambda: tab._suggestions is not None)
+        tab.ai_table.selectRow(0)
+        tab.btn_ai_adopt.click()
+        adopted = accepted_map(tab._decisions.ai_fields, tab._ai_source)["category"]
+        assert adopted is not None
+        # 只为乙文件重新请求：全局建议集被替换，甲文件不再有原始建议
+        tab.table.selectRow(row_of(tab, B))
+        with PreviewDriver(app, accept=True):
+            tab.btn_ai.click()
+            _settle_ai(app, tab, lambda: len(server.requests) == 2)
+        tab.table.selectRow(row_of(tab, A))
+        assert tab._suggestions.for_source(tab._ai_source) is None
+        assert _status(tab, "分类") == "已采纳"
+        tab.ai_table.selectRow(0)
+        tab.btn_ai_adopt.click()
+        assert quiet_boxes[-1].endswith("建议集来自其他文件），请重新请求")
+        tab.btn_ai_reject.click()
+        assert "category" not in accepted_map(tab._decisions.ai_fields, tab._ai_source)
+        assert "已撤销" in tab.lbl_status.text()
     finally:
         server.close()
 
 
 def test_empty_mode_only_requests_missing_fields_per_file(app, tmp_path, monkeypatch, quiet_boxes):
     server = _Server()
-    FakePreview.lines = []
-    FakePreview.result = QDialog.DialogCode.Rejected
-    monkeypatch.setattr("file_toolbox.gui.dialogs.document_batch_tab.AiPreview", FakePreview)
     _enable(monkeypatch, tmp_path, server)
     _write(tmp_path)
     try:
@@ -386,10 +518,11 @@ def test_empty_mode_only_requests_missing_fields_per_file(app, tmp_path, monkeyp
         tab.edt_field.setText("category")
         scan(app, tab)
         tab.cmb_ai_mode.setCurrentIndex(1)  # 仅补空字段
-        tab.table.selectRow(row_of(tab, "甲项目_2023_REF-123_V1.txt"))
-        tab.btn_ai.click()
-        settle(app, tab)
-        material = json.loads(json.loads(FakePreview.lines[0][-1])["messages"][1]["content"])
+        tab.table.selectRow(row_of(tab, A))
+        with PreviewDriver(app, accept=False) as driver:
+            tab.btn_ai.click()
+            settle(app, tab)
+        material = json.loads(json.loads(driver.shown[0][-1])["messages"][1]["content"])
         requested = material["items"][0]["fields"]["requested_fields"].split(",")
         assert "category" in requested and requested, requested
         assert not server.requests
