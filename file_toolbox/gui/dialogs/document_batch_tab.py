@@ -99,6 +99,7 @@ from file_toolbox.core.document_batch.relations_result import RelationResult
 from file_toolbox.core.document_batch.relations_schema import RELATION_LABELS
 from file_toolbox.core.document_batch.suggestions import MODE_LABELS
 from file_toolbox.gui.dialogs.document_ai_batch_dialog import DocumentAIBatchDialog
+from file_toolbox.gui.dialogs.document_augment_dialog import DocumentAugmentDialog
 from file_toolbox.gui.dialogs.document_batch_panels import (
     AiPreviewDialog,
     ReviewWorkspace,
@@ -113,6 +114,11 @@ from file_toolbox.gui.dialogs.document_batch_relations_panel import (
 )
 from file_toolbox.gui.task_lifecycle import TaskLifecycle
 from file_toolbox.gui.workers.document_ai_batch_worker import BatchContext
+from file_toolbox.gui.workers.document_augment_worker import (
+    MAX_SELECTION,
+    AugmentContext,
+    check_selection,
+)
 from file_toolbox.gui.workers.document_batch_worker import (
     DocumentBatchWorker,
     Job,
@@ -194,6 +200,7 @@ _WIDGET_NAMES = (
     "btn_clear_review",
     "btn_category",
     "btn_clear_category",
+    "btn_augment",
 )
 _logger = logging.getLogger(__name__)
 
@@ -276,6 +283,11 @@ class DocumentBatchTab(QWidget):
         self._batch_stamp = 0  # 输入/配置/选择变化时推进：在途批量响应作废
         self._batch_service: ServiceConfig | None = None  # 绑定时的服务配置：复核时核对未变
         self._batch_context: tuple[str, ...] | None = None  # 挂起的批量建议对应的分类上下文
+        # #195 本地增强（MinerU / TEI）：与普通 AI 服务无关；绑定 = 扫描结果、输入修订号、本次选择、戳记。
+        self._augment_dialog: DocumentAugmentDialog | None = None
+        self._augment_bound: tuple[ReviewReport, int, tuple[SourceRef, ...], int] | None = None
+        self._augment_stamp = 0  # 输入/决定/选择变化时推进：在途预览或发送结果作废
+        self.btn_augment: QPushButton | None = None
         self._batch_reviewing = False  # 对话框复核引起的选择变化不算“用户换了材料”
         self._ai_credential: CredentialResolver | None = None
         self.btn_ai: QPushButton | None = None
@@ -656,6 +668,10 @@ class DocumentBatchTab(QWidget):
             self._ai_context = None
             self._ai_source = None
             self._drop_batch("输入已变更")
+        if self._augment_dialog is not None or self._augment_bound is not None:
+            # 本地增强绑定在扫描结果、选择与决定上：任一变化都收回授权、作废在途结果；不改本地内容。
+            self._augment_invalidate("输入已变更" if rescan else "人工决定或输入已变更")
+        if rescan:
             self.report_view.clear()
             self._refresh_table()
             self._refresh_ai_panel()
@@ -892,6 +908,9 @@ class DocumentBatchTab(QWidget):
         self.btn_export.setEnabled(current)
         self.btn_cancel.setVisible(not idle)
         self._sync_ai_entry(reviewed)
+        self._sync_augment_entry(reviewed)
+        if self._augment_dialog is not None:
+            self._augment_dialog.host_busy_changed()
         if self._ai_panel is not None:
             self._ai_panel.setEnabled(idle)
 
@@ -935,6 +954,7 @@ class DocumentBatchTab(QWidget):
         if self._stale("review", revision):
             return
         roots, rules, report = result.roots, result.rules, result.report
+        self._augment_invalidate("已重新扫描")
         self._relations.input_changed()
         self._review = _Review(self._input_revision, roots, rules, report)
         self._invalidate_preview()  # 新报告：旧报告的在途读取不得回写
@@ -1241,6 +1261,98 @@ class DocumentBatchTab(QWidget):
             self.btn_ai_batch.clicked.connect(self._ai_batch)
             self._actions.insertWidget(self._actions.count() - 1, self.btn_ai_batch)
         self.btn_ai_batch.setEnabled(reviewed)
+
+    # ------------------------------------------------------------------ 本地增强
+    def _sync_augment_entry(self, reviewed: bool) -> None:
+        """#195 入口始终存在：不依赖普通文档 AI 服务是否启用；未审阅时禁用。"""
+        if self.btn_augment is None:
+            button = QPushButton("本地增强…")
+            button.setObjectName("btn_augment")
+            button.setToolTip(
+                "MinerU 解析扫描 PDF、TEI 补充语义候选：两页各自默认关闭、自填地址，先预览再分别确认；"
+                f"请先在列表中多选文件（最多 {MAX_SELECTION} 项）；结果只读"
+            )
+            button.clicked.connect(self._augment)
+            self._actions.insertWidget(self._actions.count() - 1, button)
+            self.btn_augment = button
+        self.btn_augment.setEnabled(reviewed)
+
+    def _augment(self) -> None:
+        """本地增强入口：从复核表多选传入（独立于普通 AI 服务）；每次打开都按此刻的选择重新绑定。
+
+        不自动预览：两页各自默认关闭，用户先显式启用、填自托管地址，再点“预览”、勾选同意后才发送。
+        对话框自己的任务在跑时重复打开：绑定没变就只把窗口提到前面，保留在途任务。
+        """
+        current = self._require_review(busy_ok=True)
+        if current is None:
+            return
+        review, _decisions = current
+        sources = self._selected()
+        reason = check_selection(sources)
+        if reason is not None:
+            QMessageBox.warning(self, "提示", reason)
+            return
+        dialog = self._augment_dialog
+        if self._task.busy and (dialog is None or dialog._worker is None):
+            QMessageBox.warning(self, "提示", "主页面的任务尚未结束：完成后再打开本地增强")
+            return
+        bound = (review.report, self._input_revision, tuple(sources), self._augment_stamp)
+        if dialog is not None and dialog._worker is not None and bound == self._augment_bound:
+            dialog.show()
+            dialog.raise_()
+            dialog.activateWindow()
+            return
+        if dialog is None:
+            # 与主页面共用任务句柄：任务中心看得到每次预览/发送，取消与关闭走同一入口。
+            dialog = DocumentAugmentDialog(parent=self, lifecycle=self._task)
+            self._augment_dialog = dialog
+            dialog.busy_changed.connect(self._sync_actions)
+        self._augment_bound = bound
+        dialog.set_context(
+            AugmentContext(
+                review.roots, review.report, tuple(sources), self._augment_stale_reason(bound)
+            )
+        )
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _augment_stale_reason(
+        self, bound: tuple[ReviewReport, int, tuple[SourceRef, ...], int]
+    ) -> Callable[[], str | None]:
+        """主线程核对（预览、发送前）：扫描版本、所选材料、决定或输入变了就当场作废并说明原因。"""
+        report, revision, _sources, stamp = bound
+
+        def reason() -> str | None:
+            if self._augment_bound is not bound:
+                return "输入、决定或所选材料已变更"
+            if (
+                self._review is None
+                or self._review.report is not report
+                or self._input_revision != revision
+            ):
+                text = "输入已变更"
+                self._augment_invalidate(text)
+                return text
+            if self._augment_stamp != stamp:
+                return "人工决定、输入或所选材料已变更"
+            return None
+
+        return reason
+
+    def _augment_invalidate(self, reason: str) -> None:
+        """输入、决定或选择变化：对话框收回授权、在途结果作废；重新打开会按新选择重新绑定。"""
+        self._augment_stamp += 1
+        self._augment_bound = None
+        if self._augment_dialog is not None:
+            self._augment_dialog.invalidate(reason)
+
+    def _augment_touch(self, sources: list[SourceRef]) -> None:
+        """用户换了所选材料：对话框绑定的文件集合不再对应，在途结果作废、旧预览授权收回。"""
+        bound = self._augment_bound
+        if bound is None or tuple(sources) == bound[2]:
+            return
+        self._augment_invalidate("主页面所选材料已变化")
 
     # ------------------------------------------------------------------ 批量建议
     def _ai_batch(self) -> None:
@@ -2370,6 +2482,7 @@ class DocumentBatchTab(QWidget):
         if sources:
             self._reselect = None
         self._batch_touch(sources)
+        self._augment_touch(sources)
         self.detail.clear()
         self.diff_view.clear()
         self._sync_tree(sources)
@@ -2717,6 +2830,8 @@ class DocumentBatchTab(QWidget):
         self._relations.close_dialog()  # 先关关系对话框：其线程已由 TaskLifecycle 跟踪，关闭会被一起延迟
         if self._batch_dialog is not None:
             self._batch_dialog.close()  # 有任务在跑时先协作取消，完成后由父窗口关闭过滤器放行
+        if self._augment_dialog is not None:
+            self._augment_dialog.close()  # 同上：其 worker 由同一 TaskLifecycle 跟踪，关闭会被一起延迟
         if self._task.defer_close(event):
             self.lbl_status.setText("正在等待后台任务安全结束，完成后自动关闭…")
             return

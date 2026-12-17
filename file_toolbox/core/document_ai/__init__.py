@@ -26,6 +26,17 @@ from .errors import (
     ServiceUnavailable,
     TemporaryServiceError,
 )
+from .mineru import (
+    FORM_FIELDS,
+    MINERU_PROTOCOL,
+    UPLOAD_ALIAS,
+    MinerUConfig,
+    ParsedBlock,
+    ParsedDocument,
+    ParsePreview,
+    parse_content_list,
+    prepare_parse_preview,
+)
 from .request import (
     PROTOCOL_VERSION,
     SYSTEM_PROMPT,
@@ -34,6 +45,16 @@ from .request import (
     prepare_preview,
 )
 from .scope import AnalysisItem, AnalysisScope, Evidence, response_schema, validate_scope
+from .tei import (
+    EMBED_PATH,
+    EmbedPreview,
+    EmbedText,
+    TeiConfig,
+    cosine,
+    parse_embeddings,
+    prepare_embed_preview,
+    request_embeds,
+)
 from .validation import Suggestion, Suggestions, parse_response
 
 __all__ = [
@@ -41,6 +62,10 @@ __all__ = [
     "SETTINGS_KEY",
     "PROTOCOL_VERSION",
     "SYSTEM_PROMPT",
+    "EMBED_PATH",
+    "FORM_FIELDS",
+    "MINERU_PROTOCOL",
+    "UPLOAD_ALIAS",
     "AnalysisItem",
     "AnalysisPreview",
     "AnalysisScope",
@@ -53,11 +78,17 @@ __all__ = [
     "CredentialMissing",
     "CredentialResolver",
     "DocumentAIError",
+    "EmbedPreview",
+    "EmbedText",
     "Evidence",
     "InvalidResponse",
+    "MinerUConfig",
     "NotAuthorized",
     "NotEnabled",
     "OutputMode",
+    "ParsedBlock",
+    "ParsedDocument",
+    "ParsePreview",
     "RequestCancelled",
     "RequestTimeout",
     "ServiceConfig",
@@ -65,12 +96,19 @@ __all__ = [
     "Suggestion",
     "SuggestionCache",
     "Suggestions",
+    "TeiConfig",
     "TemporaryServiceError",
     "Status",
     "build_request_body",
+    "cosine",
     "environment_credential",
+    "parse_content_list",
+    "parse_embeddings",
     "parse_response",
+    "prepare_embed_preview",
+    "prepare_parse_preview",
     "prepare_preview",
+    "request_embeds",
     "request_suggestions",
     "response_schema",
     "run_batch",

@@ -263,3 +263,81 @@ uv run file-toolbox document-batch --root a=./材料 --ai-config ./服务.json -
   停在待核实。字段结果按文件挂起在主页面，点选文件后载入，采纳仍逐项进行；关系结果一次只聚焦
   当前一对，载入前按当前候选对、服务与人工决定重建请求核对比较对象、实际发送范围、事实与本地差异，
   不一致即拒绝并说明原因。
+
+## MinerU 与 TEI 本地按需适配器（#195）
+
+两个**默认关闭、各自独立显式启用**的本地自托管适配器。没有内置地址、没有云服务、不保存配置：
+`MinerUConfig` / `TeiConfig` 只在本次会话由调用方构造，`enabled=False` 时任何计划或发送都抛
+`NotEnabled` 且不发请求。明文 HTTP 必须显式 `allow_plain_http=True`，预览会标出「明文 HTTP（内容可被窃听）」。
+两者都复用 #191 的 `transport.exchange`（不跟随重定向、固定错误分类、惰性导入）与 #187 的指纹核验读取。
+
+| | MinerU 3.4.5 | TEI 1.10.0 |
+| --- | --- | --- |
+| 协议来源 | [fast_api.py](https://github.com/opendatalab/MinerU/blob/mineru-3.4.5-released/mineru/cli/fast_api.py)、[api_request.py](https://github.com/opendatalab/MinerU/blob/mineru-3.4.5-released/mineru/cli/api_request.py) | [server.rs](https://github.com/huggingface/text-embeddings-inference/blob/v1.10.0/router/src/http/server.rs)、[types.rs](https://github.com/huggingface/text-embeddings-inference/blob/v1.10.0/router/src/http/types.rs) |
+| 请求 | `POST /file_parse` multipart；文件字段 `files`，固定别名 `document.pdf`；表单 `backend=pipeline`、`parse_method=auto`、`table_enable=true`、`return_md=false`、`return_content_list=true`、`return_images=false`、`response_format_zip=false` | `POST /embed` `{"inputs": [...], "truncate": false}`；每次 ≤16 条、≤8000 字符，单条 ≤2000 字符；单次预览 ≤32 次串行请求 |
+| 响应 | `{version, backend, results: {document: {content_list: "<全文 JSON 字符串>"}}}`；`content_list` 是 3.4.5 `get_infer_result` 返回的**整份文件 JSON 字符串**（对象数组，`page_idx` 零基），兼容直接返回对象数组或 JSON 字符串元素 | 二维浮点数组：长度、同维、有限、非零范数逐项校验；整数超出浮点范围、`inf/NaN` 拒绝 |
+| 上限 | 单份 ≤16 MiB、响应 ≤64 MiB、≤5000 块 | 向量维度 ≤16384 |
+| 模块 | `core/document_ai/mineru.py`（协议）、`core/document_batch/mineru_batch.py`（编排） | `core/document_ai/tei.py`（协议）、`core/document_batch/semantic.py`（候选） |
+
+### 授权与上传范围（MinerU）
+
+- `plan_mineru` 只接受扫描核验通过、有指纹与大小、没有阻断问题、未超限的 **PDF**；其他选中材料逐项说明
+  排除原因（非 PDF、超限、已变化……）。重复选择只保留一份。
+- `ParsePlan.describe()` 列出每份原件的「根 ID:相对路径」、字节数、指纹前缀、明文 HTTP 风险、完整表单
+  字段与返回口径；**只上传文件字节**，multipart 里只有固定别名，不含真实文件名、路径或任何其他文件。
+- 发送前用 `read_scan_bytes`（#187）重新读取并核对指纹：扫描后被改动、或被**同大小同 mtime** 的文件
+  替换，都拒绝上传（状态快照看不出，指纹能看出）。本地读取 `OSError` 归为 `local_read_failed`，读取期间
+  取消转为 `RequestCancelled`。
+- 原件串行（`workers=1`）、`retries=0`、失败逐项保留原因；`truncated`、`skipped_elements:N`、
+  `backend_mismatch:*` 的派生文本状态为 `partial`，经同一比较器时不会凭文本判同版。
+
+### 语义补充候选（TEI）
+
+- 文本口径：只取**本地提取**（与「文档整理建议」同一 `_sample` 采样，最多 2000 字符/份，少于 20 字符
+  不进入），按块用换行拼接，剔除含绝对路径的块；标签 `t0…` 与「根 ID:相对路径」只在本地显示，不发送。
+  TEI 不会收到 MinerU 解析结果。文本本身仍可能包含敏感信息，请逐项核对。
+- `EmbedPreview.describe()` 展示每次请求**原样发送的正文**（完整 `body_json`）与编号 ↔ 本地材料对应。
+- 每条文本只向量化一次，相似度在本地计算（先按最大绝对值缩放再算余弦，`1e300`/`1e-300` 不会溢出或
+  下溢），不做全量两两请求；本地计算每 256 对检查一次取消。首次失败即停，后续分组不再发送；空计划不发请求。
+- 每组发送前和全部返回后均核对文件类型、大小和修改时间。发现变化会停止后续发送并丢弃结果。
+  此检查无法识别大小和修改时间均未变化的替换，但请求只使用已预览的文本，不会改发新内容。
+- **语义相似只说明「疑似关联」，不能判重**：阈值 0.85 是经验值，向量质量取决于自托管模型的上下文长度
+  与训练语料（`truncate:false` 时超出模型上下文会被服务直接拒绝），跨语言、模板化文本相似度会偏高。
+  候选必须同时显示双方文本证据与项目冲突风险；已在本地候选关系中的对只补相似度，不改写本地结果或人工决定。
+
+### 解析后的只读对照
+
+先对照解析成功的 PDF，再与同时选中的本地文本材料对照。非 PDF 不上传。
+每批最多对照 200 对，超出的材料列为未比较。无正文或缺少内容依据的组合会被过滤。
+没有差异片段时显示双方首段。图章等内容可能无法解析，即使可见文字相同也要核对原件。
+
+### 本地增强操作
+
+1. 本地扫描完成后在复核表选择最多 20 份材料，点「本地增强…」。两页独立，普通文档 AI 的授权不适用。
+2. 仅勾选需要的服务，填写可信自托管服务的基础地址。例如 MinerU 可填
+   `https://parser.example.org`，TEI 可填 `https://embedding.example.org`。
+   示例地址是假设值，请替换为自己的部署。不要填写凭据或追加 `/file_parse`、`/embed`。
+3. 点「预览」。MinerU 请核对目标、原件列表和字节数。文件以固定别名上传，**PDF 内部的元数据也会传送**。
+   TEI 请检查即将发送的实际文本。预览不联网，勾选同意后再点「确认并发送」。
+4. 点选右侧条目查看页码、双方文本和风险提示。取消只能阻止后续操作，已送达的内容无法撤回。
+   关闭窗口回到人工复核，决定、分组和本地提取结果保持不变。
+
+### 在本机复现样本对比
+
+从仓库根目录运行 `uv run --frozen pytest -q -s tests/test_document_augmentation_sample.py`。
+测试创建 9 份临时材料，使用示例项目规则，选中 8 份，剩余一份用来检查是否误发。
+下表为一次 Windows 回环测试，分段记录耗时，增强项不含基础扫描时间。
+
+| 步骤 | 请求 | 耗时 | 人工核对结果 |
+| --- | ---: | ---: | --- |
+| 本地扫描与比较 | 0 | 238.1 ms | 两份不同项目的同名清单标记冲突，两份图片 PDF 无正文 |
+| MinerU 解析及本地对照 | 2 | 21.3 ms | 新增图片合同与验收文本、复杂表格与库存单 2 对，无新增误判 |
+| TEI 对 6 段本地文本向量化 | 1 | 17.7 ms | 新增同义改写 1 对，无新增误判。同模板清单也高度相似，保留项目冲突提示 |
+
+模拟端点按样本返回预设解析文本与向量。清单的高相似分会误导判断，项目提示依赖已识别的项目字段。
+因此只对选中材料提供只读建议，保留原有人工复核流程。
+
+`tests/test_document_ai_local_services.py` 与 `tests/test_document_batch_augment.py` 用本机
+`ThreadingHTTPServer` 模拟 3.4.5 / 1.10.0 的**回环格式**（含官方 `get_infer_result` 的整份 JSON 字符串），
+只验证契约、授权、上限、取消、错误分类与候选口径；**真实 MinerU/TEI 部署、模型质量、识别准确率与
+向量区分度均未实测**，合成扫描件/表格/同义改写样本上的结果不能当作模型评测。
