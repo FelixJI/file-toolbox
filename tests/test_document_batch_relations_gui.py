@@ -262,6 +262,21 @@ def test_input_change_during_preview_or_run_discards_everything(app, quiet_boxes
     dialog.close()
 
 
+def test_reject_during_analysis_returns_before_worker_and_discards_late_result(
+    app, quiet_boxes, workers
+):
+    dialog = make_dialog()
+    assert launch(dialog)
+    worker = workers[0]
+    dialog.btn_reject.click()
+    assert worker.cancelled and worker.isRunning()
+    assert not dialog.btn_start.isEnabled()
+    deliver(dialog, worker, review(worker.request, suggestion()))
+    assert dialog._result is None and not dialog.btn_adopt.isEnabled()
+    assert dialog.table.rowCount() == 8 and dialog.btn_start.isEnabled()
+    dialog.close()
+
+
 def test_cancel_reject_and_failure_keep_local_table(app, quiet_boxes, workers):
     actions = []
     dialog = make_dialog()

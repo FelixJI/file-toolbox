@@ -387,8 +387,7 @@ class RelationDialog(QDialog):
 
     def reject_suggestion(self) -> None:
         """拒绝模型建议：只清模型解释，不改任何分组或选择。"""
-        self._clear_pending()
-        self._cancel_worker()
+        self.cancel_analysis()
         self._result = None
         self._stale = False
         self._render_result()
@@ -851,7 +850,8 @@ class RelationDialog(QDialog):
         if self._confirm(
             "确认采纳",
             f"采纳为「{label}」？\n"
-            "这只会记录候选关系并交由主页面应用；不会自动合并、排除或删除任何文件。",
+            "仅记录候选关系与本地依据，不采纳模型的逐项说明。"
+            "请对照原文检查遗漏或待核对的变化。不会自动合并、排除或删除任何文件。",
         ):
             self._decide(RelationAction("adopt", result.relation, result.basis))
 
