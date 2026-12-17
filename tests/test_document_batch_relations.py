@@ -583,6 +583,42 @@ def test_relation_requires_both_sides_and_aligned_local_evidence(tmp_path):
     assert not _review_direct(unrelated, reply_payload()).adoptable
 
 
+def test_relation_with_pending_prerequisite_cannot_be_adopted(tmp_path):
+    diff = scan_pair(tmp_path)
+    assert _review_direct(diff, reply_payload()).adoptable
+    pending = {**reply_payload(), "to_verify": ["无法确认是否属于同一业务，请先核实合同编号"]}
+    assert not _review_direct(diff, pending).adoptable
+
+
+@pytest.mark.parametrize("suffix", ["万元", "亿元", "万美元"])
+def test_scale_in_context_is_part_of_currency(suffix):
+    part = fragment(1, "100", "200", (), ())
+    part = replace(
+        part,
+        before=replace(part.before, context_after=suffix),
+        after=replace(part.after, context_after=suffix),
+    )
+    note = change("money", "A1", "B1", f"违约金从100{suffix}提高为200{suffix}")
+    result = _review_direct(
+        make_comparison(fragments=[part]), {**reply_payload(), "changes": [note]}
+    )
+    assert result.changes[0].status == "verified"
+
+
+def test_reverse_explanation_of_multiplier_insertion_is_not_verified():
+    part = fragment(1, "", "万", (), ())
+    after = replace(
+        part.after,
+        context_before="100",
+        context_after="元",
+        highlights=(comparison_module.Highlight("money", "100万元", 0, 5),),
+    )
+    diff = make_comparison(fragments=[replace(part, after=after)])
+    note = change("money", "A1", "B1", "违约金从100万元降低为100元")
+    result = _review_direct(diff, {**reply_payload(), "changes": [note]})
+    assert result.changes[0].status == "model_only"
+
+
 def test_note_inconsistent_with_evidence_is_not_verified(tmp_path):
     """A1=12000 → B1=15000：说明声称反向或提到 99999 时最多“定位证据可查”。"""
     diff = make_comparison(

@@ -83,6 +83,7 @@ class RelationResult:
             and not self.out_of_scope
             and self.confidence == "supported"
             and self.cited
+            and not self.to_verify
             and self.unresolved == 0
         )
 
@@ -254,10 +255,16 @@ def _note_matches(request: RelationRequest, index: int | None, note: str) -> boo
     before_numbers = _numbers(change.before.text)
     after_numbers = _numbers(change.after.text)
     if not before_numbers and not after_numbers:
-        return all(
-            raw.strip().casefold() in note.casefold()
-            for raw in (change.before.text, change.after.text)
-            if raw.strip()
+        # 单看倍率或单位片段无法验证金额及方向。仅确认明确的否定词插入/删除。
+        before, after = change.before.text.strip(), change.after.text.strip()
+        if "negation" not in change.aspects or bool(before) == bool(after):
+            return False
+        action = "(?:增加|新增|插入)" if after else "(?:删除|移除)"
+        return (
+            re.fullmatch(
+                rf"{action}否定词\s*{re.escape(after or before)}[。.]?", note.strip(), re.I
+            )
+            is not None
         )
     noted = _numbers(note)
     expected = before_numbers + after_numbers

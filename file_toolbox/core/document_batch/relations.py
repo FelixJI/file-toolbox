@@ -43,7 +43,7 @@ _DURATION_AFTER = re.compile(
     re.I,
 )
 _MONEY_AFTER = re.compile(
-    r"\s*(?:元|美元|美金|欧元|日元|人民币|dollars?|USD|EUR|CNY|RMB|JPY|GBP)(?![A-Za-z])",
+    r"\s*(?:[万亿]\s*)?(?:元|美元|美金|欧元|日元|人民币|dollars?|USD|EUR|CNY|RMB|JPY|GBP)(?![A-Za-z])",
     re.I,
 )
 _MONEY_BEFORE = re.compile(r"(?:USD|EUR|CNY|RMB|JPY|GBP|¥|\$|€|£)\s*$", re.I)
