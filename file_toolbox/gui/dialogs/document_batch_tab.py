@@ -20,11 +20,13 @@ from PySide6.QtGui import QCloseEvent, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QDialog,
     QFileDialog,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -46,34 +48,55 @@ from PySide6.QtWidgets import (
 
 from file_toolbox.common import settings
 from file_toolbox.common.history import JsonHistoryStore
+from file_toolbox.core.document_ai import (
+    SETTINGS_KEY,
+    CredentialResolver,
+    ServiceConfig,
+    environment_credential,
+)
 from file_toolbox.core.document_batch import (
     DEFAULT_REPORT_NAME,
+    FIELD_NAMES,
+    AcceptedField,
     DecisionGroup,
+    DocumentSuggestion,
     ExportConfig,
     ExportItem,
     ExportPlan,
     ExportResult,
     ExtractedText,
+    FieldSuggestion,
     ManualReview,
     NamingRules,
     ReviewDecisions,
     ReviewReport,
     ReviewSession,
     RootMap,
+    ScopeMode,
     SourceRef,
+    SuggestionSet,
+    adopt_fields,
     draft_decisions,
+    edit_accepted,
     execute_export,
     load_decisions,
     load_export_config,
     load_rules,
+    load_suggestions,
     plan_export,
+    reject_fields,
+    to_accepted,
     validate_category,
     validate_decisions,
     write_decisions,
+    write_suggestions,
 )
+from file_toolbox.core.document_batch.ai_fields import FIELD_LABELS, accepted_map, original_name
 from file_toolbox.core.document_batch.decisions import Approval, Signature, Validity
 from file_toolbox.core.document_batch.extraction import extract_text
+from file_toolbox.core.document_batch.suggestions import MODE_LABELS
 from file_toolbox.gui.dialogs.document_batch_panels import (
+    AiPreviewDialog,
     ReviewWorkspace,
     group_caption,
     member_caption,
@@ -84,10 +107,15 @@ from file_toolbox.gui.workers.document_batch_worker import (
     DocumentBatchWorker,
     Job,
     ReviewOutcome,
+    ScopeOutcome,
+    SendOutcome,
+    scope_job,
+    send_job,
 )
 
 # 原文预览单独用轻量 worker（不经 TaskLifecycle 的忙碌门，不锁页面）；测试可替换为可控替身。
 PreviewWorker = DocumentBatchWorker
+AiPreview = AiPreviewDialog  # 测试可替换为可控替身
 
 
 def _text(value: object) -> str:
@@ -227,6 +255,16 @@ class DocumentBatchTab(QWidget):
         self._preview_closing = False
         self._reselect: list[SourceRef] | None = None
         self._member_items: dict[SourceRef, QTreeWidgetItem] = {}
+        # AI 建议（#192）：原始建议与已采纳字段分开保存；入口只在设置里启用服务后出现。
+        self._suggestions: SuggestionSet | None = None
+        self._ai_scope: ScopeOutcome | None = None
+        self._ai_source: SourceRef | None = None
+        self._ai_credential: CredentialResolver | None = None
+        self.btn_ai: QPushButton | None = None
+        self._ai_panel: QGroupBox | None = None
+        self.lbl_ai_file: QLabel | None = None
+        self._ai_context: tuple[str, ...] | None = None
+        """建议/范围建立时的分类上下文快照；上下文一变旧建议即作废。"""
         self._build_ui()
         self._connect()
         self._sync_actions()
@@ -287,6 +325,7 @@ class DocumentBatchTab(QWidget):
         ):
             actions.addWidget(button)
         actions.addStretch(1)
+        self._actions = actions
         root.addLayout(actions)
         self.lbl_status = QLabel("先添加来源根并扫描；导出前必须预览并确认。")
         self.lbl_status.setWordWrap(True)
@@ -434,6 +473,7 @@ class DocumentBatchTab(QWidget):
         right_box.addWidget(self.lbl_decision_file)
         right_box.addWidget(self.detail, 1)
         self._build_decision_controls(right_box)
+        self._right_box = right_box
         self.workspace = ReviewWorkspace(
             (left, center, right), ("分组与材料", "预览与差异", "属性与决定")
         )
@@ -557,14 +597,28 @@ class DocumentBatchTab(QWidget):
         self.plan_view.clear()
         self._plan = None
         self._items = {}
+        dropped: str | None = None
+        if (
+            not rescan
+            and (self._suggestions is not None or self._ai_scope is not None)
+            and self._category_context() != self._ai_context
+        ):
+            dropped = "缺省/补充协议分类、分类字段或人工分类已变更，旧 AI 建议已作废；请重新请求或加载建议。"
+            self._drop_ai(dropped)
         if rescan:
             self._input_revision += 1
             self._review = None
             self._decisions = None
+            # 原始建议与发送范围绑定在旧扫描上：重扫后作废，可从建议文件重新加载。
+            self._suggestions = None
+            self._ai_scope = None
+            self._ai_context = None
+            self._ai_source = None
             self.report_view.clear()
             self._refresh_table()
+            self._refresh_ai_panel()
         if self._review is not None or rescan:
-            self.lbl_status.setText("输入或决定已变更，请重新扫描/预览。")
+            self.lbl_status.setText(dropped or "输入或决定已变更，请重新扫描/预览。")
         self._sync_actions()
 
     def _add_root(self) -> None:
@@ -758,7 +812,10 @@ class DocumentBatchTab(QWidget):
         self._sync_actions()
 
     def _stale(self, kind: str, revision: int) -> bool:
-        current = self._input_revision if kind == "review" else self._revision
+        # 扫描、AI 范围与发送只取决于输入（根/规则/配置/人工分类），决定变化不作废它们。
+        current = (
+            self._input_revision if kind in ("review", "ai_scope", "ai_send") else self._revision
+        )
         if self._pending is None or self._pending[0] != kind or revision != current:
             self._task.report_result(self.sender(), "输入已变更，未使用本次结果。", success=False)
             if not self._task.closing:
@@ -779,6 +836,9 @@ class DocumentBatchTab(QWidget):
         self.btn_preview.setEnabled(reviewed)
         self.btn_export.setEnabled(current)
         self.btn_cancel.setVisible(not idle)
+        self._sync_ai_entry(reviewed)
+        if self._ai_panel is not None:
+            self._ai_panel.setEnabled(idle)
 
     # ----------------------------------------------------------------- 扫描
     def _scan(self) -> None:
@@ -943,9 +1003,7 @@ class DocumentBatchTab(QWidget):
                 groups.extend(DecisionGroup((source,), "supplement") for source in sources)
             elif kind == "merge":
                 groups.append(DecisionGroup(tuple(sources), "pending"))
-        self._decisions = ReviewDecisions(
-            decisions.binding, tuple(groups), decisions.manual_reviews
-        )
+        self._decisions = replace(decisions, groups=tuple(groups))
         if not self._validate():
             self._decisions = decisions
             return
@@ -956,7 +1014,7 @@ class DocumentBatchTab(QWidget):
         """动作发生时即校验决定（如无指纹材料不能设代表），不等预览才报错。"""
         assert self._review is not None and self._decisions is not None
         try:
-            validate_decisions(self._review.report, self._decisions)
+            validate_decisions(self._review.report, self._decisions, roots=self._roots())
         except ValueError as error:
             QMessageBox.warning(self, "人工决定无效", str(error))
             return False
@@ -1065,6 +1123,498 @@ class DocumentBatchTab(QWidget):
             return False
         self.lbl_status.setText(f"人工决定已保存到 {path}。")
         return True
+
+    # ------------------------------------------------------------ AI 建议
+    def _service(self) -> ServiceConfig | None:
+        """设置里已启用的文档 AI 服务；未启用、配置无效或读不到设置时为 None（不猜测、不探测）。"""
+        try:
+            raw = settings.get(SETTINGS_KEY, {})
+        except OSError:
+            return None
+        if not isinstance(raw, dict):
+            return None
+        try:
+            service = ServiceConfig.from_dict(raw)
+        except ValueError:
+            return None
+        return service if service.enabled else None
+
+    def _sync_ai_entry(self, reviewed: bool) -> None:
+        """只在设置里启用服务后才出现入口与面板；未启用的页面上没有任何 AI 控件。"""
+        service = self._service()
+        if service is None:
+            if self.btn_ai is not None:
+                self.btn_ai.setParent(None)
+                self.btn_ai.deleteLater()
+                self.btn_ai = None
+            if self._ai_panel is not None:
+                self._ai_panel.hide()
+            return
+        if self.btn_ai is None:
+            self.btn_ai = QPushButton("请求 AI 建议…")
+            self.btn_ai.setObjectName("btn_ai")
+            self.btn_ai.clicked.connect(self._ai_request)
+            self._actions.insertWidget(self._actions.count() - 1, self.btn_ai)
+        if self._ai_panel is None:
+            self._build_ai_panel()
+        assert self._ai_panel is not None
+        self._ai_panel.show()
+        self.btn_ai.setEnabled(reviewed)
+
+    def _build_ai_panel(self) -> None:
+        """右栏的 AI 建议面板：逐字段对照已有值，证据原文在下方；采纳才写入决定。"""
+        self._ai_panel = panel = QGroupBox("AI 建议（逐字段核对后采纳，不自动生效）")
+        panel.setObjectName("ai_panel")
+        box = QVBoxLayout(panel)
+        self.lbl_ai_file = QLabel("当前文件：—（未选择或选择了多个文件）")
+        self.lbl_ai_file.setObjectName("lbl_ai_file")
+        self.lbl_ai_file.setWordWrap(True)
+        font = self.lbl_ai_file.font()
+        font.setBold(True)
+        self.lbl_ai_file.setFont(font)
+        box.addWidget(self.lbl_ai_file)
+        top = QHBoxLayout()
+        self.cmb_ai_mode = QComboBox()
+        self.cmb_ai_mode.setObjectName("cmb_ai_mode")
+        self.cmb_ai_mode.setAccessibleName("AI 范围模式")
+        for mode in ("selected", "empty", "conflict"):
+            self.cmb_ai_mode.addItem(MODE_LABELS[mode], mode)
+        self.cmb_ai_mode.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.btn_ai_save = QPushButton("保存建议…")
+        self.btn_ai_save.setObjectName("btn_ai_save")
+        self.btn_ai_load = QPushButton("加载建议…")
+        self.btn_ai_load.setObjectName("btn_ai_load")
+        top.addWidget(self.cmb_ai_mode, 1)
+        top.addWidget(self.btn_ai_save)
+        top.addWidget(self.btn_ai_load)
+        box.addLayout(top)
+        self.ai_table = QTableWidget(0, 4)
+        self.ai_table.setObjectName("ai_table")
+        self.ai_table.setHorizontalHeaderLabels(("字段", "已有值", "AI 建议", "状态 / 说明"))
+        self.ai_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.ai_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.ai_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.ai_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        self.ai_table.horizontalHeader().setStretchLastSection(True)
+        self.ai_table.verticalHeader().setVisible(False)
+        self.ai_table.verticalHeader().setDefaultSectionSize(22)
+        for column, width in enumerate((64, 110, 120, 160)):
+            self.ai_table.setColumnWidth(column, width)
+        self.ai_table.setMinimumHeight(96)
+        box.addWidget(self.ai_table, 1)
+        self.ai_evidence = QTextEdit()
+        self.ai_evidence.setObjectName("ai_evidence")
+        self.ai_evidence.setReadOnly(True)
+        self.ai_evidence.setMinimumHeight(56)
+        self.ai_evidence.setPlaceholderText("选中一行查看模型为该字段引用的证据片段。")
+        box.addWidget(self.ai_evidence, 1)
+        actions = QGridLayout()
+        self.btn_ai_adopt = QPushButton("采纳")
+        self.btn_ai_edit = QPushButton("编辑并采纳…")
+        self.btn_ai_reject = QPushButton("拒绝")
+        self.btn_ai_adopt_all = QPushButton("采纳本文件全部可采纳项")
+        for index, button in enumerate(
+            (self.btn_ai_adopt, self.btn_ai_edit, self.btn_ai_reject, self.btn_ai_adopt_all)
+        ):
+            button.setObjectName(
+                ("btn_ai_adopt", "btn_ai_edit", "btn_ai_reject", "btn_ai_adopt_all")[index]
+            )
+            actions.addWidget(button, index // 2, index % 2)
+        box.addLayout(actions)
+        self.btn_ai_adopt.clicked.connect(self._ai_adopt)
+        self.btn_ai_edit.clicked.connect(lambda: self._ai_adopt(edit=True))
+        self.btn_ai_reject.clicked.connect(self._ai_reject)
+        self.btn_ai_adopt_all.clicked.connect(self._ai_adopt_all)
+        self.btn_ai_save.clicked.connect(self._ai_save)
+        self.btn_ai_load.clicked.connect(self._ai_load)
+        self.ai_table.itemSelectionChanged.connect(self._ai_show_evidence)
+        self._right_box.addWidget(panel, 2)
+
+    def _ai_request(self) -> None:
+        """只为显式选中的文件构建发送范围；离线，先出预览再由用户确认是否发送。"""
+        current = self._require_review()
+        if current is None:
+            return
+        review, _ = current
+        sources = self._selected()
+        if not sources:
+            QMessageBox.warning(self, "提示", "请先在列表中显式选中要请求建议的文件")
+            return
+        if self._service() is None:
+            QMessageBox.warning(self, "提示", "文档 AI 未启用：请先在设置页启用并填写服务配置")
+            return
+        if self._rules_stale():
+            return
+        service = self._service()
+        if service is None:
+            QMessageBox.warning(self, "提示", "文档 AI 未启用：请先在设置页启用并填写服务配置")
+            return
+        config = self._config()
+        if config is None:
+            return
+        self._ai_scope = None
+        self._start(
+            "ai_scope",
+            self._input_revision,
+            "构建 AI 发送范围",
+            scope_job(
+                review.roots,
+                review.report,
+                config,
+                sources,
+                cast(ScopeMode, self.cmb_ai_mode.currentData()),
+                service,
+            ),
+        )
+
+    def _on_ai_scoped(self, outcome: ScopeOutcome, revision: int) -> None:
+        if self._stale("ai_scope", revision):
+            return
+        self._ai_scope = outcome
+        self._ai_context = self._category_context()
+        dialog = AiPreview(outcome.prepared.describe(outcome.preview), self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            self._ai_scope = None
+            self.lbl_status.setText("已取消发送；未发出任何请求。")
+            return
+        # 范围线程的 finished 尚未送达（页面仍 busy），下一轮事件循环再启动发送。
+        QTimer.singleShot(0, self._ai_send)
+
+    def _ai_send(self) -> None:
+        outcome = self._ai_scope
+        if outcome is None or self._task.busy:
+            return
+        # 范围已被发送消费：失败（含输入变化）后不残留，重试需重新构建并确认预览。
+        self._ai_scope = None
+        self._ai_context = None
+        self._start(
+            "ai_send",
+            self._input_revision,
+            "请求 AI 建议",
+            send_job(
+                outcome.service,
+                outcome.prepared,
+                outcome.preview,
+                outcome.roots,
+                self._ai_credential or environment_credential,
+            ),
+        )
+
+    def _on_ai_sent(self, outcome: SendOutcome, revision: int) -> None:
+        if self._stale("ai_send", revision):
+            return
+        self._ai_scope = None
+        self._suggestions = outcome.suggestions
+        self._ai_context = self._category_context()
+        counts = {"valid": 0, "pending": 0, "invalid": 0, "empty": 0}
+        for document in outcome.suggestions.documents:
+            for name in document.requested:
+                counts[document.field(name).state] += 1
+        self.lbl_status.setText(
+            f"AI 建议已返回：{len(outcome.suggestions.documents)} 个文件，"
+            f"可采纳 {counts['valid']}、待核实 {counts['pending']}（需逐个确认）、"
+            f"无效 {counts['invalid']}、未给出 {counts['empty']}；"
+            "建议不会自动生效，请逐字段核对证据后采纳。"
+        )
+        self._refresh_ai_panel()
+
+    def _ai_status(self, source: SourceRef, name: str, document: DocumentSuggestion | None) -> str:
+        decisions = self._decisions
+        adopted = accepted_map(decisions.ai_fields, source).get(name) if decisions else None
+        if adopted is not None:
+            if name == "category" and source in self._manual_categories:
+                return "已采纳（人工分类优先）"
+            return "已采纳（编辑）" if adopted.edited else "已采纳"
+        if document is None:
+            return "尚未请求建议"
+        if name not in document.requested:
+            return "未请求（按模式已有值或无冲突）"
+        if self._suggestions is not None and self._suggestions.is_rejected(source, name):
+            return "已拒绝（人工）"
+        one = document.field(name)
+        return f"{one.state_label}：{one.reason}" if one.reason else one.state_label
+
+    def _category_context(self) -> tuple[str, ...]:
+        """建议所依赖的分类上下文：缺省/补充协议分类、分类字段与全部人工分类。"""
+        manual = tuple(
+            sorted(
+                f"{source.root_id}:{source.relative_path}={category}"
+                for source, category in self._manual_categories.items()
+            )
+        )
+        return (
+            self.edt_default.text().strip(),
+            self.edt_supplement.text().strip(),
+            self.edt_field.text().strip(),
+            *manual,
+        )
+
+    def _drop_ai(self, message: str) -> None:
+        """分类上下文变了：旧建议不能按修改前的状态采纳，连同未发送的范围一起作废。"""
+        self._suggestions = None
+        self._ai_scope = None
+        self._ai_context = None
+        self._refresh_ai_panel()
+
+    def _refresh_ai_panel(self) -> None:
+        if self._ai_panel is None:
+            return
+        source = self._ai_source
+        suggestions = self._suggestions
+        document = suggestions.for_source(source) if suggestions is not None and source else None
+        if self.lbl_ai_file is not None:
+            hint = (
+                f"当前文件：{source.root_id}:{source.relative_path}"
+                if source is not None
+                else "当前文件：—（未选择或选择了多个文件）"
+            )
+            self.lbl_ai_file.setText(hint)
+            self.lbl_ai_file.setToolTip(hint)
+        with QSignalBlocker(self.ai_table):
+            previous = self.ai_table.currentRow()  # 采纳/拒绝后保持所选字段，便于连续核对
+            self.ai_table.setRowCount(0)
+            if source is not None:
+                for name in FIELD_NAMES:
+                    one = document.field(name) if document else FieldSuggestion(name, "", "empty")
+                    existing = document.existing_value(name) if document else "—"
+                    if name == "category" and source in self._manual_categories:
+                        existing = f"{self._manual_categories[source]} [人工]"
+                    row = self.ai_table.rowCount()
+                    self.ai_table.insertRow(row)
+                    for column, text in enumerate(
+                        (
+                            FIELD_LABELS.get(name, name),
+                            existing,
+                            one.value or "—",
+                            self._ai_status(source, name, document),
+                        )
+                    ):
+                        item = QTableWidgetItem(text)
+                        item.setToolTip(
+                            f"{text}  证据 {', '.join(one.evidence_ids)}"
+                            if one.evidence_ids
+                            else text
+                        )
+                        self.ai_table.setItem(row, column, item)
+            if 0 <= previous < self.ai_table.rowCount():
+                self.ai_table.setCurrentCell(previous, 0)
+        self._ai_show_evidence()
+
+    def _ai_show_evidence(self) -> None:
+        self.ai_evidence.clear()
+        row = self.ai_table.currentRow()
+        source = self._ai_source
+        suggestions = self._suggestions
+        if row < 0 or source is None or suggestions is None:
+            return
+        document = suggestions.for_source(source)
+        if document is None:
+            return
+        one = document.field(FIELD_NAMES[row])
+        if not one.evidence_ids:
+            return
+        text = suggestions.evidence_text(one.evidence_ids)
+        self.ai_evidence.setPlainText(
+            f"{one.label} ← 证据 {', '.join(one.evidence_ids)}\n{text or '（未保存该证据的原文）'}"
+        )
+
+    def _ai_picked(self) -> tuple[ReviewDecisions, DocumentSuggestion, str] | None:
+        current = self._require_review()
+        if current is None or self._suggestions is None or self._ai_source is None:
+            if current is not None:
+                QMessageBox.warning(self, "提示", "当前文件还没有 AI 建议")
+            return None
+        document = self._suggestions.for_source(self._ai_source)
+        row = self.ai_table.currentRow()
+        if document is None or row < 0:
+            QMessageBox.warning(self, "提示", "请先在建议表中选择一行")
+            return None
+        return current[1], document, FIELD_NAMES[row]
+
+    def _ai_apply(self, decisions: ReviewDecisions, fields: tuple[AcceptedField, ...]) -> None:
+        self._decisions = replace(decisions, ai_fields=adopt_fields(decisions.ai_fields, fields))
+        if not self._validate():
+            self._decisions = decisions
+            return
+        self._changed()
+        self._refresh_table()
+        self._show_detail()  # 详情里的“已采纳 AI …”行与建议面板一起刷新
+
+    def _ai_adopt(self, *, edit: bool = False) -> None:
+        picked = self._ai_picked()
+        if picked is None:
+            return
+        decisions, document, name = picked
+        assert self._suggestions is not None
+        one = document.field(name)
+        if edit:
+            value, ok = QInputDialog.getText(self, "编辑并采纳", f"{one.label}：", text=one.value)
+            if not ok:
+                return
+            try:
+                field = edit_accepted(
+                    document,
+                    name,
+                    value.strip(),
+                    self._suggestions.model,
+                    filename=original_name(document.source, self._roots()),
+                )
+            except ValueError as error:
+                QMessageBox.warning(self, "值无效", str(error))
+                return
+            self._ai_apply(decisions, (field,))
+            return
+        if not one.adoptable:
+            QMessageBox.warning(
+                self, "提示", f"「{one.label}」没有可采纳的建议（{one.state_label}）"
+            )
+            return
+        if (
+            one.state == "pending"
+            and QMessageBox.question(
+                self,
+                "待核实",
+                f"「{one.label}」的建议值 {one.value} 待核实：{one.reason}\n仍要采纳？",
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        fields = to_accepted(document, self._suggestions.model, (name,), include_pending=True)
+        if not fields:
+            QMessageBox.warning(self, "提示", "该文件没有可核验的指纹，不能采纳")
+            return
+        self._ai_apply(decisions, fields)
+
+    def _ai_adopt_all(self) -> None:
+        """只采纳本文件状态为可采纳的字段；待核实、已拒绝、无效项都不动。"""
+        picked = self._ai_picked()
+        if picked is None:
+            return
+        decisions, document, _ = picked
+        assert self._suggestions is not None
+        names = [
+            name
+            for name in document.requested
+            if document.field(name).state == "valid"
+            and not self._suggestions.is_rejected(document.source, name)
+        ]
+        fields = to_accepted(document, self._suggestions.model, names)
+        if not fields:
+            QMessageBox.warning(self, "提示", "本文件没有可直接采纳的字段（待核实项请逐个确认）")
+            return
+        edited = sorted(
+            name
+            for name in names
+            if (current := accepted_map(decisions.ai_fields, document.source).get(name)) is not None
+            and current.edited
+        )
+        self._ai_apply(decisions, fields)
+        if edited:
+            self.lbl_status.setText(
+                f"已采纳本文件可直接采纳的字段；人工编辑过的值保持不变：{'、'.join(edited)}"
+            )
+
+    def _ai_reject(self) -> None:
+        """拒绝只记录在原始建议里并撤销已采纳项；不改人工值、规则值，也不改来源文件。
+        人工编辑过的采纳值不会被拒绝新建议连带撤销。"""
+        if self._suggestions is None:
+            self._ai_reject_adopted()
+            return
+        picked = self._ai_picked()
+        if picked is None:
+            return
+        decisions, document, name = picked
+        assert self._suggestions is not None
+        self._suggestions = self._suggestions.with_rejected(
+            {
+                *self._suggestions.rejected,
+                (f"{document.source.root_id}:{document.source.relative_path}", name),
+            }
+        )
+        current = accepted_map(decisions.ai_fields, document.source).get(name)
+        if current is not None:
+            self._decisions = replace(
+                decisions, ai_fields=reject_fields(decisions.ai_fields, ((document.source, name),))
+            )
+            if not self._validate():
+                self._decisions = decisions
+                return
+            self._changed()
+            self._refresh_table()
+        label = FIELD_LABELS.get(name, name)
+        self.lbl_status.setText(
+            f"已拒绝「{label}」的 AI 建议；人工编辑过的采纳值保留。"
+            if current is not None and current.edited
+            else f"已拒绝「{label}」的 AI 建议。"
+        )
+        self._show_detail()
+
+    def _ai_reject_adopted(self) -> None:
+        """原始建议已作废（重扫、分类上下文变更）时，已采纳的 AI 值仍可单独撤销。"""
+        current = self._require_review()
+        row = self.ai_table.currentRow()
+        if current is None or self._ai_source is None or row < 0:
+            QMessageBox.warning(self, "提示", "请先在建议表中选择一行")
+            return
+        decisions = current[1]
+        source, name = self._ai_source, FIELD_NAMES[row]
+        existing = accepted_map(decisions.ai_fields, source).get(name)
+        if existing is None:
+            QMessageBox.warning(self, "提示", "当前文件没有可撤销的 AI 采纳值")
+            return
+        if existing.edited:
+            QMessageBox.warning(self, "提示", "人工编辑过的采纳值不会被拒绝撤销")
+            return
+        self._decisions = replace(
+            decisions, ai_fields=reject_fields(decisions.ai_fields, ((source, name),))
+        )
+        if not self._validate():
+            self._decisions = decisions
+            return
+        self._changed()
+        self._refresh_table()
+        self._show_detail()
+        self.lbl_status.setText(f"已撤销「{FIELD_LABELS.get(name, name)}」的 AI 采纳值。")
+
+    def _ai_save(self) -> None:
+        if self._suggestions is None:
+            QMessageBox.warning(self, "提示", "还没有可保存的 AI 建议")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "保存 AI 建议", self._last_dir(), "JSON (*.json)"
+        )
+        if not path:
+            return
+        try:
+            write_suggestions(Path(path), self._suggestions)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "保存失败", str(error))
+            return
+        self.lbl_status.setText(f"AI 原始建议（含证据片段）已保存到 {path}。")
+
+    def _ai_load(self) -> None:
+        current = self._require_review()
+        if current is None:
+            return
+        review, _ = current
+        path, _ = QFileDialog.getOpenFileName(
+            self, "加载 AI 建议", self._last_dir(), "JSON (*.json)"
+        )
+        if not path:
+            return
+        try:
+            config = self._config()
+            if config is None:
+                raise ValueError("请先修正导出配置")
+            self._suggestions = load_suggestions(Path(path), review.report, config)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "建议无效", str(error))
+            return
+        self._ai_context = self._category_context()
+        self._refresh_ai_panel()
+        self.lbl_status.setText(
+            "已加载 AI 原始建议并按当前人工分类与规则重新核对；文件内容有变化的建议不会沿用。"
+        )
 
     # ----------------------------------------------------------------- 导出
     def _rules_stale(self) -> bool:
@@ -1297,7 +1847,11 @@ class DocumentBatchTab(QWidget):
             message = "导出被取消，已提交的文件可能存在；请重新预览核对。"
         else:
             self._task.report_result(self.sender(), "任务已取消", cancelled=True)
-            message = "扫描已取消；可修正输入后重新扫描。" if kind == "review" else "预览已取消。"
+            message = {
+                "review": "扫描已取消；可修正输入后重新扫描。",
+                "ai_scope": "已取消构建 AI 发送范围；未发出任何请求。",
+                "ai_send": "AI 请求已取消；未采纳任何建议，可重新请求。",
+            }.get(kind, "预览已取消。")
         if not self._task.closing:
             self.lbl_status.setText(message)
 
@@ -1312,6 +1866,10 @@ class DocumentBatchTab(QWidget):
             self._on_reviewed(result, revision)
         elif kind == "plan" and isinstance(result, ExportPlan):
             self._on_planned(result, revision)
+        elif kind == "ai_scope" and isinstance(result, ScopeOutcome):
+            self._on_ai_scoped(result, revision)
+        elif kind == "ai_send" and isinstance(result, SendOutcome):
+            self._on_ai_sent(result, revision)
         elif kind == "execute" and isinstance(result, ExportResult):
             self._on_executed(result, revision)
         else:
@@ -1364,7 +1922,15 @@ class DocumentBatchTab(QWidget):
                 # 无可核验指纹的材料只能待定，提前在表格里说明。
                 status_text = f"{status_text}·无可核验指纹"
                 reason = reason or "无可核验的扫描指纹，只能待定"
-            category = (item.category if item else None) or self._manual_categories.get(source, "")
+            adopted_category = (
+                accepted_map(decisions.ai_fields, source).get("category") if decisions else None
+            )
+            category = (
+                (item.category if item else None)
+                or self._manual_categories.get(source)
+                or (adopted_category.value if adopted_category else "")
+                or ""
+            )
             attention = item is not None and item.status in ("conflict", "unprocessed", "failed")
             name, tooltip = _source_cell(source)
             rows.append(
@@ -1472,11 +2038,15 @@ class DocumentBatchTab(QWidget):
         self._sync_tree(sources)
         if self._review is None or len(sources) != 1:
             self._invalidate_preview()
+            self._ai_source = None
+            self._refresh_ai_panel()
             self._set_current("当前文件：—（未选择或选择了多个文件）")
             return
         source = sources[0]
         if self.steps.currentIndex() == 1:
             self._sync_preview(source)
+        self._ai_source = source
+        self._refresh_ai_panel()
         report = self._review.report
         doc = next((d for d in report.documents if d.scan.source == source), None)
         lines = [f"来源：{source.root_id}:{source.relative_path}"]
@@ -1534,6 +2104,14 @@ class DocumentBatchTab(QWidget):
         if review is not None:
             lines.append(
                 f"人工复核：签章{_LABELS[review.signature]} 确认{_LABELS[review.approval]} 有效{_LABELS[review.validity]}"
+            )
+        self._ai_source = source
+        self._refresh_ai_panel()
+        adopted = accepted_map(decisions.ai_fields, source) if decisions else {}
+        for accepted_name, accepted in adopted.items():
+            lines.append(
+                f"已采纳 AI {FIELD_LABELS.get(accepted_name, accepted_name)}：{accepted.value}"
+                f"[{'编辑' if accepted.edited else accepted.model}]"
             )
         if doc.supplement_hint:
             lines.append("文件名提示可能为补充协议，仅供人工参考。")

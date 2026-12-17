@@ -23,6 +23,21 @@ def validate_native_parts(parts: list[str]) -> None:
         raise ValueError("relative_path 含 Windows 保留名称或路径字符；请使用 / 分隔的根内相对路径")
 
 
+_MAX_CATEGORY = 64
+
+
+def validate_category(name: str) -> None:
+    """分类是目标路径的单个目录名；拒绝分隔符、保留名、控制字符与工具内部名称。"""
+    if not name or name != name.strip() or len(name) > _MAX_CATEGORY or not name.isprintable():
+        raise ValueError("分类须为 1–64 位可见字符，且首尾无空白")
+    if name in {".", ".."} or name.lower().startswith((".file_toolbox", ".ft-", ".file-toolbox-")):
+        raise ValueError("分类不能使用工具内部或暂存名称")
+    if any(char in name for char in '\\/:*?"<>|') or name.endswith("."):
+        raise ValueError("分类不能含路径分隔符或 Windows 保留字符")
+    if os.name == "nt" and (Path(name).name != name or os.path.isreserved(name)):
+        raise ValueError("分类不能是 Windows 保留名称")
+
+
 def normalize_scan_path(path: Path) -> Path:
     """统一根和排除路径；POSIX 先解释链接再解释其后的 `..`。"""
     if os.name == "nt":

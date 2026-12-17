@@ -11,7 +11,8 @@ from typing import Literal, cast
 
 from file_toolbox.core.rename_execution import rename_no_replace
 
-from .models import SourceRef
+from .ai_fields import FIELD_NAMES, AcceptedField, check_accepted
+from .models import RootMap, SourceRef
 from .review import ReviewBinding, ReviewReport, unstable_comparison
 from .rules import _array, _object, _string, _unique_keys
 from .scanner import check_cancel
@@ -44,6 +45,8 @@ class ReviewDecisions:
     binding: ReviewBinding
     groups: tuple[DecisionGroup, ...]
     manual_reviews: tuple[ManualReview, ...] = ()
+    ai_fields: tuple[AcceptedField, ...] = ()
+    """已采纳的 AI 字段（#192）；与人工值、规则值分开保存，旧版文件无此键时为空。"""
 
 
 def draft_decisions(report: ReviewReport) -> ReviewDecisions:
@@ -53,8 +56,12 @@ def draft_decisions(report: ReviewReport) -> ReviewDecisions:
     )
 
 
-def validate_decisions(report: ReviewReport, decisions: ReviewDecisions) -> None:
-    """Validate a partition of the current report; no silent partial application."""
+def validate_decisions(
+    report: ReviewReport, decisions: ReviewDecisions, *, roots: RootMap | None = None
+) -> None:
+    """Validate a partition of the current report; no silent partial application.
+
+    传入 ``roots`` 时采纳的名称建议会按当前文件名检查扩展名（单文件根必须传根映射才能得知）。"""
     if decisions.binding != report.binding:
         raise ValueError("人工决定与当前输入、命名规则或审阅规则版本不符；请重新审阅")
     docs = {doc.scan.source: doc for doc in report.documents}
@@ -104,6 +111,7 @@ def validate_decisions(report: ReviewReport, decisions: ReviewDecisions) -> None
         ):
             raise ValueError("签章、审批或有效性的人工值无效")
         manually_reviewed.add(review.source)
+    check_accepted(report, decisions.ai_fields, roots=roots)
 
 
 def _canonical(value: object) -> str:
@@ -121,7 +129,9 @@ def load_decisions(path: Path, report: ReviewReport) -> ReviewDecisions:
     except (ValueError, RecursionError) as error:
         raise ValueError("人工决定须为无重复键的 UTF-8 JSON") from error
     config = _object(
-        raw, {"schema_version", "type", "binding", "groups", "manual_reviews"}, "人工决定"
+        raw,
+        {"schema_version", "type", "binding", "groups", "manual_reviews", "ai_fields"},
+        "人工决定",
     )
     version = config.get("schema_version")
     if (
@@ -183,7 +193,37 @@ def load_decisions(path: Path, report: ReviewReport) -> ReviewDecisions:
                 cast(Validity, validity),
             )
         )
-    decisions = ReviewDecisions(report.binding, tuple(groups), tuple(reviews))
+    accepted = []
+    for entry in _array(config.get("ai_fields", []), "ai_fields"):
+        item = _object(
+            entry,
+            {"source", "name", "value", "sha256", "model", "evidence_ids", "edited"},
+            "AI 字段",
+        )
+        name, value, digest = (_string(item, key) for key in ("name", "value", "sha256"))
+        if name not in FIELD_NAMES:
+            raise ValueError("人工决定含未知的 AI 字段名")
+        model = item.get("model", "")
+        edited = item.get("edited", False)
+        evidence = _array(item.get("evidence_ids", []), "evidence_ids")
+        if (
+            not isinstance(model, str)
+            or not isinstance(edited, bool)
+            or not all(isinstance(one, str) for one in evidence)
+        ):
+            raise ValueError("AI 字段的模型、证据或编辑标记无效")
+        accepted.append(
+            AcceptedField(
+                source(item.get("source")),
+                name,
+                value,
+                digest,
+                model,
+                cast(tuple[str, ...], tuple(evidence)),
+                edited,
+            )
+        )
+    decisions = ReviewDecisions(report.binding, tuple(groups), tuple(reviews), tuple(accepted))
     validate_decisions(report, decisions)
     return decisions
 
@@ -259,7 +299,9 @@ def write_decisions(
     *,
     cancel_check: Callable[[], bool] | None = None,
 ) -> None:
-    """Explicit non-overwriting decision write; no excerpts or physical root paths."""
+    """Explicit non-overwriting decision write; no excerpts or physical root paths.
+
+    已采纳的 AI 字段随决定一起保存（只有值、指纹与证据编号，不含正文），离线 CLI 可载入。"""
     validate_decisions(report, decisions)
     _write_new_json(
         output,

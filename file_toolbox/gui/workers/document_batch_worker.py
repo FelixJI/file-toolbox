@@ -11,16 +11,87 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QWidget
 
 from file_toolbox.common.loggable import LoggableMixin
-from file_toolbox.core.document_batch import NamingRules, ReviewReport, RootMap, ScanCancelled
+from file_toolbox.core.document_ai import (
+    AnalysisPreview,
+    CredentialResolver,
+    ServiceConfig,
+    environment_credential,
+    prepare_preview,
+)
+from file_toolbox.core.document_batch import (
+    ExportConfig,
+    NamingRules,
+    ReviewReport,
+    RootMap,
+    ScanCancelled,
+    ScopeMode,
+    SourceRef,
+    request_checked,
+)
+from file_toolbox.core.document_batch.suggestions import (
+    PreparedScope,
+    SuggestionSet,
+    build_scope,
+    parse_suggestions,
+)
 
 Job = Callable[[Callable[[], bool], Callable[[int, int, str], None]], object]
+
+
+def scope_job(
+    roots: RootMap,
+    report: ReviewReport,
+    config: ExportConfig,
+    selection: Sequence[SourceRef],
+    mode: ScopeMode,
+    service: ServiceConfig,
+) -> Job:
+    """只为显式选中项离线构建发送范围与预览；不联网。"""
+
+    def run(
+        cancel_check: Callable[[], bool], progress: Callable[[int, int, str], None]
+    ) -> ScopeOutcome:
+        prepared = build_scope(
+            roots, report, config, selection, mode, service, cancel_check=cancel_check
+        )
+        preview = prepare_preview(service, prepared.scope)
+        return ScopeOutcome(roots, config, service, prepared, preview)
+
+    return run
+
+
+def send_job(
+    service: ServiceConfig,
+    prepared: PreparedScope,
+    preview: AnalysisPreview,
+    roots: RootMap,
+    credential_resolver: CredentialResolver = environment_credential,
+) -> Job:
+    """按用户确认过的预览发送一次并本地核验；任何失败不重发。
+
+    发送前后都按扫描快照核对输入文件：请求期间被改写即丢弃本次建议，提示重扫。"""
+
+    def run(
+        cancel_check: Callable[[], bool], progress: Callable[[int, int, str], None]
+    ) -> SendOutcome:
+        result = request_checked(
+            service,
+            prepared,
+            preview,
+            roots,
+            cancel=cancel_check,
+            credential_resolver=credential_resolver,
+        )
+        return SendOutcome(parse_suggestions(result, prepared, roots), prepared)
+
+    return run
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +101,23 @@ class ReviewOutcome:
     roots: RootMap
     rules: NamingRules | None
     report: ReviewReport
+
+
+@dataclass(frozen=True, slots=True)
+class ScopeOutcome:
+    """AI 发送范围 job 的结果：预览与其全部输入一起回传，页面确认后原样用于发送。"""
+
+    roots: RootMap
+    config: ExportConfig
+    service: ServiceConfig
+    prepared: PreparedScope
+    preview: AnalysisPreview
+
+
+@dataclass(frozen=True, slots=True)
+class SendOutcome:
+    suggestions: SuggestionSet
+    prepared: PreparedScope
 
 
 class DocumentBatchWorker(QThread, LoggableMixin):

@@ -1,5 +1,12 @@
 """只读扫描、命名元数据与显式清单导出。"""
 
+from .ai_fields import (
+    FIELD_NAMES,
+    AcceptedField,
+    adopt_fields,
+    check_accepted,
+    reject_fields,
+)
 from .comparison import RULE_VERSION, Comparison, DifferenceFragment, EvidenceGroup, InputVersion
 from .decisions import (
     DecisionGroup,
@@ -26,7 +33,6 @@ from .export import (
     execute_export,
     load_export_config,
     plan_export,
-    validate_category,
     validate_report_name,
 )
 from .extraction import ExtractedText, ExtractionInfo, extract_text
@@ -41,6 +47,7 @@ from .models import (
     ScanTally,
     SourceRef,
     group_by_content,
+    validate_category,
 )
 from .review import (
     ReviewBinding,
@@ -52,17 +59,40 @@ from .review import (
 )
 from .rules import NamingRule, NamingRules, load_rules
 from .scanner import DOCUMENT_SUFFIXES, ScanCancelled, iter_scan
+from .suggestions import (
+    DocumentSuggestion,
+    FieldSuggestion,
+    InputsChanged,
+    PreparedScope,
+    ScopeMode,
+    StoredPreview,
+    SuggestionSet,
+    build_scope,
+    changed_input,
+    edit_accepted,
+    load_preview,
+    load_suggestions,
+    parse_suggestions,
+    plan_selection,
+    request_checked,
+    to_accepted,
+    write_preview,
+    write_suggestions,
+)
 
 __all__ = [
     "DEFAULT_REPORT_NAME",
     "DOCUMENT_SUFFIXES",
+    "FIELD_NAMES",
     "PUBLISH_DIR",
     "REPORTS_DIR",
     "RULE_VERSION",
     "SCHEMA_VERSION",
     "Comparison",
+    "AcceptedField",
     "DecisionGroup",
     "DifferenceFragment",
+    "DocumentSuggestion",
     "EvidenceGroup",
     "ExportConfig",
     "ExportItem",
@@ -71,8 +101,10 @@ __all__ = [
     "ExportStatus",
     "ExtractedText",
     "ExtractionInfo",
+    "FieldSuggestion",
     "InputVersion",
     "ManualReview",
+    "PreparedScope",
     "ReviewBinding",
     "ReviewDecisions",
     "ReviewDocument",
@@ -80,6 +112,7 @@ __all__ = [
     "ReviewProgress",
     "ReviewReport",
     "ReviewSession",
+    "ScopeMode",
     "FieldCandidate",
     "NamedField",
     "NamingRule",
@@ -92,8 +125,11 @@ __all__ = [
     "ScanTally",
     "SourceRef",
     "Suggestion",
+    "StoredPreview",
+    "SuggestionSet",
     "STAGING_PREFIX",
     "check_export_location",
+    "check_accepted",
     "draft_decisions",
     "execute_export",
     "extract_text",
@@ -101,12 +137,26 @@ __all__ = [
     "iter_scan",
     "load_decisions",
     "load_export_config",
+    "load_preview",
     "load_rules",
+    "load_suggestions",
     "plan_export",
     "validate_category",
+    "write_preview",
     "validate_decisions",
     "validate_report_name",
     "write_decisions",
     "write_manifest",
     "write_review",
+    "write_suggestions",
+    "build_scope",
+    "parse_suggestions",
+    "plan_selection",
+    "to_accepted",
+    "edit_accepted",
+    "adopt_fields",
+    "reject_fields",
+    "InputsChanged",
+    "changed_input",
+    "request_checked",
 ]

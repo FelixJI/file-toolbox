@@ -1,0 +1,1188 @@
+"""#192 文档 AI 建议：逐字段范围、逐字段证据、真实核对、采纳进计划与分开持久化。"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+from collections.abc import Sequence
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+from reportlab.pdfgen import canvas
+
+from file_toolbox.core.document_ai import (
+    NotEnabled,
+    ServiceConfig,
+    Suggestion,
+    Suggestions,
+    prepare_preview,
+    request_suggestions,
+)
+from file_toolbox.core.document_batch import (
+    FIELD_NAMES,
+    PUBLISH_DIR,
+    AcceptedField,
+    DecisionGroup,
+    ExportConfig,
+    InputsChanged,
+    NamingRule,
+    NamingRules,
+    ReviewDecisions,
+    ReviewSession,
+    RootMap,
+    SourceRef,
+    SuggestionSet,
+    adopt_fields,
+    build_scope,
+    changed_input,
+    draft_decisions,
+    edit_accepted,
+    execute_export,
+    load_decisions,
+    load_suggestions,
+    parse_suggestions,
+    plan_export,
+    plan_selection,
+    reject_fields,
+    request_checked,
+    to_accepted,
+    validate_decisions,
+    write_decisions,
+    write_suggestions,
+)
+
+DOCS = {
+    "甲项目/甲项目_2023_REF-123_V1.txt": (
+        "甲项目采购合同\n"
+        "项目：甲项目\n"
+        "文件编号：REF-123\n"
+        "版本：V1\n"
+        "签订日期：2023年5月\n"
+        "目录\n"
+        "第一条 范围\n"
+        "第二条 付款\n"
+        "本协议引用其他文件 REF-888 作为附件。\n"
+        "甲方：某某公司\n"
+        "乙方：某某单位\n"
+        "2023年5月10日\n"
+    ),
+    "甲项目/乙项目_2024_REF-222_V2.txt": (
+        "乙项目服务协议\n编号：REF-222\n版本 V2\n二〇二四年\n联系人：张三\n"
+    ),
+    "乙项目/说明.txt": "说明文件，无编号信息。\n正文路径 C:\\Users\\someone\\secret.txt 不应发送。\n",
+    "补充协议.txt": "补充条款：付款期限延长至 60 天。",
+}
+RULES = NamingRules(
+    rules=(NamingRule("names", "filename", re.compile(r"(?P<project>.+?)_(?P<year>\d{4})_")),)
+)
+
+
+def _write(root: Path, mapping: dict[str, str]) -> None:
+    for name, body in mapping.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(body, encoding="utf-8")
+
+
+@pytest.fixture
+def batch(tmp_path: Path) -> SimpleNamespace:
+    src = tmp_path / "src"
+    _write(src, DOCS)
+    roots = RootMap({"r": src})
+    report = ReviewSession().build(roots, rules=RULES)
+    return SimpleNamespace(
+        roots=roots,
+        report=report,
+        out=tmp_path / "out",
+        config=ExportConfig(),
+        service=ServiceConfig(
+            enabled=True,
+            endpoint="http://127.0.0.1:9/v1",
+            model="fake-model",
+            allow_plain_http=True,
+        ),
+    )
+
+
+def _source(name: str) -> SourceRef:
+    return SourceRef("r", name)
+
+
+CONTRACT = _source("甲项目/甲项目_2023_REF-123_V1.txt")
+SERVICE = _source("甲项目/乙项目_2024_REF-222_V2.txt")
+NOTE = _source("乙项目/说明.txt")
+
+
+def _all(docs=DOCS, rules=RULES, **service):
+    return SimpleNamespace
+
+
+@pytest.fixture
+def scoped(batch: SimpleNamespace) -> SimpleNamespace:
+    prepared = build_scope(
+        batch.roots, batch.report, batch.config, [CONTRACT, SERVICE], "selected", batch.service
+    )
+    return SimpleNamespace(batch=batch, prepared=prepared)
+
+
+# ------------------------------------------------------------------ 逐字段范围
+
+
+def _planned(report, sources, mode, config) -> dict[SourceRef, tuple[str, ...]]:
+    return {doc.scan.source: names for doc, names in plan_selection(report, sources, mode, config)}
+
+
+def test_empty_mode_requests_only_missing_fields_per_file(batch: SimpleNamespace) -> None:
+    """已有项目、年度的文件仍可只补编号：逐字段过滤，而不是整份文件排除。"""
+    planned = _planned(batch.report, [CONTRACT, SERVICE, NOTE], "empty", batch.config)
+    assert set(planned[CONTRACT]) == {
+        "category",
+        "document_number",
+        "version",
+        "name",
+        "target_dir",
+    }
+    assert set(planned[SERVICE]) == {"category", "document_number", "version", "name", "target_dir"}
+    # 说明.txt 没有任何字段：全部字段都请求
+    assert set(planned[NOTE]) == set(FIELD_NAMES)
+
+
+def test_conflict_mode_requests_only_conflicting_fields(batch: SimpleNamespace) -> None:
+    rules = NamingRules(
+        rules=(NamingRule("a", "filename", re.compile(r"(?P<version>V\d)")),),
+        manual={CONTRACT: {"version": "V9", "project": "甲项目"}},
+    )
+    report = ReviewSession().build(batch.roots, rules=rules)
+    planned = _planned(report, [CONTRACT, SERVICE], "conflict", batch.config)
+    assert planned[CONTRACT] == ("version",)  # 项目有 manual + rule 一致，不算冲突
+    assert SERVICE not in planned  # 没有任何冲突字段的文件不发送
+
+
+def test_selected_mode_and_scope_errors(batch: SimpleNamespace) -> None:
+    planned = plan_selection(batch.report, [CONTRACT, CONTRACT, SERVICE], "selected", batch.config)
+    assert [doc.scan.source for doc, _ in planned] == [CONTRACT, SERVICE]
+    with pytest.raises(ValueError, match="显式选中"):
+        plan_selection(batch.report, [], "selected", batch.config)
+    with pytest.raises(ValueError, match="不在当前扫描中"):
+        plan_selection(batch.report, [SourceRef("r", "不存在.txt")], "selected", batch.config)
+    with pytest.raises(ValueError, match="没有符合"):
+        plan_selection(batch.report, [NOTE], "conflict", batch.config)
+
+
+def test_scope_samples_title_page_toc_signature_and_skips_absolute_paths(
+    scoped: SimpleNamespace,
+) -> None:
+    prepared = scoped.prepared
+    item = prepared.items[0]
+    sections = {section.section: section for section in item.sections}
+    assert set(sections) == {"title", "first_page", "toc", "signature"}
+    assert sections["title"].first_location == "line:1"
+    assert item.evidence_ids and all(one.startswith("d1-b") for one in item.evidence_ids)
+    assert "REF-123" in " ".join(evidence.text for evidence in prepared.scope.evidence)
+    analysis = prepared.scope.items[0]
+    assert analysis.fields["requested_fields"].split(",") == list(FIELD_NAMES)
+    assert "project=甲项目[rule:names]" in analysis.fields["existing_fields"]
+    # 说明.txt 的绝对路径片段不发送，且在采样范围里明示
+    prepared_note = build_scope(
+        scoped.batch.roots,
+        scoped.batch.report,
+        scoped.batch.config,
+        [NOTE],
+        "selected",
+        scoped.batch.service,
+    )
+    note = prepared_note.items[0]
+    assert note.skipped_blocks == 1
+    assert "含绝对路径未发送" in note.describe()
+    assert not any("secret.txt" in evidence.text for evidence in prepared_note.scope.evidence)
+
+
+def test_disabled_service_refuses_scope_without_network(batch: SimpleNamespace) -> None:
+    with pytest.raises(NotEnabled):
+        build_scope(
+            batch.roots,
+            batch.report,
+            batch.config,
+            [CONTRACT],
+            "selected",
+            replace(batch.service, enabled=False),
+        )
+
+
+def test_preview_describes_actual_sampling_range(scoped: SimpleNamespace) -> None:
+    preview = prepare_preview(scoped.batch.service, scoped.prepared.scope)
+    lines = scoped.prepared.describe(preview)
+    text = "\n".join(lines)
+    assert "目标服务：http://127.0.0.1:9/v1" in text
+    assert "模型：fake-model" in text
+    assert "处理选中项的全部字段" in text
+    assert "标题（1 块" in text and "落款（" in text and "目录（" in text
+    assert "请求字段：分类、项目、年度、文件编号、版本、名称、目标相对目录" in text
+    assert text.rstrip().endswith(preview.body_json.rstrip())
+    assert "REF-123" in preview.body_json and "secret" not in preview.body_json
+
+
+# ------------------------------------------------------------------ 逐字段证据核对
+
+
+def _suggest(item_id: str, data: dict[str, object], evidence_ids=()) -> Suggestion:
+    return Suggestion(item_id, tuple(evidence_ids), data)
+
+
+def _parse(prepared, *suggestions):
+    return parse_suggestions(
+        Suggestions(prepared.scope.batch_id, tuple(suggestions)), prepared, None
+    )
+
+
+def _data(**values) -> dict[str, object]:
+    data: dict[str, object] = dict.fromkeys(FIELD_NAMES)
+    data.update({"pending": [], "field_evidence": {name: [] for name in FIELD_NAMES}})
+    for key, value in values.items():
+        if key in FIELD_NAMES:
+            data[key] = value
+        else:
+            data[key] = value
+    return data
+
+
+@pytest.fixture
+def scoped_one(batch: SimpleNamespace) -> SimpleNamespace:
+    prepared = build_scope(
+        batch.roots, batch.report, batch.config, [CONTRACT], "selected", batch.service
+    )
+    return SimpleNamespace(batch=batch, prepared=prepared)
+
+
+def _block_of(prepared, needle: str, index: int = 0) -> str:
+    item = prepared.items[index]
+    for block, evidence_id in zip(item.blocks, item.evidence_ids, strict=True):
+        if needle in block.text:
+            return evidence_id
+    raise AssertionError(f"采样中没有 {needle}")
+
+
+def test_valid_suggestion_requires_value_in_cited_evidence(scoped_one: SimpleNamespace) -> None:
+    prepared = scoped_one.prepared
+    number = _block_of(prepared, "文件编号：REF-123")
+    version = _block_of(prepared, "版本：V1")
+    parsed = _parse(
+        prepared,
+        _suggest(
+            "d1",
+            _data(
+                document_number="REF-123",
+                field_evidence={"document_number": [number], "version": [version]},
+                version="V1",
+            ),
+            [number, version],
+        ),
+    )
+    field = parsed.documents[0].field("document_number")
+    assert field.state == "valid" and field.value == "REF-123"
+    assert field.evidence_ids == (number,)
+    assert parsed.documents[0].field("version").state == "valid"
+
+
+def test_value_in_other_block_but_not_cited_is_pending(scoped_one: SimpleNamespace) -> None:
+    prepared = scoped_one.prepared
+    title = _block_of(prepared, "采购合同")
+    parsed = _parse(
+        prepared,
+        _suggest(
+            "d1",
+            _data(document_number="REF-123", field_evidence={"document_number": [title]}),
+            [title],
+        ),
+    )
+    field = parsed.documents[0].field("document_number")
+    assert field.state == "pending" and "引用的证据片段中未找到该值" in field.reason
+
+
+def test_reference_to_other_document_is_pending(scoped_one: SimpleNamespace) -> None:
+    """“本协议引用其他文件 REF-888”不能当成本文件编号，即使模型引用了这一块。"""
+    prepared = scoped_one.prepared
+    ref_block = _block_of(prepared, "REF-888")
+    parsed = _parse(
+        prepared,
+        _suggest(
+            "d1",
+            _data(document_number="REF-888", field_evidence={"document_number": [ref_block]}),
+            [ref_block],
+        ),
+    )
+    field = parsed.documents[0].field("document_number")
+    assert field.state == "pending" and "引用其他文件" in field.reason
+
+
+def test_self_declared_number_passes_even_with_reference_elsewhere(
+    scoped_one: SimpleNamespace,
+) -> None:
+    prepared = scoped_one.prepared
+    number = _block_of(prepared, "文件编号：REF-123")
+    parsed = _parse(
+        prepared,
+        _suggest(
+            "d1",
+            _data(document_number="REF-123", field_evidence={"document_number": [number]}),
+            [number],
+        ),
+    )
+    assert parsed.documents[0].field("document_number").state == "valid"
+
+
+def test_missing_citation_or_fabricated_value_is_pending(scoped_one: SimpleNamespace) -> None:
+    prepared = scoped_one.prepared
+    no_citation = _parse(prepared, _suggest("d1", _data(document_number="REF-123")))
+    field = no_citation.documents[0].field("document_number")
+    assert field.state == "pending" and "未引用" in field.reason
+    fabricated = _parse(prepared, _suggest("d1", _data(year="2099")))
+    assert fabricated.documents[0].field("year").state == "pending"
+    assert "未在所给证据" in fabricated.documents[0].field("year").reason
+
+
+def test_model_pending_known_conflict_and_unknown_category(batch: SimpleNamespace) -> None:
+    prepared = build_scope(
+        batch.roots, batch.report, batch.config, [CONTRACT, SERVICE], "selected", batch.service
+    )
+    number = _block_of(prepared, "文件编号：REF-123")
+    title = _block_of(prepared, "服务协议", 1)
+    parsed = _parse(
+        prepared,
+        _suggest(
+            "d1",
+            _data(
+                document_number="REF-123",
+                field_evidence={"document_number": [number]},
+                pending=["document_number"],
+            ),
+            [number],
+        ),
+        # 规则从文件名给出乙项目，模型却建议“服务协议”：与已有值不同，待核实
+        _suggest("d2", _data(project="服务协议", field_evidence={"project": [title]}), [title]),
+        _suggest("d1", _data(category="全新分类")),
+    )
+    doc, service, category = (one.field for one in parsed.documents)
+    assert doc("document_number").state == "pending"
+    assert "模型标记" in doc("document_number").reason
+    assert service("project").state == "pending"
+    assert "与已有值「乙项目」" in service("project").reason
+    assert category("category").state == "pending"
+    assert "不在已有分类" in category("category").reason
+
+
+def test_extension_change_escape_and_reserved_names_are_rejected(
+    scoped_one: SimpleNamespace,
+) -> None:
+    prepared = scoped_one.prepared
+    parsed = _parse(
+        prepared,
+        _suggest(
+            "d1",
+            _data(
+                name="REF-123.pdf",
+                target_dir="../乙项目",
+            ),
+        ),
+    )
+    doc = parsed.documents[0]
+    assert doc.field("name").state == "invalid" and "扩展名" in doc.field("name").reason
+    assert (
+        doc.field("target_dir").state == "invalid"
+        and "不允许的片段" in doc.field("target_dir").reason
+    )
+    if os.name == "nt":
+        reserved = _parse(prepared, _suggest("d1", _data(name="CON.txt")))
+        assert reserved.documents[0].field("name").state == "invalid"
+
+
+def test_unrequested_fields_are_dropped_per_field(scoped_one: SimpleNamespace) -> None:
+    prepared = build_scope(
+        scoped_one.batch.roots,
+        scoped_one.batch.report,
+        scoped_one.batch.config,
+        [CONTRACT],
+        "empty",
+        scoped_one.batch.service,
+    )
+    assert set(prepared.items[0].requested) == {
+        "category",
+        "document_number",
+        "version",
+        "name",
+        "target_dir",
+    }
+    number = _block_of(prepared, "文件编号：REF-123")
+    parsed = _parse(
+        prepared,
+        _suggest(
+            "d1",
+            _data(
+                project="乙项目",
+                document_number="REF-123",
+                field_evidence={"document_number": [number]},
+            ),
+            [number],
+        ),
+    )
+    doc = parsed.documents[0]
+    assert doc.field("project").state == "empty" and doc.field("project").value == ""
+    assert doc.field("document_number").state == "valid"
+
+
+def test_same_suggested_target_across_files_is_flagged(scoped: SimpleNamespace) -> None:
+    prepared = build_scope(
+        scoped.batch.roots,
+        scoped.batch.report,
+        scoped.batch.config,
+        [CONTRACT, SERVICE],
+        "selected",
+        scoped.batch.service,
+    )
+    parsed = _parse(
+        prepared,
+        _suggest("d1", _data(category="未分类", name="合同_V1.txt")),
+        _suggest("d2", _data(category="未分类", name="合同_V1.txt")),
+    )
+    names = [parsed.documents[index].field("name") for index in (0, 1)]
+    assert all(one.state == "pending" and "同名" in one.reason for one in names)
+
+
+def test_name_tokens_must_come_from_evidence(scoped_one: SimpleNamespace) -> None:
+    """名称的每个片段都要出现在模型引用的证据里；不引用或引用别处都不能“可采纳”。"""
+    prepared = scoped_one.prepared
+    cited = [
+        _block_of(prepared, "采购合同"),
+        _block_of(prepared, "签订日期"),
+        _block_of(prepared, "文件编号：REF-123"),
+        _block_of(prepared, "版本：V1"),
+    ]
+    uncited = _parse(prepared, _suggest("d1", _data(name="甲项目_2023_REF-123_V1.txt")))
+    assert uncited.documents[0].field("name").state == "pending"
+    assert "未引用" in uncited.documents[0].field("name").reason
+    good = _parse(
+        prepared,
+        _suggest(
+            "d1", _data(name="甲项目_2023_REF-123_V1.txt", field_evidence={"name": cited}), cited
+        ),
+    )
+    assert good.documents[0].field("name").state == "valid"
+    odd = _parse(prepared, _suggest("d1", _data(name="凭空产生_2023.txt")))
+    assert odd.documents[0].field("name").state == "pending"
+
+
+def test_name_borrowing_referenced_number_is_pending(scoped_one: SimpleNamespace) -> None:
+    """编号片段来自“引用其他文件 REF-888”：即使引用了那一块也不能进文件名。"""
+    prepared = scoped_one.prepared
+    ref_block = _block_of(prepared, "REF-888")
+    version = _block_of(prepared, "版本：V1")
+    parsed = _parse(
+        prepared,
+        _suggest(
+            "d1",
+            _data(name="甲项目_REF-888_V1.txt", field_evidence={"name": [ref_block, version]}),
+            [ref_block, version],
+        ),
+    )
+    field = parsed.documents[0].field("name")
+    assert field.state == "pending" and "引用其他文件" in field.reason
+
+
+def test_single_character_name_tokens_are_not_adoptable(scoped_one: SimpleNamespace) -> None:
+    """无意义文件名：单字符片段被丢弃后没有任何有意义的片段，不能“可采纳”。"""
+    prepared = scoped_one.prepared
+    title = _block_of(prepared, "采购合同")
+    for junk in ("合.txt", "a_b.txt", "x.txt"):
+        parsed = _parse(
+            prepared, _suggest("d1", _data(name=junk, field_evidence={"name": [title]}), [title])
+        )
+        field = parsed.documents[0].field("name")
+        assert field.state == "pending", junk
+
+
+# ------------------------------------------------------------------ 采纳与计划
+
+
+def _reviewed(report, *sources: SourceRef) -> ReviewDecisions:
+    groups = []
+    for group in draft_decisions(report).groups:
+        members = set(group.members)
+        if members & set(sources):
+            groups.append(DecisionGroup(group.members, "reviewed", next(iter(members))))
+        else:
+            groups.append(group)
+    return ReviewDecisions(report.binding, tuple(groups))
+
+
+def test_plan_uses_adopted_category_dir_and_name_but_never_manual(batch: SimpleNamespace) -> None:
+    prepared = build_scope(
+        batch.roots, batch.report, batch.config, [CONTRACT, SERVICE], "selected", batch.service
+    )
+    parsed = _parse(
+        prepared,
+        _suggest(
+            "d1",
+            _data(category="合同", target_dir="甲项目/2023", name="甲项目_2023_REF-123_V1.txt"),
+        ),
+        _suggest("d2", _data(category="合同", name="乙项目_2024_REF-222_V2.txt")),
+    )
+    # “合同”不在已有分类里：只能作为待核实项由用户显式采纳
+    assert parsed.documents[0].field("category").state == "pending"
+    accepted = to_accepted(parsed.documents[0], parsed.model, include_pending=True) + to_accepted(
+        parsed.documents[1], parsed.model, include_pending=True
+    )
+    config = replace(batch.config, manual={SERVICE: "人工分类"})
+    decisions = replace(_reviewed(batch.report, CONTRACT, SERVICE), ai_fields=accepted)
+    plan = plan_export(batch.roots, batch.report, decisions, config, batch.out)
+    items = {item.source: item for item in plan.items}
+    contract = items[CONTRACT]
+    assert contract.category == "合同" and contract.reason_code == "ai_category"
+    assert contract.target == f"{PUBLISH_DIR}/合同/甲项目/2023/甲项目_2023_REF-123_V1.txt"
+    service = items[SERVICE]
+    # 人工分类永远优先于 AI 分类；但采纳的名称仍生效
+    assert service.category == "人工分类" and service.reason_code == "manual_category"
+    assert service.target == f"{PUBLISH_DIR}/人工分类/甲项目/乙项目_2024_REF-222_V2.txt"
+
+
+def test_rejecting_everything_yields_the_same_plan_as_without_ai(batch: SimpleNamespace) -> None:
+    base = plan_export(
+        batch.roots, batch.report, _reviewed(batch.report, CONTRACT), batch.config, batch.out
+    )
+    prepared = build_scope(
+        batch.roots, batch.report, batch.config, [CONTRACT], "selected", batch.service
+    )
+    parsed = _parse(prepared, _suggest("d1", _data(category="合同", name="新名字.txt")))
+    rejected = replace(
+        parsed,
+        rejected=frozenset(
+            {
+                ("r:甲项目/甲项目_2023_REF-123_V1.txt", "category"),
+                ("r:甲项目/甲项目_2023_REF-123_V1.txt", "name"),
+            }
+        ),
+    )
+    kept = tuple(
+        one
+        for one in to_accepted(parsed.documents[0], parsed.model)
+        if not rejected.is_rejected(one.source, one.name)
+    )
+    assert kept == ()
+    decisions = replace(_reviewed(batch.report, CONTRACT), ai_fields=kept)
+    plan = plan_export(batch.roots, batch.report, decisions, batch.config, batch.out)
+    assert [(i.source, i.target, i.reason_code) for i in plan.items] == [
+        (i.source, i.target, i.reason_code) for i in base.items
+    ]
+
+
+def test_same_target_collision_is_conflict_not_overwrite(batch: SimpleNamespace) -> None:
+    prepared = build_scope(
+        batch.roots, batch.report, batch.config, [CONTRACT, SERVICE], "selected", batch.service
+    )
+    parsed = _parse(
+        prepared,
+        _suggest("d1", _data(name="相同.txt")),
+        _suggest("d2", _data(name="相同.txt")),
+    )
+    accepted = to_accepted(
+        parsed.documents[0], parsed.model, ("name",), include_pending=True
+    ) + to_accepted(parsed.documents[1], parsed.model, ("name",), include_pending=True)
+    decisions = replace(_reviewed(batch.report, CONTRACT, SERVICE), ai_fields=accepted)
+    plan = plan_export(batch.roots, batch.report, decisions, batch.config, batch.out)
+    flagged = [item for item in plan.items if item.status == "conflict"]
+    assert {item.source for item in flagged} == {CONTRACT, SERVICE}
+    assert all(item.reason_code == "target_collision" for item in flagged)
+    assert not batch.out.exists()
+
+
+def test_decisions_round_trip_with_ai_fields_and_stale_rejected(
+    batch: SimpleNamespace, tmp_path: Path
+) -> None:
+    prepared = build_scope(
+        batch.roots, batch.report, batch.config, [CONTRACT], "selected", batch.service
+    )
+    number = _block_of(prepared, "文件编号：REF-123")
+    parsed = _parse(
+        prepared,
+        _suggest(
+            "d1",
+            _data(document_number="REF-123", field_evidence={"document_number": [number]}),
+            [number],
+        ),
+    )
+    accepted = to_accepted(parsed.documents[0], parsed.model)
+    decisions = replace(_reviewed(batch.report, CONTRACT), ai_fields=accepted)
+    path = tmp_path / "decisions.json"
+    write_decisions(path, batch.report, decisions)
+    raw = json.loads(path.read_text("utf-8"))
+    assert (
+        raw["ai_fields"][0]["value"] == "REF-123" and raw["ai_fields"][0]["model"] == "fake-model"
+    )
+    loaded = load_decisions(path, batch.report)
+    assert loaded.ai_fields == accepted
+    # 旧版决定文件（无 ai_fields 键）照常载入
+    legacy = dict(raw)
+    legacy.pop("ai_fields")
+    (tmp_path / "legacy.json").write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
+    assert load_decisions(tmp_path / "legacy.json", batch.report).ai_fields == ()
+    # 文件变化后旧采纳不能复用
+    stale = replace(decisions, ai_fields=(replace(accepted[0], sha256="0" * 64),))
+    with pytest.raises(ValueError, match="内容已变化"):
+        plan_export(batch.roots, batch.report, stale, batch.config, batch.out)
+
+
+def test_stale_fingerprint_is_rejected_at_decision_validation(batch: SimpleNamespace) -> None:
+    stale = replace(
+        _reviewed(batch.report, CONTRACT),
+        ai_fields=(AcceptedField(CONTRACT, "category", "合同", "0" * 64, "m"),),
+    )
+    with pytest.raises(ValueError, match="内容已变化"):
+        plan_export(batch.roots, batch.report, stale, batch.config, batch.out)
+
+
+def test_adopt_and_reject_helpers_replace_per_source_and_name(batch: SimpleNamespace) -> None:
+    accepted = (
+        AcceptedField(CONTRACT, "category", "合同", "a" * 64, "m"),
+        AcceptedField(CONTRACT, "name", "甲项目_2023_REF-123_V1.txt", "a" * 64, "m"),
+    )
+    merged = adopt_fields(accepted, (AcceptedField(CONTRACT, "category", "协议", "a" * 64, "m"),))
+    assert [one.value for one in merged] == ["协议", "甲项目_2023_REF-123_V1.txt"]
+    from file_toolbox.core.document_batch import reject_fields
+
+    assert reject_fields(merged, ((CONTRACT, "category"),)) == (accepted[1],)
+
+
+def _digest(report, source: SourceRef) -> str:
+    return next(doc.scan.sha256 or "" for doc in report.documents if doc.scan.source == source)
+
+
+def test_report_records_ai_fields_and_rerun_detects_change(
+    batch: SimpleNamespace, tmp_path: Path
+) -> None:
+    digest = _digest(batch.report, CONTRACT)
+    accepted = (AcceptedField(CONTRACT, "category", "合同", digest or "x", "m"),)
+    decisions = replace(_reviewed(batch.report, CONTRACT), ai_fields=accepted)
+    plan = plan_export(batch.roots, batch.report, decisions, batch.config, batch.out)
+    result = execute_export(plan, batch.roots)
+    assert result.report is not None
+    rows = [json.loads(line) for line in result.report.read_text("utf-8").splitlines()]
+    entry = next(
+        row
+        for row in rows
+        if row.get("type") == "export_entry"
+        and row["source"]["relative_path"] == CONTRACT.relative_path
+    )
+    assert entry["ai_fields"] == {
+        "category": {
+            "value": "合同",
+            "source": "ai",
+            "model": "m",
+            "evidence_ids": [],
+            "edited": False,
+        }
+    }
+    # 改了采纳值再跑：旧报告不再代表当前结果，拒绝沿用
+    changed = replace(
+        decisions, ai_fields=(AcceptedField(CONTRACT, "category", "协议", digest, "m"),)
+    )
+    plan2 = plan_export(batch.roots, batch.report, changed, batch.config, batch.out)
+    with pytest.raises(ValueError, match="已变化"):
+        execute_export(plan2, batch.roots)
+
+
+# ------------------------------------------------------------------ 建议文件
+
+
+def test_suggestions_file_round_trip_and_stale(batch: SimpleNamespace, tmp_path: Path) -> None:
+    prepared = build_scope(
+        batch.roots, batch.report, batch.config, [CONTRACT], "selected", batch.service
+    )
+    number = _block_of(prepared, "文件编号：REF-123")
+    parsed = _parse(
+        prepared,
+        _suggest(
+            "d1",
+            _data(document_number="REF-123", field_evidence={"document_number": [number]}),
+            [number],
+        ),
+    )
+    rejected = parsed.with_rejected({("r:甲项目/甲项目_2023_REF-123_V1.txt", "version")})
+    path = tmp_path / "suggestions.json"
+    write_suggestions(path, rejected)
+    assert json.loads(path.read_text("utf-8"))["type"] == "document_ai_suggestions"
+    loaded = load_suggestions(path, batch.report, batch.config)
+    assert loaded.documents[0].field("document_number").state == "valid"
+    assert loaded.rejected == rejected.rejected
+    assert loaded.evidence[number] == parsed.evidence[number]  # 被引用的证据片段一并保存
+    with pytest.raises(FileExistsError):
+        write_suggestions(path, parsed)
+    # 文件变化 → 指纹不符 → 整份失效
+    target = batch.roots.paths["r"] / CONTRACT.relative_path
+    target.write_text(DOCS[CONTRACT.relative_path] + "\n", encoding="utf-8")
+    changed = ReviewSession().build(batch.roots, rules=RULES)
+    with pytest.raises(ValueError, match="已变化"):
+        load_suggestions(path, changed, batch.config)
+
+
+# ------------------------------------------------------------------ 单次请求闭环（本机模拟端点）
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length)
+        self.server.state.append(json.loads(body))
+        request = json.loads(body)
+        schema = request["response_format"]["json_schema"]["schema"]["properties"]["suggestions"][
+            "items"
+        ]["properties"]
+        assert set(schema["field_evidence"]["properties"]) == set(FIELD_NAMES)
+        assert schema["field_evidence"]["required"] == list(FIELD_NAMES)
+        content = json.dumps(
+            {
+                "suggestions": [
+                    {
+                        "item_id": "d1",
+                        "evidence_ids": ["d1-b2"],
+                        "category": None,
+                        "project": None,
+                        "year": None,
+                        "document_number": "REF-123",
+                        "version": None,
+                        "name": None,
+                        "target_dir": None,
+                        "pending": [],
+                        "field_evidence": {
+                            "category": [],
+                            "project": [],
+                            "year": [],
+                            "document_number": ["d1-b2"],
+                            "version": [],
+                            "name": [],
+                            "target_dir": [],
+                        },
+                    }
+                ]
+            }
+        )
+        message = {"finish_reason": "stop", "message": {"content": content}}
+        payload = json.dumps({"choices": [message]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+
+def test_single_request_round_trip_with_local_endpoint(batch: SimpleNamespace) -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server.state = []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        service = replace(
+            batch.service,
+            endpoint=f"http://127.0.0.1:{server.server_address[1]}/v1",
+            timeout_seconds=5.0,
+        )
+        prepared = build_scope(
+            batch.roots, batch.report, batch.config, [CONTRACT], "selected", service
+        )
+        preview = prepare_preview(service, prepared.scope)
+        result = request_suggestions(service, prepared.scope, preview)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert len(server.state) == 1  # 单次批次请求
+    parsed = parse_suggestions(result, prepared, batch.roots)
+    field = parsed.documents[0].field("document_number")
+    assert field.state == "valid" and field.evidence_ids == ("d1-b2",)
+
+
+# ---------------------------------------------------------- 独立审阅回归（主审）
+
+
+def _service(**overrides) -> ServiceConfig:
+    base = ServiceConfig(
+        enabled=True,
+        endpoint="http://127.0.0.1:9/v1",
+        model="fake-model",
+        allow_plain_http=True,
+    )
+    return replace(base, **overrides) if overrides else base
+
+
+def _scope_for(
+    tmp_path: Path,
+    docs: dict[str, str],
+    *,
+    rules: NamingRules | None = RULES,
+    config: ExportConfig | None = None,
+    sources: Sequence[SourceRef] | None = None,
+    service: ServiceConfig | None = None,
+):
+    src = tmp_path / "src"
+    _write(src, docs)
+    roots = RootMap({"r": src})
+    report = ReviewSession().build(roots, rules=rules)
+    selected = list(sources) if sources is not None else [SourceRef("r", next(iter(docs)))]
+    return build_scope(
+        roots, report, config or ExportConfig(), selected, "selected", service or _service()
+    )
+
+
+def test_reference_and_number_in_one_clause_stay_pending(tmp_path: Path) -> None:
+    """“引用编号 REF-888 的附件”“依据主合同（编号：HT-2023-001）”：引用与编号同句一律待核实。"""
+    body = (
+        "甲项目采购合同\n项目：甲项目\n"
+        "本协议引用编号 REF-888 的附件。\n"
+        "依据主合同（编号：HT-2023-001）执行。\n甲方：某某公司\n"
+    )
+    prepared = _scope_for(tmp_path, {CONTRACT.relative_path: body})
+    for value in ("REF-888", "HT-2023-001"):
+        block = _block_of(prepared, value)
+        parsed = _parse(
+            prepared,
+            _suggest(
+                "d1",
+                _data(document_number=value, field_evidence={"document_number": [block]}),
+                [block],
+            ),
+        )
+        field = parsed.documents[0].field("document_number")
+        assert field.state == "pending" and "引用其他文件" in field.reason
+
+
+def test_category_differing_from_rule_or_manual_category_is_pending(tmp_path: Path) -> None:
+    """规则/人工已确定分类时，AI 给出不同分类只能待核实，不能让文件进入别的目录。"""
+    config = ExportConfig(category_field="project")
+    prepared = _scope_for(tmp_path, DOCS, config=config, sources=[CONTRACT])
+    title = _block_of(prepared, "采购合同")
+    parsed = _parse(
+        prepared,
+        _suggest("d1", _data(category="乙项目", field_evidence={"category": [title]}), [title]),
+    )
+    field = parsed.documents[0].field("category")
+    assert field.state == "pending" and "规则" in field.reason and "甲项目" in field.reason
+    manual = replace(config, manual={CONTRACT: "合同"})
+    prepared = _scope_for(tmp_path, DOCS, config=manual, sources=[CONTRACT])
+    parsed = _parse(
+        prepared,
+        _suggest("d1", _data(category="甲项目", field_evidence={"category": [title]}), [title]),
+    )
+    field = parsed.documents[0].field("category")
+    assert field.state == "pending" and "人工" in field.reason
+
+
+def test_target_dir_conflicting_with_directory_project_is_pending(tmp_path: Path) -> None:
+    """目录在项目甲、正文写项目乙：目标目录指向乙只能待核实；与所在目录一致的可采纳。"""
+    docs = {
+        "甲项目/合同_2023_REF-1_V1.txt": (
+            "甲项目采购合同\n项目：乙项目\n文件编号：REF-1\n版本：V1\n签订日期：2023年\n"
+        )
+    }
+    rules = NamingRules(
+        rules=(NamingRule("dir", "relative_path", re.compile(r"^(?P<project>[^/]+)/")),)
+    )
+    prepared = _scope_for(tmp_path, docs, rules=rules)
+    body = _block_of(prepared, "项目：乙项目")
+    date = _block_of(prepared, "签订日期")
+    parsed = _parse(
+        prepared,
+        _suggest(
+            "d1",
+            _data(target_dir="乙项目/2023", field_evidence={"target_dir": [body, date]}),
+            [body, date],
+        ),
+    )
+    field = parsed.documents[0].field("target_dir")
+    assert field.state == "pending" and "当前目录对应的项目" in field.reason
+    # 各段只出现在相对路径里（未引用证据）也不能可采纳
+    parsed = _parse(prepared, _suggest("d1", _data(target_dir="甲项目/2023")))
+    assert parsed.documents[0].field("target_dir").state == "pending"
+    parsed = _parse(
+        prepared,
+        _suggest(
+            "d1", _data(target_dir="甲项目/2023", field_evidence={"target_dir": [date]}), [date]
+        ),
+    )
+    assert parsed.documents[0].field("target_dir").state == "valid"
+
+
+def test_year_is_never_inferred_from_file_mtime(tmp_path: Path) -> None:
+    """正文与文件名都没有年份：年度保持缺失，不从文件修改时间推断；空值模式仍会请求年度。"""
+    docs = {"乙项目/说明_无日期.txt": "说明文件，没有年份。\n"}
+    src = tmp_path / "src"
+    _write(src, docs)
+    roots = RootMap({"r": src})
+    report = ReviewSession().build(roots, rules=None)
+    source = SourceRef("r", "乙项目/说明_无日期.txt")
+    prepared = build_scope(roots, report, ExportConfig(), [source], "selected", _service())
+    item = prepared.items[0]
+    assert "year" not in item.fields  # 没有规则能提取年度，也不从文件修改时间推断
+    assert "year=" not in prepared.scope.items[0].fields["existing_fields"]
+    planned = {
+        doc.scan.source: names
+        for doc, names in plan_selection(report, [source], "empty", ExportConfig())
+    }
+    assert "year" in planned[source]  # 缺失的年度仍会被请求
+
+
+def _make_pdf(path: Path, pages: list[list[str]]) -> None:
+    # reportlab 是仓库已有的 dev 依赖（pyproject dev extra），不是新增 skip。
+    pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
+    c = canvas.Canvas(str(path), pagesize=A4)
+    _, height = A4
+    for lines in pages:
+        c.setFont("STSong-Light", 9)
+        y = height - 40
+        for line in lines:
+            c.drawString(40, y, line)
+            y -= 12
+        c.showPage()
+    c.save()
+
+
+def test_single_page_pdf_uses_budget_for_body_and_signature(tmp_path: Path) -> None:
+    """一页长 PDF：标题不再认领整页，首页与落款预算用起来，落款取块尾而不是块头。"""
+    clause = "付款期限延长至三十天，双方另行协商后确定，本条款自签字之日起生效。"
+    lines = ["甲项目采购合同", "文件编号：REF-123", "版本：V1"]
+    lines += [f"第{i:02d}条 {clause}" for i in range(1, 41)]
+    lines += ["甲方：某某公司", "签署日期：2023年5月10日"]
+    path = tmp_path / "src" / "甲项目_2023_REF-123_V1.pdf"
+    path.parent.mkdir(parents=True)
+    _make_pdf(path, [lines])
+    service = _service(max_input_chars=4_400)  # 单项约 1420 字符，放不下整页
+    prepared = _scope_for(tmp_path, {}, sources=[SourceRef("r", path.name)], service=service)
+    item = prepared.items[0]
+    text = "\n".join(block.text for block in item.blocks)
+    sections = {section.section: section for section in item.sections}
+    assert sections["title"].chars <= 200
+    assert sections["signature"].chars > 0 and "签署日期：2023年5月10日" in text
+    assert "甲方：某某公司" in text
+    assert "第20条" in text or "第25条" in text  # 正文不再是盲区
+    assert item.chars >= 1_000
+    assert all(block.location == "page:1" for block in item.blocks)
+
+
+def test_multi_page_pdf_sends_middle_pages_and_tail_of_last_page(tmp_path: Path) -> None:
+    pages = [
+        [
+            f"页{page}条款{index:02d}：双方另行协商后确定，自签字之日起生效。"
+            for index in range(1, 9)
+        ]
+        for page in range(1, 11)
+    ]
+    pages[9].append("签署日期：2023年5月10日")
+    path = tmp_path / "src" / "甲项目_2023_REF-123_V1.pdf"
+    path.parent.mkdir(parents=True)
+    _make_pdf(path, pages)
+    prepared = _scope_for(
+        tmp_path, {}, sources=[SourceRef("r", path.name)], service=_service(max_input_chars=4_400)
+    )
+    item = prepared.items[0]
+    text = "\n".join(block.text for block in item.blocks)
+    signature = "".join(block.text for block in item.blocks if block.section == "signature")
+    assert "页2条款" in text  # 第二页不再整页丢失
+    assert signature.rstrip().endswith("签署日期：2023年5月10日")  # 落款取末页结尾
+    assert "页1条款01" in text  # 标题（首页开头）
+    assert all(block.location.startswith("page:") for block in item.blocks)
+
+
+def test_adopt_all_keeps_edited_values_and_reject_keeps_them_too(
+    scoped_one: SimpleNamespace, batch: SimpleNamespace
+) -> None:
+    """编辑采纳后：批量采纳不覆盖人工编辑值，拒绝新建议也不撤销它。"""
+    prepared = scoped_one.prepared
+    cited = [
+        _block_of(prepared, "采购合同"),
+        _block_of(prepared, "签订日期"),
+        _block_of(prepared, "文件编号：REF-123"),
+        _block_of(prepared, "版本：V1"),
+    ]
+    parsed = _parse(
+        prepared,
+        _suggest(
+            "d1",
+            _data(
+                name="甲项目_2023_REF-123_V1.txt",
+                version="V1",
+                field_evidence={"name": cited, "version": [cited[3]]},
+            ),
+            cited,
+        ),
+    )
+    document = parsed.documents[0]
+    edited = replace(edit_accepted(document, "name", "甲项目合同_V1.txt", "m"), edited=True)
+    raw = to_accepted(document, "m", ("name", "version"))
+    assert all(one.name == "name" and one.edited is False for one in raw if one.name == "name")
+    merged = adopt_fields((edited,), raw)
+    by_name = {one.name: one for one in merged}
+    assert by_name["name"].value == "甲项目合同_V1.txt" and by_name["name"].edited
+    assert by_name["version"].value == "V1"  # 其他字段照常采纳
+    kept = reject_fields(merged, ((CONTRACT, "name"),))
+    assert {one.name for one in kept} == {"name", "version"}
+    dropped = reject_fields(merged, ((CONTRACT, "name"),), drop_edited=True)
+    assert {one.name for one in dropped} == {"version"}
+
+
+def test_load_suggestions_rejects_tampering_and_rechecks_valid_states(
+    batch: SimpleNamespace, tmp_path: Path
+) -> None:
+    """建议文件不信任保存的结论：结构/证据串项整份拒绝；“可采纳”按当前人工与规则重新核对。"""
+    prepared = build_scope(
+        batch.roots, batch.report, batch.config, [CONTRACT], "selected", batch.service
+    )
+    number = _block_of(prepared, "文件编号：REF-123")
+    title = _block_of(prepared, "采购合同")
+    parsed = _parse(
+        prepared,
+        _suggest(
+            "d1",
+            _data(
+                document_number="REF-123",
+                category="未分类",
+                field_evidence={"document_number": [number], "category": [title]},
+            ),
+            [number, title],
+        ),
+    )
+    counter = iter(range(1000))
+
+    def fresh(parsed_set: SuggestionSet) -> Path:
+        """建议文件不覆盖已有文件：每次写入新文件。"""
+        target = tmp_path / f"suggestions-{next(counter)}.json"
+        write_suggestions(target, parsed_set)
+        return target
+
+    path = fresh(parsed)
+    good = load_suggestions(path, batch.report, batch.config)
+    assert good.documents[0].field("document_number").state == "valid"
+
+    def tampered(mutate) -> None:
+        target = fresh(parsed)
+        data = json.loads(target.read_text("utf-8"))
+        mutate(data)
+        target.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_suggestions(target, batch.report, batch.config)
+
+    def drop_evidence(data) -> None:
+        data["items"][0]["fields"]["document_number"]["evidence_ids"] = []
+
+    def cite_missing(data) -> None:
+        data["items"][0]["fields"]["document_number"]["evidence_ids"] = ["d1-b99"]
+
+    def cite_other_item(data) -> None:
+        data["items"][0]["evidence"]["d9-b0"] = data["items"][0]["evidence"].pop("d1-b0")
+        ids = data["items"][0]["fields"]["category"]["evidence_ids"]
+        data["items"][0]["fields"]["category"]["evidence_ids"] = [
+            "d9-b0" if one == "d1-b0" else one for one in ids
+        ]
+
+    def drop_field(data) -> None:
+        data["items"][0]["fields"].pop("year")
+
+    def smuggle_evidence(data) -> None:
+        data["items"][0]["evidence"]["d1-b77"] = "凭空出现的编号 REF-999"
+
+    for mutate in (drop_evidence, cite_missing, cite_other_item, drop_field, smuggle_evidence):
+        tampered(mutate)
+    # 伪造 valid：值不在引用证据里 → 载入时降为待核实
+    path = fresh(parsed)
+    data = json.loads(path.read_text("utf-8"))
+    data["items"][0]["fields"]["document_number"]["value"] = "REF-888"
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    loaded = load_suggestions(path, batch.report, batch.config)
+    field = loaded.documents[0].field("document_number")
+    assert field.state == "pending"
+    # 上下文随建议保存：人工分类或规则结果变了，旧建议整份失效，不按新值悄悄套用
+    path = fresh(parsed)
+    manual = replace(batch.config, manual={CONTRACT: "合同"})
+    with pytest.raises(ValueError, match="当前分类已变化"):
+        load_suggestions(path, batch.report, manual)
+    extra_rule = replace(
+        RULES,
+        rules=RULES.rules + (NamingRule("extra", "filename", re.compile(r"(?P<version>V\d+)")),),
+    )
+    changed = ReviewSession().build(batch.roots, rules=extra_rule)
+    with pytest.raises(ValueError, match="规则结果已变化"):
+        load_suggestions(path, changed, batch.config)
+    # 缺少/篡改 existing_fields 记录同样拒绝
+    path = fresh(parsed)
+    data = json.loads(path.read_text("utf-8"))
+    data["items"][0].pop("existing_fields")
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_suggestions(path, batch.report, batch.config)
+
+
+def test_request_checked_discards_results_when_inputs_change(
+    scoped_one: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """发送前后都按扫描快照（大小/修改时间）核对输入；任一文件被改写即作废，不重复算 hash。"""
+    prepared = scoped_one.prepared
+    item = prepared.items[0]
+    assert item.size is not None and item.mtime_ns is not None
+    target = scoped_one.batch.roots.paths["r"] / CONTRACT.relative_path
+    original = target.read_text("utf-8")
+    service = scoped_one.batch.service
+    preview = prepare_preview(service, prepared.scope)
+    calls: list[int] = []
+    result = Suggestions(prepared.scope.batch_id, ())
+
+    def fake(*args, **kwargs) -> Suggestions:
+        calls.append(1)
+        return result
+
+    monkeypatch.setattr("file_toolbox.core.document_batch.suggestions.request_suggestions", fake)
+    assert changed_input(scoped_one.batch.roots, prepared) is None
+    assert request_checked(service, prepared, preview, scoped_one.batch.roots) is result
+
+    # 请求期间被改写（模拟服务在处理时改了文件）：结果作废
+    def rewriting(*args, **kwargs) -> Suggestions:
+        calls.append(1)
+        target.write_text(original + "（服务改写）", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(
+        "file_toolbox.core.document_batch.suggestions.request_suggestions", rewriting
+    )
+    with pytest.raises(InputsChanged, match="请求期间已变化"):
+        request_checked(service, prepared, preview, scoped_one.batch.roots)
+    assert calls == [1, 1]
+    # 文件已是改写后的状态：发送前就拦下，不再发出请求
+    with pytest.raises(InputsChanged, match="发送前已变化"):
+        request_checked(service, prepared, preview, scoped_one.batch.roots)
+    assert calls == [1, 1]
+    # 文件被删除同样视为变化
+    target.unlink()
+    assert changed_input(scoped_one.batch.roots, prepared) is not None
+
+
+def test_validate_decisions_with_roots_rejects_extension_change_early(
+    batch: SimpleNamespace,
+) -> None:
+    """保存/校验决定时就可传入根映射拦下改扩展名的名称建议，不必等到导出预览。"""
+    digest = _digest(batch.report, CONTRACT)
+    bad = AcceptedField(CONTRACT, "name", "甲项目_2023_REF-123_V1.md", digest, "m")
+    decisions = replace(_reviewed(batch.report, CONTRACT), ai_fields=(bad,))
+    with pytest.raises(ValueError, match="扩展名"):
+        validate_decisions(batch.report, decisions, roots=batch.roots)
+    with pytest.raises(ValueError, match="扩展名"):
+        validate_decisions(batch.report, decisions)  # 不传根映射时同样能从相对路径得知扩展名
+    good = AcceptedField(CONTRACT, "name", "甲项目合同_V1.txt", digest, "m")
+    validate_decisions(
+        batch.report,
+        replace(_reviewed(batch.report, CONTRACT), ai_fields=(good,)),
+        roots=batch.roots,
+    )

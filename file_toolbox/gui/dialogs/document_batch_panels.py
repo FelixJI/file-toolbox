@@ -7,12 +7,17 @@ QStackedWidget 内分区切换，避免撑大页面最小宽度（主窗口会�
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QResizeEvent
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
+    QDialog,
     QHBoxLayout,
     QLabel,
+    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QSplitter,
@@ -167,3 +172,60 @@ class ReviewWorkspace(QWidget):
         current = self.stack.currentWidget()
         if current is not None:
             current.show()
+
+
+class AiPreviewDialog(QDialog):
+    """AI 发送预览确认：展示目标、模型、实际采样范围与完整发送内容；只有显式点「发送」才授权一次请求。
+
+    缺省按钮是「取消」：回车或关闭都不会发送；窗口按可用屏幕放大，正文片段尽量不用滚动就能核对。"""
+
+    PREFERRED_SIZE = (760, 540)
+    SCREEN_MARGIN = 40
+
+    def __init__(self, lines: Sequence[str], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("ai_preview_dialog")
+        self.setWindowTitle("确认发送内容")
+        self.setModal(True)
+        self._fit_to_screen()
+        layout = QVBoxLayout(self)
+        head = QLabel(
+            "将向外部服务发送下列内容（含正文片段）。请核对目标、采样范围与片段；"
+            "发送只进行一次，不重发、不改投其他地址。"
+        )
+        head.setWordWrap(True)
+        layout.addWidget(head)
+        summary = QPlainTextEdit()
+        summary.setReadOnly(True)
+        summary.setPlainText("\n".join(lines[:-1]))
+        summary.setMinimumHeight(96)
+        summary.setMaximumHeight(160)
+        layout.addWidget(summary)
+        layout.addWidget(QLabel("实际发送内容（JSON）："))
+        self.body = QPlainTextEdit()
+        self.body.setReadOnly(True)
+        self.body.setPlainText(lines[-1] if lines else "")
+        layout.addWidget(self.body, 1)
+        buttons = QHBoxLayout()
+        self.btn_send = QPushButton("发送一次")
+        self.btn_send.setObjectName("btn_ai_send")
+        self.btn_send.setAutoDefault(False)  # 回车不发送；必须是明确的点击
+        self.btn_cancel = QPushButton("取消")
+        self.btn_cancel.setObjectName("btn_ai_cancel")
+        self.btn_cancel.setDefault(True)
+        buttons.addWidget(self.btn_send)
+        buttons.addWidget(self.btn_cancel)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        self.btn_send.clicked.connect(self.accept)
+        self.btn_cancel.clicked.connect(self.reject)
+
+    def _fit_to_screen(self) -> None:
+        """期望 760×540；屏幕更小时留出边距，绝不超出可用区域。"""
+        screen = QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen is not None else None
+        width, height = self.PREFERRED_SIZE
+        if available is not None:
+            width = min(width, max(available.width() - self.SCREEN_MARGIN, 320))
+            height = min(height, max(available.height() - self.SCREEN_MARGIN, 240))
+        self.resize(width, height)
