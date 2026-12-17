@@ -10,6 +10,7 @@ from typing import cast
 import pytest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QTableWidgetSelectionRange
 
+from file_toolbox.core.document_ai import RequestCancelled
 from file_toolbox.core.document_batch import (
     ExportConfig,
     ScanCancelled,
@@ -248,6 +249,19 @@ def test_worker_converts_cancel_and_oserror(app):
     assert ok.wait(10_000)
     app.processEvents()
     assert results == [ReviewOutcome] and ok.cancellation_observed is False
+
+
+def test_worker_treats_request_cancelled_as_a_normal_cancel(app):
+    """AI 请求期间的协作取消（RequestCancelled）与扫描取消一样走 finished_ok(None)，不进失败分支。"""
+    worker = DocumentBatchWorker(lambda c, p: (_ for _ in ()).throw(RequestCancelled()))
+    results: list[object] = []
+    errors: list[str] = []
+    worker.finished_ok.connect(results.append)
+    worker.failed.connect(errors.append)
+    worker.start()
+    assert worker.wait(10_000)
+    app.processEvents()
+    assert results == [None] and errors == [] and worker.cancellation_observed is True
 
 
 def _reviewed(app, tmp_path, monkeypatch, quiet_boxes) -> DocumentBatchTab:

@@ -919,13 +919,20 @@ def parse_suggestions(
 
     - 未请求的字段一律丢弃（逐字段过滤）；改扩展名、非法路径、保留名直接拒绝；
     - 每个值都做真实证据核对（见 ``_verify_value``）；
-    - 与其他文件的建议目标同名：待核实。"""
+    - 与其他文件的建议目标同名：待核实；
+    - 同一条目出现两次是畸形响应，整份拒绝而不是猜测取哪一条；模型漏答的条目按“未给出”补齐。"""
     items = {item.item_id: item for item in prepared.items}
     documents: list[DocumentSuggestion] = []
+    seen: set[str] = set()
     for suggestion in result.suggestions:
         item = items.get(suggestion.item_id)
         if item is None:  # parse_response 已拒绝范围外的 item_id；此处只做防御
             continue
+        if suggestion.item_id in seen:
+            raise ValueError(
+                f"{ref(item.source)} 在响应中出现了两条建议，无法判断以哪条为准；本次建议作废，请重新请求"
+            )
+        seen.add(suggestion.item_id)
         data = suggestion.data
         known_ids = set(item.evidence_ids)
         raw_pending = data.get("pending", [])
@@ -952,7 +959,9 @@ def parse_suggestions(
             if raw is None or raw == "":
                 fields[name] = FieldSuggestion(name, "", "empty")
                 continue
-            assert isinstance(raw, str)
+            if not isinstance(raw, str):  # 结构畸形的值按无效处理，不让类型错误冒泡
+                fields[name] = FieldSuggestion(name, "", "invalid", "AI 建议值须为字符串")
+                continue
             try:
                 validate_accepted_value(name, raw, item.source, original_name(item.source, roots))
             except ValueError as error:
@@ -971,6 +980,21 @@ def parse_suggestions(
                 item.sha256,
                 item.current_category,
                 fields,
+                item.requested,
+                item.fields,
+                item.item_id,
+            )
+        )
+    # 模型漏答的条目：按“未给出”补齐，文件在面板里有自己的行，而不是凭空消失
+    for item in prepared.items:
+        if item.item_id in seen:
+            continue
+        documents.append(
+            DocumentSuggestion(
+                item.source,
+                item.sha256,
+                item.current_category,
+                {name: FieldSuggestion(name, "", "empty") for name in FIELD_NAMES},
                 item.requested,
                 item.fields,
                 item.item_id,

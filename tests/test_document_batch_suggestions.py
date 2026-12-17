@@ -58,6 +58,7 @@ from file_toolbox.core.document_batch import (
     write_decisions,
     write_suggestions,
 )
+from file_toolbox.core.document_batch.ai_fields import validate_accepted_value
 from file_toolbox.core.document_batch.suggestions import requested_fields
 
 DOCS = {
@@ -362,6 +363,7 @@ def test_model_pending_known_conflict_and_unknown_category(batch: SimpleNamespac
             "d1",
             _data(
                 document_number="REF-123",
+                category="全新分类",  # 同一条目不能出现两次：三个场景合并进 d1
                 field_evidence={"document_number": [number]},
                 pending=["document_number"],
             ),
@@ -369,15 +371,14 @@ def test_model_pending_known_conflict_and_unknown_category(batch: SimpleNamespac
         ),
         # 规则从文件名给出乙项目，模型却建议“服务协议”：与已有值不同，待核实
         _suggest("d2", _data(project="服务协议", field_evidence={"project": [title]}), [title]),
-        _suggest("d1", _data(category="全新分类")),
     )
-    doc, service, category = (one.field for one in parsed.documents)
+    doc, service = (one.field for one in parsed.documents)
     assert doc("document_number").state == "pending"
     assert "模型标记" in doc("document_number").reason
     assert service("project").state == "pending"
     assert "与已有值「乙项目」" in service("project").reason
-    assert category("category").state == "pending"
-    assert "不在已有分类" in category("category").reason
+    assert doc("category").state == "pending"
+    assert "不在已有分类" in doc("category").reason
 
 
 def test_extension_change_escape_and_reserved_names_are_rejected(
@@ -1262,10 +1263,72 @@ def test_rule_category_is_valid_regardless_of_candidate_cap_and_no_leak_from_uns
             last.item_id, _data(category="C00", field_evidence={"category": [cited]}), [cited]
         ),
     )
-    field = parsed.documents[-1].field("category")
+    field = parsed.for_source(c40).field("category")
     assert field.state == "pending" and "与已有分类「C40」（规则）不同" in field.reason
+    # 其他 40 个未作答的条目按“未给出”补齐，而不是被这条建议顶掉
+    assert (
+        len(parsed.documents) == 41
+        and parsed.for_source(SourceRef("r", "C00.txt")).field("category").state == "empty"
+    )
     # 保存后重新加载也按同样的口径核对
     path = tmp_path / "suggestions.json"
     write_suggestions(path, parsed)
     loaded = load_suggestions(path, report, config)
-    assert loaded.documents[-1].field("category").state == "pending"
+    assert loaded.for_source(c40).field("category").state == "pending"
+
+
+def test_year_must_be_four_ascii_digits_before_evidence_or_adoption(tmp_path: Path) -> None:
+    """正文里的天数、金额等短串不是年度：进入证据核对与可采纳前就按无效处理，批量采纳也拿不到它。"""
+    prepared = _scope_for(tmp_path, {"a.txt": "a 文档\n付款期限为60天。\n签订于2023年5月\n"})
+    days = _block_of(prepared, "60天")
+    year = _block_of(prepared, "2023年")
+    parsed = _parse(
+        prepared,
+        _suggest(
+            "d1",
+            _data(year="60", field_evidence={"year": [days]}),
+            [days],
+        ),
+    )
+    field = parsed.documents[0].field("year")
+    assert field.state == "invalid" and field.value == "" and "四位 ASCII 数字" in field.reason
+    assert to_accepted(parsed.documents[0], "m") == ()
+    with pytest.raises(ValueError, match="四位 ASCII 数字"):
+        validate_accepted_value("year", "60", SourceRef("r", "a.txt"))
+    with pytest.raises(ValueError, match="四位 ASCII 数字"):
+        validate_accepted_value("year", "２０２３", SourceRef("r", "a.txt"))  # 全角不是 ASCII
+    # 四位数字仍须有证据：未引用即待核实，引用了才可采纳
+    uncited = _parse(prepared, _suggest("d1", _data(year="2023"), [year]))
+    assert uncited.documents[0].field("year").state == "pending"
+    cited = _parse(
+        prepared, _suggest("d1", _data(year="2023", field_evidence={"year": [year]}), [year])
+    )
+    assert cited.documents[0].field("year").state == "valid"
+
+
+def test_malformed_responses_are_rejected_or_degraded_never_uncaught(tmp_path: Path) -> None:
+    """重复条目整份拒绝并给出明确错误；漏答条目按未给出补齐；非字符串值按无效处理。"""
+    first, second = SourceRef("r", "a.txt"), SourceRef("r", "b.txt")
+    prepared = _scope_for(
+        tmp_path,
+        {"a.txt": "a 文档\n编号：REF-1\n", "b.txt": "b 文档\n编号：REF-2\n"},
+        sources=[first, second],
+    )
+    one = _suggest("d1", _data(document_number="REF-1"))
+    with pytest.raises(ValueError, match="出现了两条建议"):
+        _parse(prepared, one, one)
+    # 模型只答了 a：b 不能凭空消失，各字段按未给出
+    parsed = _parse(prepared, one)
+    assert [document.source for document in parsed.documents] == [first, second]
+    missing = parsed.for_source(second)
+    assert missing is not None and all(missing.field(name).state == "empty" for name in FIELD_NAMES)
+    assert parsed.for_source(first) is not None
+    # 结构畸形的值与不存在的证据引用：降级为无效/待核实，不冒泡异常
+    broken = _parse(
+        prepared,
+        _suggest("d1", _data(document_number=60, year="REF-1"), ["no-such-block"]),
+    )
+    fields = broken.for_source(first)
+    assert fields is not None
+    assert fields.field("document_number").state == "invalid"
+    assert fields.field("year").state == "invalid"

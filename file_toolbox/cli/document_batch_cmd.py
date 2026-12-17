@@ -15,7 +15,7 @@ from file_toolbox.cli.document_batch_ai import (
 from file_toolbox.cli.document_batch_export import run_export
 from file_toolbox.cli.document_batch_review import run_review
 from file_toolbox.cli.document_batch_review import visible_json as _visible_json
-from file_toolbox.core.document_ai import DocumentAIError
+from file_toolbox.core.document_ai import DocumentAIError, RequestCancelled
 from file_toolbox.core.document_batch import (
     DEFAULT_REPORT_NAME,
     ExportConfig,
@@ -281,7 +281,8 @@ def document_batch(
                 _print_record(record)
                 tally.add(record)
             summary = tally.summary()
-    except (KeyboardInterrupt, ScanCancelled) as error:
+    except (KeyboardInterrupt, ScanCancelled, RequestCancelled) as error:
+        # AI 请求的协作取消与扫描取消一样是正常结束，不是错误。
         typer.echo("文档批量操作已取消", err=True)
         raise typer.Exit(1) from error
     except DocumentAIError as error:

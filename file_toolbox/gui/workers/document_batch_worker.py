@@ -21,6 +21,7 @@ from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.core.document_ai import (
     AnalysisPreview,
     CredentialResolver,
+    RequestCancelled,
     ServiceConfig,
     environment_credential,
     prepare_preview,
@@ -148,7 +149,8 @@ class DocumentBatchWorker(QThread, LoggableMixin):
         try:
             self.logger.info("文档整理 worker 开始")
             self.finished_ok.emit(self._job(self._cancel_check, self.progress.emit))
-        except ScanCancelled as error:
+        except (ScanCancelled, RequestCancelled) as error:
+            # 扫描与 AI 请求的协作取消都是正常结果：不弹失败框，由页面按取消上报。
             self.cancellation_observed = True
             self.logger.info("文档整理 worker 已在取消检查点停止: %s", error)
             self.finished_ok.emit(None)

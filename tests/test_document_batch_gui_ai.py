@@ -528,3 +528,52 @@ def test_empty_mode_only_requests_missing_fields_per_file(app, tmp_path, monkeyp
         assert not server.requests
     finally:
         server.close()
+
+
+def test_cancelling_while_the_service_thinks_is_a_normal_cancel(
+    app, tmp_path, monkeypatch, quiet_boxes
+):
+    """请求期间点取消：RequestCancelled 走取消分支——任务中心记已取消、无失败框、无建议残留。"""
+    server = _Server()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def hold():  # 服务收到请求后先不回复，等页面发出取消
+        entered.set()
+        assert release.wait(10)
+
+    server.on_request = hold
+    _enable(monkeypatch, tmp_path, server)
+    _write(tmp_path)
+    try:
+        tab = make_tab(monkeypatch, tmp_path)
+        snapshots: list = []
+        tab._task.observe_session("document_batch", snapshots.append)
+        scan(app, tab)
+        tab.table.selectRow(row_of(tab, A))
+        with PreviewDriver(app, accept=True):
+            tab.btn_ai.click()
+            deadline = time.monotonic() + 10
+            while not entered.wait(0.01):
+                assert time.monotonic() < deadline, "请求未到达服务"
+                app.processEvents()
+            for _ in range(5):
+                app.processEvents()
+            assert tab._task.busy and tab.btn_cancel.isEnabled()
+            tab.btn_cancel.click()  # 页面上的“取消”按钮，与扫描取消同一路径
+            release.set()
+            _settle_ai(app, tab, lambda: not tab._task.busy)
+        assert _history(snapshots)[-2:] == [
+            ("构建 AI 发送范围", "已完成"),
+            ("请求 AI 建议", "已取消"),
+        ]
+        assert _summaries(snapshots)[-1] == "任务已取消"
+        assert "AI 请求已取消" in tab.lbl_status.text()
+        assert quiet_boxes == [], quiet_boxes  # 不是失败，不弹失败框
+        assert tab._suggestions is None and tab._ai_scope is None and tab._ai_context is None
+        assert tab._worker is None and tab.btn_cancel.isHidden()
+        assert tab.btn_ai.isEnabled() and tab.table.rowCount() == 2
+        assert len(server.requests) == 1
+    finally:
+        release.set()
+        server.close()

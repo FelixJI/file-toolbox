@@ -10,6 +10,7 @@ from pathlib import Path
 from typer.testing import CliRunner
 
 from file_toolbox.cli import main as cli_main
+from file_toolbox.core.document_ai import RequestCancelled
 from file_toolbox.core.document_batch import (
     PUBLISH_DIR,
     AcceptedField,
@@ -374,6 +375,41 @@ def test_send_needs_yes_and_matching_preview_then_sends_once(tmp_path: Path) -> 
         )
         assert changed.exit_code == 1 and "与已确认的预览不一致" in changed.output
         assert len(server.requests) == 1 and not (tmp_path / "third.json").exists()
+    finally:
+        server.close()
+
+
+def test_send_reports_duplicate_suggestions_and_cancellation_cleanly(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """同一条目两条建议：整份拒绝且无堆栈；请求期间取消：按取消结束，不是错误。"""
+    src = tmp_path / "src"
+    _write(src, FILES)
+
+    def doubled(body):
+        payload = _request_suggestions(body)
+        content = json.loads(payload["choices"][0]["message"]["content"])
+        content["suggestions"] *= 2
+        payload["choices"][0]["message"]["content"] = json.dumps(content, ensure_ascii=False)
+        return payload
+
+    server = _Server(doubled)
+    try:
+        preview = _preview(tmp_path, src, server.url)
+        out = tmp_path / "dup.json"
+        result = runner.invoke(cli_main.app, _send_args(tmp_path, src, preview, out, "--yes"))
+        assert result.exit_code == 1 and "出现了两条建议" in result.output
+        assert "Traceback" not in result.output and not out.exists()
+
+        def cancelled(*args, **kwargs):
+            raise RequestCancelled()
+
+        monkeypatch.setattr("file_toolbox.cli.document_batch_ai.request_checked", cancelled)
+        result = runner.invoke(
+            cli_main.app, _send_args(tmp_path, src, preview, tmp_path / "c.json", "--yes")
+        )
+        assert result.exit_code == 1 and "文档批量操作已取消" in result.output
+        assert "错误" not in result.output and not (tmp_path / "c.json").exists()
     finally:
         server.close()
 

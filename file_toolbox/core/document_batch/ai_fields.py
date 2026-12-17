@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Literal
@@ -39,6 +40,7 @@ FIELD_LABELS: dict[str, str] = {
 SHORT_FIELDS = frozenset({"project", "year", "document_number", "version"})
 AI_SOURCE = "ai"
 _MAX_SHORT = 64
+_YEAR = re.compile(r"[0-9]{4}")  # 年度只接受四位 ASCII 数字：正文里的天数、金额等短串不算年度
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,10 @@ def validate_accepted_value(
         raise ValueError("AI 字段值须为无首尾空白的非空可见字符")
     if name == "category":
         validate_category(value)
+        return
+    if name == "year":
+        if not _YEAR.fullmatch(value):
+            raise ValueError("AI 年度建议须为四位 ASCII 数字")
         return
     if name in SHORT_FIELDS:
         if len(value) > _MAX_SHORT or any(char in value for char in '\\/:*?"<>|'):
