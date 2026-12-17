@@ -79,19 +79,20 @@ def build_request_body(config: ServiceConfig, scope: AnalysisScope) -> dict[str,
     }
 
 
+def _serialize(body: object) -> str:
+    """请求体的精确序列化；预算核对（document_batch）与预览必须用同一口径，避免漂移。"""
+    return json.dumps(
+        body, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
+
+
 def prepare_preview(config: ServiceConfig, scope: AnalysisScope) -> AnalysisPreview:
     """生成实际发送内容；未启用、范围无效或超出输入上限都直接拒绝，不截断。"""
     if not config.enabled:
         raise NotEnabled()
     frozen = freeze_scope(scope)
     validate_scope(frozen)
-    body_json = json.dumps(
-        build_request_body(config, frozen),
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-        allow_nan=False,
-    )
+    body_json = _serialize(build_request_body(config, frozen))
     if len(body_json) > config.max_input_chars:
         raise ValueError("本批次输入超过 max_input_chars 上限，请缩小分析范围")
     return AnalysisPreview(

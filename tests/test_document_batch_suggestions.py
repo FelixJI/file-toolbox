@@ -38,6 +38,7 @@ from file_toolbox.core.document_batch import (
     ReviewDecisions,
     ReviewSession,
     RootMap,
+    ScanCancelled,
     SourceRef,
     SuggestionSet,
     adopt_fields,
@@ -53,13 +54,19 @@ from file_toolbox.core.document_batch import (
     plan_selection,
     reject_fields,
     request_checked,
+    suggestions,
     to_accepted,
     validate_decisions,
     write_decisions,
     write_suggestions,
 )
 from file_toolbox.core.document_batch.ai_fields import validate_accepted_value
-from file_toolbox.core.document_batch.suggestions import requested_fields
+from file_toolbox.core.document_batch.suggestions import (
+    load_preview,
+    request_chars,
+    requested_fields,
+    write_preview,
+)
 
 DOCS = {
     "甲项目/甲项目_2023_REF-123_V1.txt": (
@@ -842,6 +849,19 @@ def _scope_for(
     )
 
 
+def _service_for(tmp_path: Path, path: Path, sample_budget: int) -> ServiceConfig:
+    """服务上限 = 该文件不带正文时的实际请求体长度 + sample_budget：精确控制单文件的采样预算。"""
+    prepared = _scope_for(
+        tmp_path, {}, sources=[SourceRef("r", path.name)], service=_service(max_input_chars=200_000)
+    )
+    bare = replace(
+        prepared.scope,
+        evidence=(),
+        items=tuple(replace(one, evidence_ids=()) for one in prepared.scope.items),
+    )
+    return _service(max_input_chars=request_chars(_service(), bare) + sample_budget)
+
+
 def test_reference_and_number_in_one_clause_stay_pending(tmp_path: Path) -> None:
     """“引用编号 REF-888 的附件”“依据主合同（编号：HT-2023-001）”：引用与编号同句一律待核实。"""
     body = (
@@ -963,7 +983,7 @@ def test_single_page_pdf_uses_budget_for_body_and_signature(tmp_path: Path) -> N
     path = tmp_path / "src" / "甲项目_2023_REF-123_V1.pdf"
     path.parent.mkdir(parents=True)
     _make_pdf(path, [lines])
-    service = _service(max_input_chars=4_400)  # 单项约 1420 字符，放不下整页
+    service = _service_for(tmp_path, path, 1_800)  # 正文采样约 1400 字符，放不下整页
     prepared = _scope_for(tmp_path, {}, sources=[SourceRef("r", path.name)], service=service)
     item = prepared.items[0]
     text = "\n".join(block.text for block in item.blocks)
@@ -989,7 +1009,10 @@ def test_multi_page_pdf_sends_middle_pages_and_tail_of_last_page(tmp_path: Path)
     path.parent.mkdir(parents=True)
     _make_pdf(path, pages)
     prepared = _scope_for(
-        tmp_path, {}, sources=[SourceRef("r", path.name)], service=_service(max_input_chars=4_400)
+        tmp_path,
+        {},
+        sources=[SourceRef("r", path.name)],
+        service=_service_for(tmp_path, path, 1_800),
     )
     item = prepared.items[0]
     text = "\n".join(block.text for block in item.blocks)
@@ -1332,3 +1355,149 @@ def test_malformed_responses_are_rejected_or_degraded_never_uncaught(tmp_path: P
     assert fields is not None
     assert fields.field("document_number").state == "invalid"
     assert fields.field("year").state == "invalid"
+
+
+# ---------------------------------------------------------- #214 第四轮回归
+
+
+def test_reference_words_after_the_value_stay_pending(tmp_path: Path) -> None:
+    """“REF-888 是附件中的文件编号，参见附件原文”：说明在值之后，同样只能待核实。"""
+    body = (
+        "甲项目采购合同\n文件编号：REF-123。\n"
+        "REF-888 是附件中的文件编号，参见附件原文。\n"
+        "版本 V2，详见附件三。\n甲方：某某公司\n"
+    )
+    prepared = _scope_for(tmp_path, {CONTRACT.relative_path: body})
+    own = _block_of(prepared, "文件编号：REF-123")
+    attached = _block_of(prepared, "REF-888")
+    detail = _block_of(prepared, "版本 V2")
+    parsed = _parse(
+        prepared,
+        _suggest(
+            "d1",
+            _data(
+                document_number="REF-123",
+                field_evidence={"document_number": [own]},
+            ),
+            [own],
+        ),
+    )
+    assert parsed.documents[0].field("document_number").state == "valid"
+    for name, value, cited in (
+        ("document_number", "REF-888", attached),
+        ("version", "V2", detail),
+    ):
+        parsed = _parse(
+            prepared,
+            _suggest("d1", _data(**{name: value, "field_evidence": {name: [cited]}}), [cited]),
+        )
+        field = parsed.documents[0].field(name)
+        assert field.state == "pending" and "引用其他文件" in field.reason
+        assert name not in {one.name for one in to_accepted(parsed.documents[0], "m")}
+
+
+def test_same_name_in_different_directories_is_not_a_target_conflict(tmp_path: Path) -> None:
+    """没有目标目录建议时导出保留来源父目录：A/old.txt 与 B/old.txt 改同名不冲突，同目录才冲突。"""
+    docs = {
+        "A/old.txt": "合同说明\n正文。\n",
+        "B/old.txt": "合同说明\n正文。\n",
+        "A/other.txt": "合同说明\n正文。\n",
+    }
+    a, b, other = (SourceRef("r", name) for name in docs)
+    prepared = _scope_for(tmp_path, docs, sources=[a, b])
+
+    def renamed(scope, source: SourceRef) -> Suggestion:
+        index = [one.source for one in scope.items].index(source)
+        cited = _block_of(scope, "合同说明", index)
+        return _suggest(
+            f"d{index + 1}", _data(name="合同说明.txt", field_evidence={"name": [cited]}), [cited]
+        )
+
+    parsed = _parse(prepared, renamed(prepared, a), renamed(prepared, b))
+    assert parsed.for_source(a).field("name").state == "valid"  # type: ignore[union-attr]
+    assert parsed.for_source(b).field("name").state == "valid"  # type: ignore[union-attr]
+    assert len(to_accepted(parsed.documents[0], "m", ("name",))) == 1
+    # 同一目录下两个文件改成同名才是真冲突；目标目录建议相同（覆盖来源目录）时同样冲突
+    same_dir = _scope_for(tmp_path, docs, sources=[a, other])
+    parsed = _parse(same_dir, renamed(same_dir, a), renamed(same_dir, other))
+    for document in parsed.documents:
+        assert document.field("name").state == "pending"
+        assert "建议目标同名" in document.field("name").reason
+
+
+def test_budget_follows_the_real_serialized_request_and_preview_fits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """预算按实际请求体算（两份 schema、转义、包装）：采样缩减后 prepare_preview 必须放得下。"""
+    docs = {
+        f"甲项目_2023_REF-{100 + index}_V1.txt": "\n".join(
+            f"第 {line} 行：甲方应在收到通知后 {line} 日内付款，乙方应按约定交付。"
+            for line in range(100)
+        )
+        for index in range(5)
+    }
+    src = tmp_path / "src"
+    _write(src, docs)
+    roots = RootMap({"r": src})
+    report = ReviewSession().build(roots, rules=RULES)
+    everyone = [SourceRef("r", one) for one in docs]
+    service = _service()
+    prepared = build_scope(roots, report, ExportConfig(), everyone, "selected", service)
+    preview = prepare_preview(service, prepared.scope)  # 不再因超限失败
+    assert len(preview.body_json) <= service.max_input_chars
+    assert request_chars(service, prepared.scope) == len(preview.body_json)
+    sampled = sum(len(block.text) for item in prepared.items for block in item.blocks)
+    assert 0 < sampled < len(preview.body_json)
+    assert all(item.sections for item in prepared.items)  # 每个文件都保留了采样
+    # 构建确定：同样的输入重建出的发送内容一致，预览文件才能与重建结果比对
+    again = build_scope(roots, report, ExportConfig(), everyone, "selected", service)
+    assert again.scope == prepared.scope
+    path = tmp_path / "preview.json"
+    write_preview(path, prepared, preview)
+    assert load_preview(path).matches(preview)
+    # 上限连基本请求信息（schema + 条目包装）都放不下：在读任何文件之前就报错
+    bare = replace(
+        prepared.scope,
+        evidence=(),
+        items=tuple(replace(one, evidence_ids=()) for one in prepared.scope.items),
+    )
+    floor = request_chars(service, bare)
+    extracted: list[object] = []
+    real_extract = suggestions.extract_text
+
+    def counting(*args, **kwargs):
+        extracted.append(args[1])
+        return real_extract(*args, **kwargs)
+
+    monkeypatch.setattr(suggestions, "extract_text", counting)
+    with pytest.raises(ValueError, match="基本请求信息"):
+        build_scope(
+            roots, report, ExportConfig(), everyone, "selected", _service(max_input_chars=floor - 1)
+        )
+    assert extracted == []  # 全选很多份时不会先把全部文件提取进内存
+    # 放得下条目却放不下每个文件最少的正文采样：同样明确报错（此时已提取）
+    with pytest.raises(ValueError, match="至少 200 字符的正文采样"):
+        build_scope(
+            roots,
+            report,
+            ExportConfig(),
+            everyone,
+            "selected",
+            _service(max_input_chars=floor + 100),
+        )
+    assert len(extracted) == len(docs)
+
+    # 二分缩减期间同样响应取消：提取全部完成后的第一次检查即停
+    def cancel_check() -> bool:
+        return len(extracted) >= len(docs)
+
+    with pytest.raises(ScanCancelled):
+        build_scope(
+            roots,
+            report,
+            ExportConfig(),
+            everyone,
+            "selected",
+            service,
+            cancel_check=cancel_check,
+        )

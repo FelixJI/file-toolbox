@@ -577,3 +577,39 @@ def test_cancelling_while_the_service_thinks_is_a_normal_cancel(
     finally:
         release.set()
         server.close()
+
+
+def test_rescan_with_unchanged_paths_drops_stale_suggestions(
+    app, tmp_path, monkeypatch, quiet_boxes
+):
+    """不改路径直接点“扫描”：接受新报告时旧建议同样作废（规则 JSON 可就地修改而指纹不变）。"""
+    server = _Server()
+    _enable(monkeypatch, tmp_path, server)
+    _write(tmp_path)
+    try:
+        tab = make_tab(monkeypatch, tmp_path)
+        tab.edt_default.setText("合同")
+        scan(app, tab)
+        tab.table.selectRow(row_of(tab, A))
+        with PreviewDriver(app, accept=True):
+            tab.btn_ai.click()
+            _settle_ai(app, tab, lambda: tab._suggestions is not None)
+        assert tab._suggestions is not None and tab._ai_context is not None
+        assert _status(tab, "分类") == "可采纳"
+        tab.btn_scan.click()  # 根/规则路径未变：不会经过 _changed(rescan=True)
+        settle(app, tab)
+        assert tab._review is not None and tab._task.busy is False
+        assert tab._suggestions is None and tab._ai_scope is None and tab._ai_context is None
+        assert "旧 AI 建议已随重新扫描作废" in tab.lbl_status.text()
+        assert _status(tab, "分类") == "尚未请求建议"
+        # 没有建议时点采纳只会提示，不会把旧 valid 值写进决定
+        tab.ai_table.selectRow(0)
+        tab.btn_ai_adopt_all.click()
+        assert quiet_boxes[-1].endswith("当前文件还没有 AI 建议")
+        assert not tab._decisions.ai_fields
+        # 再次扫描没有旧建议时不再提作废
+        tab.btn_scan.click()
+        settle(app, tab)
+        assert "旧 AI 建议" not in tab.lbl_status.text()
+    finally:
+        server.close()

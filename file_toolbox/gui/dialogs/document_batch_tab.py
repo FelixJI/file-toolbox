@@ -898,6 +898,11 @@ class DocumentBatchTab(QWidget):
         self._invalidate_preview()  # 新报告：旧报告的在途读取不得回写
         self._decisions = draft_decisions(report)
         self._plan = None
+        # 旧建议核对的是旧报告（规则 JSON 就地修改后文件指纹可能不变）：接受新扫描结果即作废，
+        # 需要时从建议文件重新加载（加载会按新报告重新核对）或重新请求。
+        stale_ai = self._suggestions is not None or self._ai_scope is not None
+        if stale_ai:
+            self._drop_ai("")
         known = {doc.scan.source for doc in report.documents}
         known.update(record.source for record in report.scan_issues)
         self._manual_categories = {
@@ -912,6 +917,7 @@ class DocumentBatchTab(QWidget):
                 if report.scan_summary.failed
                 else ""
             )
+            + ("；旧 AI 建议已随重新扫描作废，可重新请求或加载建议" if stale_ai else "")
             + "；请确认分组与代表后预览导出。"
         )
         self._task.report_result(
