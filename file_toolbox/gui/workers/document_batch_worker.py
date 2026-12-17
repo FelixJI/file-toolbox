@@ -30,6 +30,7 @@ from file_toolbox.core.document_batch import (
     ExportConfig,
     NamingRules,
     ReviewReport,
+    ReviewSession,
     RootMap,
     ScanCancelled,
     ScopeMode,
@@ -91,6 +92,22 @@ def send_job(
             credential_resolver=credential_resolver,
         )
         return SendOutcome(parse_suggestions(result, prepared, roots), prepared)
+
+    return run
+
+
+def relation_compare_job(
+    roots: RootMap, report: ReviewReport, before: SourceRef, after: SourceRef
+) -> Job:
+    """#193：为显式选中的 A → B 按需比较（重新读取字节，不信任旧缓存）；不联网。"""
+
+    def run(cancel_check: Callable[[], bool], progress: Callable[[int, int, str], None]) -> object:
+        progress(0, 1, "按需比较 A 与 B")
+        comparison = ReviewSession().compare_sources(
+            roots, report, before, after, cancel_check=cancel_check
+        )
+        progress(1, 1, "比较完成")
+        return comparison
 
     return run
 

@@ -4,10 +4,10 @@ import errno
 import json
 import os
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, fields, is_dataclass
+from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from file_toolbox.core.rename_execution import rename_no_replace
 
@@ -19,6 +19,8 @@ from .scanner import check_cancel
 
 SCHEMA_VERSION = 1
 _MAX_DECISION_BYTES = 24 * 1024 * 1024
+if TYPE_CHECKING:  # 仅类型标注；运行时由 relations_decisions 延迟导入避免循环
+    from .relations_decisions import PairRelation
 GroupState = Literal["pending", "reviewed", "supplement"]
 Signature = Literal["unconfirmed", "present", "absent"]
 Approval = Literal["unconfirmed", "approved", "not_approved"]
@@ -46,6 +48,8 @@ class ReviewDecisions:
     groups: tuple[DecisionGroup, ...]
     manual_reviews: tuple[ManualReview, ...] = ()
     ai_fields: tuple[AcceptedField, ...] = ()
+    # #193：A → B 候选关系或人工判断（只记录，不改分组）；旧决定文件没有该字段。
+    relations: "tuple[PairRelation, ...]" = ()
     """已采纳的 AI 字段（#192）；与人工值、规则值分开保存，旧版文件无此键时为空。"""
 
 
@@ -112,6 +116,9 @@ def validate_decisions(
             raise ValueError("签章、审批或有效性的人工值无效")
         manually_reviewed.add(review.source)
     check_accepted(report, decisions.ai_fields, roots=roots)
+    from .relations_decisions import check_pair_relations  # 延迟导入避免循环
+
+    check_pair_relations(decisions)
 
 
 def _canonical(value: object) -> str:
@@ -130,7 +137,7 @@ def load_decisions(path: Path, report: ReviewReport) -> ReviewDecisions:
         raise ValueError("人工决定须为无重复键的 UTF-8 JSON") from error
     config = _object(
         raw,
-        {"schema_version", "type", "binding", "groups", "manual_reviews", "ai_fields"},
+        {"schema_version", "type", "binding", "groups", "manual_reviews", "ai_fields", "relations"},
         "人工决定",
     )
     version = config.get("schema_version")
@@ -223,7 +230,23 @@ def load_decisions(path: Path, report: ReviewReport) -> ReviewDecisions:
                 edited,
             )
         )
-    decisions = ReviewDecisions(report.binding, tuple(groups), tuple(reviews), tuple(accepted))
+    relations: list[PairRelation] = []
+    from .relations_decisions import parse_pair_relation  # 延迟导入避免循环
+
+    for entry in _array(config.get("relations", []), "relations"):
+        try:
+            parsed = parse_pair_relation(entry)
+        except ValueError as error:
+            raise ValueError(f"关系决定无效：{error}") from error
+        try:
+            before = sources[(parsed.before.root_id, parsed.before.relative_path)]
+            after = sources[(parsed.after.root_id, parsed.after.relative_path)]
+        except KeyError as error:
+            raise ValueError("关系决定含当前扫描中不存在的来源") from error
+        relations.append(replace(parsed, before=before, after=after))
+    decisions = ReviewDecisions(
+        report.binding, tuple(groups), tuple(reviews), tuple(accepted), tuple(relations)
+    )
     validate_decisions(report, decisions)
     return decisions
 
