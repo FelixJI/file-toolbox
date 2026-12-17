@@ -170,7 +170,14 @@ def plan_semantic(
         sources.append(source)
     preview = prepare_embed_preview(config, items)
     existing: set[tuple[SourceRef, SourceRef]] = set()
+    selected = set(sources)
+    # 本地精确匹配只记证据组，未必生成逐对比较。只在本次选中范围内展开。
+    for group in report.groups:
+        members = selected.intersection(group.members)
+        existing.update((a, b) for a in members for b in members if a != b)
     for comparison in report.comparisons:
+        if comparison.before not in selected or comparison.after not in selected:
+            continue
         existing.add((comparison.before, comparison.after))
         existing.add((comparison.after, comparison.before))
     records = {source: docs[source].scan for source in sources}

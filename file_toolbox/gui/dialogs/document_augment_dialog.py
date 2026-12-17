@@ -516,7 +516,7 @@ class DocumentAugmentDialog(QDialog):
             self._task.cancel()
         for page in (self.mineru, self.tei):
             page.reset()
-        if not self._task.busy:
+        if self._worker is None:
             self.status.setText(f"{reason}；预览与同意已收回，请回主页面重新打开“本地增强…”。")
         self._sync()
 

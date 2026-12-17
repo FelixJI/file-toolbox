@@ -147,6 +147,9 @@ def plan_mineru(
                 )
             )
             continue
+        if record.size == 0:
+            excluded.append((source, "空文件，不能上传"))
+            continue
         if record.size > config.max_upload_bytes:
             excluded.append((source, f"超过上传大小上限（{config.max_upload_bytes:,} 字节）"))
             continue

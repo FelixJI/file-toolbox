@@ -228,6 +228,34 @@ def derived_text_from(document):
     return derived_text(ParseOutcome(SCAN, "success", 1, None, document))
 
 
+def test_empty_pdf_does_not_block_other_selected_files(endpoint, tmp_path):
+    url, state = endpoint
+    roots = _write(tmp_path)
+    empty = SourceRef("r", "空文件.pdf")
+    (tmp_path / empty.relative_path).write_bytes(b"")
+    report = ReviewSession().build(roots)
+    plan = plan_mineru(mineru(url), roots, report, [empty, SCAN])
+    assert [item.source for item in plan.items] == [SCAN]
+    assert plan.excluded[0][0] == empty and "空文件" in plan.excluded[0][1]
+    assert not state["requests"]
+    assert run_mineru(plan).outcomes[0].ok and len(state["requests"]) == 1
+
+
+def test_local_group_does_not_displace_new_semantic_pair(endpoint, tmp_path, monkeypatch):
+    url, state = endpoint
+    roots = _write(tmp_path)
+    copy = SourceRef("r", "异名副本.txt")
+    (tmp_path / copy.relative_path).write_bytes((tmp_path / V1.relative_path).read_bytes())
+    report = ReviewSession().build(roots)
+    assert any({V1, copy}.issubset(group.members) for group in report.groups)
+    texts = semantic_texts(roots, report, [copy, V1, ALONE])
+    state["embed"] = (200, b"[[1,0],[1,0],[0.95,0.1]]")
+    monkeypatch.setattr(semantic_module, "MAX_CANDIDATES", 1)
+    result = run_semantic(plan_semantic(tei(url), report, texts, roots=roots))
+    (fresh,) = result.fresh
+    assert ALONE in (fresh.before, fresh.after)
+
+
 def test_tei_semantic_candidates_use_local_texts_and_show_both_sides(endpoint, tmp_path):
     url, state = endpoint
     roots = _write(tmp_path)
