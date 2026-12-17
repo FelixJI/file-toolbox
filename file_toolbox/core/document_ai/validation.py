@@ -160,6 +160,11 @@ def parse_response(raw: bytes, scope: AnalysisScope) -> Suggestions:
     content = message.get("content")
     if not isinstance(content, str) or not content:
         raise InvalidResponse("响应缺少文本内容")
+    return parse_suggestion_content(content, scope)
+
+
+def parse_suggestion_content(content: str, scope: AnalysisScope) -> Suggestions:
+    """服务响应和持久化建议共用同一结构、枚举和来源校验。"""
     data = cast(dict[str, object], _load_json(content, "建议"))
     _validate(data, response_schema(scope), "$")
     return _bind(data, scope)

@@ -53,6 +53,10 @@ class ServiceUnavailable(DocumentAIError):
     default_message = "服务不可用"
 
 
+class TemporaryServiceError(ServiceUnavailable):
+    """服务明确返回可暂时退避的状态；不包括重定向和永久错误。"""
+
+
 class InvalidResponse(DocumentAIError):
     code = "invalid_response"
     default_message = "服务返回了无法接受的结果"
@@ -68,4 +72,5 @@ __all__ = [
     "RequestCancelled",
     "RequestTimeout",
     "ServiceUnavailable",
+    "TemporaryServiceError",
 ]

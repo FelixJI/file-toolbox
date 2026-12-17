@@ -55,6 +55,8 @@ ScopeMode = Literal["selected", "empty", "conflict"]
 FieldState = Literal["empty", "valid", "pending", "invalid"]
 
 SCHEMA_VERSION = 1
+TEMPLATE_VERSION = "fields/1"
+"""字段任务的提示模板版本：``_TASK`` 或 ``ITEM_SCHEMA`` 变化时递增，使旧建议缓存失效。"""
 SUGGESTIONS_TYPE = "document_ai_suggestions"
 MODE_LABELS: dict[str, str] = {
     "selected": "处理选中项的全部字段",
@@ -1120,6 +1122,42 @@ def parse_suggestions(
     )
 
 
+# ------------------------------------------------------------------ 跨文件目标
+
+
+def flag_shared_targets(sets: Sequence[SuggestionSet]) -> tuple[SuggestionSet, ...]:
+    """逐文件单独请求时补做跨文件的目标同名检查：建议目标（分类+目录+名称）相同即待核实。
+
+    只比较各份建议的名称，不改写单份内部其他结论；证据编号仍属于各自条目，不合并。"""
+    counts: dict[str, int] = {}
+    for one in sets:
+        for document in one.documents:
+            if document.field("name").adoptable:
+                key = _target_key(document)
+                counts[key] = counts.get(key, 0) + 1
+    results = []
+    for one in sets:
+        documents = []
+        for document in one.documents:
+            suggested = document.field("name")
+            if suggested.adoptable and counts.get(_target_key(document), 0) > 1:
+                merged = dict(document.fields)
+                merged["name"] = replace(
+                    suggested,
+                    state="pending",
+                    reason=(f"{suggested.reason}；" if suggested.reason else "")
+                    + "与其他文件的建议目标同名",
+                )
+                document = replace(document, fields=merged)
+            documents.append(document)
+        results.append(
+            one
+            if all(a is b for a, b in zip(documents, one.documents, strict=True))
+            else replace(one, documents=tuple(documents))
+        )
+    return tuple(results)
+
+
 # ------------------------------------------------------------------ 采纳
 DEFAULT_MODEL = "unknown"
 
@@ -1336,6 +1374,13 @@ def load_suggestions(path: Path, report: ReviewReport, config: ExportConfig) -> 
         raw: object = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_unique_keys)
     except (ValueError, RecursionError) as error:
         raise ValueError("建议文件须为无重复键的 UTF-8 JSON") from error
+    return parse_suggestions_file(raw, report, config)
+
+
+def parse_suggestions_file(
+    raw: object, report: ReviewReport, config: ExportConfig
+) -> SuggestionSet:
+    """解析一份已读取的建议文档（文件或批量结果中的单项），核对规则同 ``load_suggestions``。"""
     header = _object(
         raw,
         {"schema_version", "type", "model", "mode", "batch_id", "items", "rejected"},

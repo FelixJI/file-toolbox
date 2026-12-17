@@ -15,6 +15,8 @@ SYSTEM_PROMPT = (
     "（含枚举）输出一个 JSON 对象，不输出其他文字。"
 )
 _RESPONSE_FORMAT_NAME = "document_suggestions"
+PROTOCOL_VERSION = "chat-suggestions/1"
+"""请求/响应契约版本：系统提示、响应信封或校验口径变化时递增，供建议缓存区分旧结果。"""
 
 
 @dataclass(frozen=True)
@@ -107,4 +109,10 @@ def prepare_preview(config: ServiceConfig, scope: AnalysisScope) -> AnalysisPrev
     )
 
 
-__all__ = ["AnalysisPreview", "SYSTEM_PROMPT", "build_request_body", "prepare_preview"]
+__all__ = [
+    "PROTOCOL_VERSION",
+    "AnalysisPreview",
+    "SYSTEM_PROMPT",
+    "build_request_body",
+    "prepare_preview",
+]

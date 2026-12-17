@@ -20,6 +20,7 @@ from .errors import (
     NotEnabled,
     RequestCancelled,
     ServiceUnavailable,
+    TemporaryServiceError,
 )
 from .request import AnalysisPreview, prepare_preview
 from .scope import AnalysisScope
@@ -81,7 +82,9 @@ def _check_status(status: int) -> None:
         raise AuthenticationFailed() from None
     if 300 <= status < 400:
         raise ServiceUnavailable("服务返回重定向；已拒绝跟随") from None
-    if status in (408, 425, 429) or status >= 500:
+    if status in (408, 425, 429, 500, 502, 503, 504):
+        raise TemporaryServiceError(f"服务不可用（HTTP {status}）") from None
+    if status >= 500:
         raise ServiceUnavailable(f"服务不可用（HTTP {status}）") from None
     raise InvalidResponse(f"服务拒绝请求格式（HTTP {status}）") from None
 

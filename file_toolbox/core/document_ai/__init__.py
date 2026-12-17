@@ -3,6 +3,8 @@
 默认关闭。关闭时不导入传输模块、不探测服务、不发送文档；见 docs/document_ai.md。
 """
 
+from .batch import BatchLimits, BatchRequest, BatchResult, Status, run_batch
+from .batch_cache import SuggestionCache, suggestion_key, suggestion_request
 from .client import (
     Cancel,
     ConnectionTestResult,
@@ -22,19 +24,30 @@ from .errors import (
     RequestCancelled,
     RequestTimeout,
     ServiceUnavailable,
+    TemporaryServiceError,
 )
-from .request import SYSTEM_PROMPT, AnalysisPreview, build_request_body, prepare_preview
+from .request import (
+    PROTOCOL_VERSION,
+    SYSTEM_PROMPT,
+    AnalysisPreview,
+    build_request_body,
+    prepare_preview,
+)
 from .scope import AnalysisItem, AnalysisScope, Evidence, response_schema, validate_scope
 from .validation import Suggestion, Suggestions, parse_response
 
 __all__ = [
     "OUTPUT_MODES",
     "SETTINGS_KEY",
+    "PROTOCOL_VERSION",
     "SYSTEM_PROMPT",
     "AnalysisItem",
     "AnalysisPreview",
     "AnalysisScope",
     "AuthenticationFailed",
+    "BatchLimits",
+    "BatchRequest",
+    "BatchResult",
     "Cancel",
     "ConnectionTestResult",
     "CredentialMissing",
@@ -50,13 +63,19 @@ __all__ = [
     "ServiceConfig",
     "ServiceUnavailable",
     "Suggestion",
+    "SuggestionCache",
     "Suggestions",
+    "TemporaryServiceError",
+    "Status",
     "build_request_body",
     "environment_credential",
     "parse_response",
     "prepare_preview",
     "request_suggestions",
     "response_schema",
+    "run_batch",
+    "suggestion_key",
+    "suggestion_request",
     "test_connection",
     "validate_endpoint",
     "validate_scope",

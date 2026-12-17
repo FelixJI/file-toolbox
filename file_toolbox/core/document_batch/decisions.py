@@ -258,6 +258,18 @@ def _dataclass_json(value: object) -> object:
     raise TypeError("无法序列化报告对象")
 
 
+def check_new_json(output: Path) -> Path:
+    """允许在请求服务前先检查输出路径。真正写入时仍须以不覆盖方式提交。"""
+    output = output.absolute()
+    if output.suffix.lower() != ".json" or (os.name == "nt" and os.path.isreserved(output)):
+        raise ValueError("输出须为有效的新 .json 文件名")
+    if os.path.lexists(output):
+        raise FileExistsError(errno.EEXIST, "输出已存在，不覆盖")
+    if not output.parent.is_dir():
+        raise ValueError("输出目录必须已存在")
+    return output
+
+
 def _write_new_json(
     output: Path,
     kind: str,
@@ -266,13 +278,7 @@ def _write_new_json(
     *,
     max_bytes: int | None = None,
 ) -> None:
-    output = output.absolute()
-    if output.suffix.lower() != ".json" or (os.name == "nt" and os.path.isreserved(output)):
-        raise ValueError("输出须为有效的新 .json 文件名")
-    if os.path.lexists(output):
-        raise FileExistsError(errno.EEXIST, "输出已存在，不覆盖")
-    if not output.parent.is_dir():
-        raise ValueError("输出目录必须已存在")
+    output = check_new_json(output)
     check_cancel(cancel)
     staging = None
     try:

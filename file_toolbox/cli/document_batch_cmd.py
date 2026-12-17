@@ -9,6 +9,9 @@ from file_toolbox.cli.document_batch_ai import (
     AI_MODES,
     load_service_config,
     parse_selection,
+    run_ai_batch_preview,
+    run_ai_batch_send,
+    run_ai_cache_clear,
     run_ai_preview,
     run_ai_send,
 )
@@ -70,7 +73,7 @@ def _print_record(record: ScanRecord) -> None:
 
 
 def _run_ai(
-    root_map: RootMap,
+    root_map: RootMap | None,
     *,
     roots: list[str] | None,
     rules_path: Path | None,
@@ -84,40 +87,151 @@ def _run_ai(
     ai_output: Path | None,
     yes: bool,
     others: bool,
+    ai_batch_preview: Path | None = None,
+    ai_batch_send: Path | None = None,
+    ai_workers: int | None = None,
+    ai_requests: int | None = None,
+    ai_retries: int | None = None,
+    ai_cache_ttl: int = 0,
+    ai_cache_clear: bool = False,
+    ai_only: list[str] | None = None,
+    ai_skip: list[str] | None = None,
+    ai_retry_failed: Path | None = None,
 ) -> None:
     """AI 建议只能离线出预览或按预览发送；不与清单/审阅/导出选项混用。
 
     缺省只读：``--yes`` 只控制本地写入（预览/建议文件）与是否真的发出请求；
-    发送还须用 ``--ai-send`` 指定已确认的预览文件，两者独立。"""
+    发送还须用 ``--ai-send``/``--ai-batch-send`` 指定已确认的预览文件，两者独立。
+    批量的并发、预算、重试与缓存时效只能在 ``--ai-batch-preview`` 时指定，发送时以预览文件为准。"""
     if others:
         raise ValueError("--ai-* 不能与 --output/--decisions/--compare/--export-* 同时指定")
+    tuned = any(v is not None for v in (ai_workers, ai_requests, ai_retries)) or ai_cache_ttl != 0
+    if ai_cache_clear:
+        if (
+            any(
+                p is not None
+                for p in (
+                    ai_config,
+                    ai_preview,
+                    ai_send,
+                    ai_output,
+                    ai_batch_preview,
+                    ai_batch_send,
+                )
+            )
+            or ai_select
+            or ai_only
+            or ai_skip
+            or ai_retry_failed is not None
+            or tuned
+            or ai_mode != "selected"
+            or roots is not None
+        ):
+            raise ValueError("--ai-cache-clear 只能单独使用（可加 --yes）")
+        run_ai_cache_clear(yes)
+        return
     if not roots:
         raise ValueError("请求 AI 建议须指定 --root")
     if ai_config is None:
         raise ValueError("请求 AI 建议须用 --ai-config 显式指定服务配置；不读取用户设置")
-    if ai_preview is not None and ai_send is not None:
-        raise ValueError("--ai-preview 与 --ai-send 只能指定一个")
-    if ai_preview is None and ai_send is None:
-        raise ValueError("须指定 --ai-preview（离线预览）或 --ai-send（按预览发送）")
-    if ai_send is not None and ai_output is None:
-        raise ValueError("--ai-send 须同时指定 --ai-output")
-    if ai_output is not None and ai_send is None:
-        raise ValueError("--ai-output 只能与 --ai-send 一起使用")
+    batch = ai_batch_preview is not None or ai_batch_send is not None
+    single = ai_preview is not None or ai_send is not None
+    if batch and single:
+        raise ValueError("--ai-batch-* 与 --ai-preview/--ai-send 只能指定一种")
+    subset = ai_only or ai_skip or ai_retry_failed is not None
+    if batch:
+        if ai_batch_preview is not None and ai_batch_send is not None:
+            raise ValueError("--ai-batch-preview 与 --ai-batch-send 只能指定一个")
+        if ai_batch_send is not None and ai_output is None:
+            raise ValueError("--ai-batch-send 须同时指定 --ai-output")
+        if ai_batch_preview is not None and ai_output is not None:
+            raise ValueError("--ai-batch-preview 不能同时指定 --ai-output")
+        if ai_batch_send is not None and ai_select:
+            raise ValueError("--ai-batch-send 的选中项以预览文件为准，不能再指定 --ai-select")
+        if ai_batch_preview is not None and subset:
+            raise ValueError(
+                "--ai-only/--ai-skip/--ai-retry-failed 只能与 --ai-batch-send 一起使用"
+            )
+        if ai_batch_send is not None and tuned:
+            raise ValueError(
+                "并发、预算、重试与缓存时效已随预览确认；要更改请重新 --ai-batch-preview"
+            )
+    else:
+        if ai_preview is not None and ai_send is not None:
+            raise ValueError("--ai-preview 与 --ai-send 只能指定一个")
+        if ai_output is not None and ai_send is None:
+            raise ValueError("--ai-output 只能与 --ai-send/--ai-batch-send 一起使用")
+        if ai_send is not None and ai_output is None:
+            raise ValueError("--ai-send 须同时指定 --ai-output")
+        if tuned or subset:
+            raise ValueError(
+                "--ai-workers/--ai-requests/--ai-retries/--ai-cache-ttl/--ai-only/--ai-skip/--ai-retry-failed 须搭配 --ai-batch-*"
+            )
+    if not batch and ai_preview is None and ai_send is None:
+        raise ValueError(
+            "须指定 --ai-preview（离线预览）或 --ai-send（按预览发送），或批量 --ai-batch-*"
+        )
     if ai_send is not None and ai_select:
         raise ValueError("--ai-send 的选中项以预览文件为准，不能再指定 --ai-select")
+    if ai_cache_ttl < 0:
+        raise ValueError("--ai-cache-ttl 不能为负数（0 表示关闭）")
     if ai_mode not in AI_MODES:
         raise ValueError(f"--ai-mode 须为 {'/'.join(AI_MODES)}")
     service = load_service_config(ai_config)
+    assert root_map is not None
     config = load_export_config(export_config) if export_config is not None else ExportConfig()
     excluded = [
         *exclude,
         *(
             p
-            for p in (rules_path, export_config, ai_config, ai_preview, ai_send, ai_output)
+            for p in (
+                rules_path,
+                export_config,
+                ai_config,
+                ai_preview,
+                ai_send,
+                ai_output,
+                ai_batch_preview,
+                ai_batch_send,
+                ai_retry_failed,
+            )
             if p is not None
         ),
     ]
     rules = load_rules(rules_path) if rules_path is not None else None
+    if ai_batch_preview is not None:
+        run_ai_batch_preview(
+            root_map,
+            rules=rules,
+            exclude=excluded,
+            config=config,
+            selection=parse_selection(ai_select),
+            mode=cast(ScopeMode, ai_mode),
+            service=service,
+            workers=ai_workers,
+            requests=ai_requests,
+            retries=ai_retries,
+            cache_seconds=ai_cache_ttl,
+            output=ai_batch_preview,
+            write=yes,
+        )
+        return
+    if ai_batch_send is not None:
+        assert ai_output is not None
+        run_ai_batch_send(
+            root_map,
+            rules=rules,
+            exclude=excluded,
+            config=config,
+            service=service,
+            preview_path=ai_batch_send,
+            output=ai_output,
+            send=yes,
+            only=ai_only or [],
+            skip=ai_skip or [],
+            retry_failed=ai_retry_failed,
+        )
+        return
     if ai_preview is not None:
         run_ai_preview(
             root_map,
@@ -194,12 +308,74 @@ def document_batch(
     ai_output: Path | None = typer.Option(
         None, "--ai-output", help="原始建议写入的新 .json 路径（含证据片段）"
     ),
+    ai_batch_preview: Path | None = typer.Option(
+        None,
+        "--ai-batch-preview",
+        help="离线生成批量预览（每个选中文件一个请求；不联网）；加 --yes 才写入新文件",
+    ),
+    ai_batch_send: Path | None = typer.Option(
+        None,
+        "--ai-batch-send",
+        help="按已确认的批量预览文件发送，须指定 --ai-output；并发/预算/重试/缓存时效以预览为准；加 --yes 才发送",
+    ),
+    ai_workers: int | None = typer.Option(
+        None, "--ai-workers", help="批量并发上限 1-8（缺省 2）；仅搭配 --ai-batch-preview"
+    ),
+    ai_requests: int | None = typer.Option(
+        None,
+        "--ai-requests",
+        help="批量请求预算（缺省等于合并后的请求数）；仅搭配 --ai-batch-preview",
+    ),
+    ai_retries: int | None = typer.Option(
+        None, "--ai-retries", help="临时故障的退避重试次数 0-3（缺省 0）；仅搭配 --ai-batch-preview"
+    ),
+    ai_cache_ttl: int = typer.Option(
+        0, "--ai-cache-ttl", help="建议缓存有效期秒数（缺省 0 关闭）；仅搭配 --ai-batch-preview"
+    ),
+    ai_cache_clear: bool = typer.Option(
+        False, "--ai-cache-clear", help="清空固定名称的建议缓存文件；只能单独使用，加 --yes 才删除"
+    ),
+    ai_only: list[str] | None = typer.Option(
+        None, "--ai-only", help="只发送 ROOT_ID:相对路径（可重复）；仅搭配 --ai-batch-send"
+    ),
+    ai_skip: list[str] | None = typer.Option(
+        None,
+        "--ai-skip",
+        help="跳过 ROOT_ID:相对路径（可重复，不发送、不读缓存）；仅搭配 --ai-batch-send",
+    ),
+    ai_retry_failed: Path | None = typer.Option(
+        None,
+        "--ai-retry-failed",
+        help="只重跑上次结果 .json 中失败的项（不含取消/跳过）；仅搭配 --ai-batch-send",
+    ),
 ) -> None:
     """按来源扫描文档、捕获命名字段并按字节归组；默认仅预览。"""
     try:
-        root_map = _roots(roots or [])
-        ai_inputs = [*(p for p in (ai_config, ai_preview, ai_send, ai_output) if p is not None)]
-        if ai_inputs or ai_select:
+        root_map = _roots(roots or []) if roots or not ai_cache_clear else None
+        ai_inputs = [
+            *(
+                p
+                for p in (
+                    ai_config,
+                    ai_preview,
+                    ai_send,
+                    ai_output,
+                    ai_batch_preview,
+                    ai_batch_send,
+                )
+                if p is not None
+            )
+        ]
+        if (
+            ai_inputs
+            or ai_select
+            or ai_cache_clear
+            or ai_only
+            or ai_skip
+            or ai_retry_failed is not None
+            or any(v is not None for v in (ai_workers, ai_requests, ai_retries))
+            or ai_cache_ttl
+        ):
             _run_ai(
                 root_map,
                 roots=roots,
@@ -216,8 +392,19 @@ def document_batch(
                 others=bool(
                     output or decision_output or decisions or compare or export_dir or export_report
                 ),
+                ai_batch_preview=ai_batch_preview,
+                ai_batch_send=ai_batch_send,
+                ai_workers=ai_workers,
+                ai_requests=ai_requests,
+                ai_retries=ai_retries,
+                ai_cache_ttl=ai_cache_ttl,
+                ai_cache_clear=ai_cache_clear,
+                ai_only=ai_only,
+                ai_skip=ai_skip,
+                ai_retry_failed=ai_retry_failed,
             )
             return
+        assert root_map is not None  # --ai-cache-clear 已在上面返回；其余路径要求显式根
         if export_dir is not None:
             if not review or decisions is None:
                 raise ValueError("导出须同时指定 --review 与 --decisions；只执行人工已确认的代表")

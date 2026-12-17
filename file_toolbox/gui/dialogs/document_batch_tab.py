@@ -95,8 +95,10 @@ from file_toolbox.core.document_batch.ai_fields import FIELD_LABELS, accepted_ma
 from file_toolbox.core.document_batch.decisions import Approval, Signature, Validity
 from file_toolbox.core.document_batch.extraction import extract_text
 from file_toolbox.core.document_batch.relations_decisions import relations_of
+from file_toolbox.core.document_batch.relations_result import RelationResult
 from file_toolbox.core.document_batch.relations_schema import RELATION_LABELS
 from file_toolbox.core.document_batch.suggestions import MODE_LABELS
+from file_toolbox.gui.dialogs.document_ai_batch_dialog import DocumentAIBatchDialog
 from file_toolbox.gui.dialogs.document_batch_panels import (
     AiPreviewDialog,
     ReviewWorkspace,
@@ -107,8 +109,10 @@ from file_toolbox.gui.dialogs.document_batch_panels import (
 from file_toolbox.gui.dialogs.document_batch_relations_panel import (
     COMPARE_KIND,
     RelationsCoordinator,
+    _facts,
 )
 from file_toolbox.gui.task_lifecycle import TaskLifecycle
+from file_toolbox.gui.workers.document_ai_batch_worker import BatchContext
 from file_toolbox.gui.workers.document_batch_worker import (
     DocumentBatchWorker,
     Job,
@@ -266,8 +270,16 @@ class DocumentBatchTab(QWidget):
         self._suggestions: SuggestionSet | None = None
         self._ai_scope: ScopeOutcome | None = None
         self._ai_source: SourceRef | None = None
+        self._batch_dialog: DocumentAIBatchDialog | None = None
+        self._batch_sets: dict[SourceRef, SuggestionSet] = {}  # 批量结果按文件挂起，点选文件即载入
+        self._batch_bound: tuple[ReviewReport, int, tuple[SourceRef, ...], int] | None = None
+        self._batch_stamp = 0  # 输入/配置/选择变化时推进：在途批量响应作废
+        self._batch_service: ServiceConfig | None = None  # 绑定时的服务配置：复核时核对未变
+        self._batch_context: tuple[str, ...] | None = None  # 挂起的批量建议对应的分类上下文
+        self._batch_reviewing = False  # 对话框复核引起的选择变化不算“用户换了材料”
         self._ai_credential: CredentialResolver | None = None
         self.btn_ai: QPushButton | None = None
+        self.btn_ai_batch: QPushButton | None = None
         self._ai_panel: QGroupBox | None = None
         self.lbl_ai_file: QLabel | None = None
         self._ai_context: tuple[str, ...] | None = None
@@ -624,6 +636,15 @@ class DocumentBatchTab(QWidget):
         ):
             dropped = "缺省/补充协议分类、分类字段或人工分类已变更，旧 AI 建议已作废；请重新请求或加载建议。"
             self._drop_ai(dropped)
+        if not rescan and (self._batch_bound is not None or self._batch_sets):
+            if self._category_context() != self._batch_context:
+                self._drop_batch("缺省/补充协议分类、分类字段或人工分类已变更")
+            elif self._batch_bound is not None:
+                # 其他决定或输入变化：在途响应作废、对话框收回授权；已载入的建议仍可逐项核对。
+                self._batch_stamp += 1
+                self._batch_bound = None
+                if self._batch_dialog is not None:
+                    self._batch_dialog.invalidate("人工决定或输入已变更")
         if rescan:
             self._input_revision += 1
             self._review = None
@@ -634,6 +655,7 @@ class DocumentBatchTab(QWidget):
             self._ai_scope = None
             self._ai_context = None
             self._ai_source = None
+            self._drop_batch("输入已变更")
             self.report_view.clear()
             self._refresh_table()
             self._refresh_ai_panel()
@@ -969,8 +991,9 @@ class DocumentBatchTab(QWidget):
                 sources.append(source)
         return sources
 
-    def _require_review(self) -> tuple[_Review, ReviewDecisions] | None:
-        if self._task.busy or self._review is None or self._decisions is None:
+    def _require_review(self, *, busy_ok: bool = False) -> tuple[_Review, ReviewDecisions] | None:
+        """返回当前扫描结果与决定；页面忙时拒绝，除非调用方自己处理忙状态（批量入口）。"""
+        if (self._task.busy and not busy_ok) or self._review is None or self._decisions is None:
             QMessageBox.warning(self, "提示", "请先扫描并审阅")
             return None
         assert self._decisions is not None
@@ -1183,6 +1206,15 @@ class DocumentBatchTab(QWidget):
         """只在设置里启用服务后才出现入口与面板；未启用的页面上没有任何 AI 控件。"""
         service = self._service()
         if service is None:
+            self._drop_batch("AI 服务已禁用")
+        elif self._batch_bound is not None and service != self._batch_service:
+            # 服务配置变了：旧预览不能再按旧服务发送；已载入的建议仍可在主页面核对。
+            self._drop_batch("AI 服务配置已变更", keep_sets=True)
+        if service is None:
+            if self.btn_ai_batch is not None:
+                self.btn_ai_batch.setParent(None)
+                self.btn_ai_batch.deleteLater()
+                self.btn_ai_batch = None
             if self.btn_ai is not None:
                 self.btn_ai.setParent(None)
                 self.btn_ai.deleteLater()
@@ -1200,6 +1232,194 @@ class DocumentBatchTab(QWidget):
         assert self._ai_panel is not None
         self._ai_panel.show()
         self.btn_ai.setEnabled(reviewed)
+        if self.btn_ai_batch is None:
+            self.btn_ai_batch = QPushButton("批量建议…")
+            self.btn_ai_batch.setObjectName("btn_ai_batch")
+            self.btn_ai_batch.setToolTip(
+                "为选中的每个文件各发一个请求：先看逐项预览，确认选择与预算后才发送；失败项可单独重跑"
+            )
+            self.btn_ai_batch.clicked.connect(self._ai_batch)
+            self._actions.insertWidget(self._actions.count() - 1, self.btn_ai_batch)
+        self.btn_ai_batch.setEnabled(reviewed)
+
+    # ------------------------------------------------------------------ 批量建议
+    def _ai_batch(self) -> None:
+        """批量建议入口：打开对话框并离线准备预览；发送、复核都在对话框里由用户确认。
+
+        对话框自己的任务在跑时重复打开：绑定（扫描版本、所选材料、决定版本、服务）没变就只把窗口
+        提到前面，保留在途任务；绑定变了才重新绑定并收回旧授权。主页面的其他任务在跑则拒绝。
+        """
+        current = self._require_review(busy_ok=True)
+        if current is None:
+            return
+        review, decisions = current
+        sources = self._selected()
+        if not sources:
+            QMessageBox.warning(self, "提示", "请先在列表中显式选中要请求建议的文件")
+            return
+        dialog = self._batch_dialog
+        if self._task.busy and (dialog is None or dialog._worker is None):
+            QMessageBox.warning(self, "提示", "主页面的任务尚未结束：完成后再打开批量建议")
+            return
+        service = self._service()
+        if service is None:
+            QMessageBox.warning(self, "提示", "文档 AI 未启用：请先在设置页启用并填写服务配置")
+            return
+        if self._rules_stale():
+            return
+        if self._config() is None:  # 规则已应用且必填项齐全才打开；配置本身由对话框在准备时重新取
+            return
+        bound = (review.report, self._input_revision, tuple(sources), self._batch_stamp)
+        if (
+            dialog is not None
+            and dialog._worker is not None
+            and bound == self._batch_bound
+            and service == self._batch_service
+        ):
+            dialog.show()
+            dialog.raise_()
+            dialog.activateWindow()
+            return
+        if dialog is None:
+            # 与主页面共用任务句柄：任务中心看得到批量预览/发送，取消与关闭走同一入口。
+            dialog = DocumentAIBatchDialog(
+                title="文档 AI 批量建议", parent=self, lifecycle=self._task
+            )
+            self._batch_dialog = dialog
+            dialog.review_requested.connect(self._on_batch_review)
+            # 共用任务句柄：对话框启动/结束任务时主页面重新同步，忙时锁输入、结束后解锁。
+            dialog.busy_changed.connect(self._sync_actions)
+        self._batch_bound = bound
+        self._batch_service = service
+        self._batch_context = self._category_context()
+        # 关系模式的事实必须与单对分析同源（主线程、按当前人工决定），复核时才能逐项对上。
+        chosen = set(sources)
+        facts = {
+            (one.before, one.after): _facts(review.report, decisions, one.before, one.after)
+            for one in review.report.comparisons
+            if one.before in chosen and one.after in chosen and one.before != one.after
+        }
+        dialog.set_context(
+            BatchContext(
+                review.roots,
+                review.report,
+                self._config,  # 每次准备预览都按主页面此刻的配置
+                tuple(sources),
+                cast(ScopeMode, self.cmb_ai_mode.currentData()),
+                service,
+                extra_facts=facts,
+                fresh=self._bound_fresh(bound),
+                stale_reason=self._batch_stale_reason(bound),
+                credential_resolver=self._ai_credential or environment_credential,
+            )
+        )
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        dialog.prepare()
+
+    def _batch_fresh(self) -> bool:
+        """当前绑定是否仍有效（工作线程调用：只读 Python 属性，不碰控件）。"""
+        bound = self._batch_bound
+        return bound is not None and self._bound_fresh(bound)()
+
+    def _bound_fresh(
+        self, bound: tuple[ReviewReport, int, tuple[SourceRef, ...], int]
+    ) -> Callable[[], bool]:
+        """按这次打开时的绑定判断（工作线程调用）：重新打开会产生新绑定，旧任务手里的回调必须返回假，
+        不能指向新授权；扫描版本、所选材料、决定版本任一变化也返回假。"""
+        report, revision, _sources, stamp = bound
+
+        def fresh() -> bool:
+            return (
+                self._batch_bound is bound
+                and self._review is not None
+                and self._review.report is report
+                and self._input_revision == revision
+                and self._batch_stamp == stamp
+            )
+
+        return fresh
+
+    def _batch_stale_reason(
+        self, bound: tuple[ReviewReport, int, tuple[SourceRef, ...], int]
+    ) -> Callable[[], str | None]:
+        """主线程核对（准备预览、发送、复核、保存前）：绑定、服务或分类上下文变了就当场作废并说明原因。"""
+
+        def reason() -> str | None:
+            if self._batch_bound is not bound:
+                return "输入、决定或所选材料已变更"
+            if self._service() != self._batch_service:
+                self._drop_batch("AI 服务配置已变更", keep_sets=True)
+                return "AI 服务配置已变更"
+            if self._category_context() != self._batch_context:
+                text = "缺省/补充协议分类、分类字段或人工分类已变更"
+                self._drop_batch(text)
+                return text
+            return None
+
+        return reason
+
+    def _batch_touch(self, sources: list[SourceRef]) -> None:
+        """用户换了所选材料：对话框绑定的文件集合不再对应，在途响应作废、旧预览授权收回。"""
+        bound = self._batch_bound
+        if self._batch_reviewing or bound is None or tuple(sources) == bound[2]:
+            return
+        self._batch_stamp += 1
+        if self._batch_dialog is not None:
+            self._batch_dialog.invalidate("主页面所选材料已变化")
+
+    def _drop_batch(self, reason: str, *, keep_sets: bool = False) -> None:
+        """重扫、配置或服务变化：对话框收回授权、在途响应作废；挂起的批量建议默认一起作废。"""
+        self._batch_stamp += 1
+        self._batch_bound = None
+        if not keep_sets:
+            self._batch_sets = {}
+        self._batch_context = None
+        if self._batch_dialog is not None:
+            self._batch_dialog.invalidate(reason)
+
+    def _on_batch_review(self, items: object) -> None:
+        """对话框复核：字段结果按文件挂起并选中第一个；关系结果一次只打开当前一对，都不自动采纳。"""
+        pairs = items if isinstance(items, tuple) else ()
+        if not pairs:
+            return
+        first = pairs[0][0]
+        if isinstance(first, tuple):
+            service = self._batch_service
+            if service is None:
+                return
+            for pair, result in pairs:
+                if isinstance(result, RelationResult):
+                    self._relations.show_batch_result(pair, result, service)
+            return
+        loaded: list[SourceRef] = []
+        for source, one in pairs:
+            if isinstance(source, SourceRef) and isinstance(one, SuggestionSet):
+                self._batch_sets[source] = one
+                loaded.append(source)
+        if not loaded:
+            return
+        self._batch_context = self._category_context()  # 挂起的建议只按载入时的分类上下文有效
+        row = next((r for r, s in self._rows.items() if s == loaded[0]), None)
+        self._batch_reviewing = True  # 这里的换选是对话框复核的一部分，不算用户换了材料
+        try:
+            if row is not None:
+                self.table.clearSelection()
+                self.table.selectRow(row)
+                self._show_detail()  # 里面按文件载入挂起的批量建议
+        finally:
+            self._batch_reviewing = False
+        self.lbl_status.setText(
+            f"已载入 {len(loaded)} 个文件的批量建议：点选文件逐项核对，采纳才写入决定。"
+        )
+
+    def _adopt_batch_set(self, source: SourceRef) -> None:
+        """点选文件时载入它的批量建议；已有同一份则不动，避免打断正在核对的字段。"""
+        pending = self._batch_sets.get(source)
+        if pending is not None and pending is not self._suggestions:
+            self._suggestions = pending
+            self._ai_context = self._category_context()
 
     def _build_ai_panel(self) -> None:
         """右栏的 AI 建议面板：逐字段对照已有值，证据原文在下方；采纳才写入决定。"""
@@ -1413,6 +1633,7 @@ class DocumentBatchTab(QWidget):
         self._suggestions = None
         self._ai_scope = None
         self._ai_context = None
+        self._drop_batch("分类上下文已变更")
         self._refresh_ai_panel()
 
     def _refresh_ai_panel(self) -> None:
@@ -2135,6 +2356,7 @@ class DocumentBatchTab(QWidget):
         sources = self._selected()
         if sources:
             self._reselect = None
+        self._batch_touch(sources)
         self.detail.clear()
         self.diff_view.clear()
         self._sync_tree(sources)
@@ -2148,6 +2370,7 @@ class DocumentBatchTab(QWidget):
         if self.steps.currentIndex() == 1:
             self._sync_preview(source)
         self._ai_source = source
+        self._adopt_batch_set(source)
         self._refresh_ai_panel()
         report = self._review.report
         doc = next((d for d in report.documents if d.scan.source == source), None)
@@ -2479,6 +2702,8 @@ class DocumentBatchTab(QWidget):
     def closeEvent(self, event: QCloseEvent) -> None:
         """协作取消后异步等待 finished，保留窗口及正在写入的线程。"""
         self._relations.close_dialog()  # 先关关系对话框：其线程已由 TaskLifecycle 跟踪，关闭会被一起延迟
+        if self._batch_dialog is not None:
+            self._batch_dialog.close()  # 有任务在跑时先协作取消，完成后由父窗口关闭过滤器放行
         if self._task.defer_close(event):
             self.lbl_status.setText("正在等待后台任务安全结束，完成后自动关闭…")
             return
