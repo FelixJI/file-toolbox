@@ -636,19 +636,51 @@ def test_leaving_page_cancels_in_flight_test_and_discards_stale_result(workspace
     assert page.btn_test.isEnabled()
 
 
-def test_closing_window_waits_for_in_flight_test_then_finishes(workspace, endpoint):
+def test_closing_window_waits_for_in_flight_test_then_finishes(workspace, endpoint, monkeypatch):
     make, _ = workspace
-    url, state = endpoint
-    state["models"] = (200, b'{"data": []}', 2.0)
+    url, _ = endpoint
+    ready, resume = threading.Event(), threading.Event()
+    connect = sp.test_connection
+
+    def hold_result(*args, **kwargs):
+        result = connect(*args, **kwargs)
+        if result.ok:
+            ready.set()
+        resume.wait(10)
+        return result
+
+    # 让真实请求完成，但在线程回传前关闭。只延迟服务器响应不能阻止客户端取消退出。
+    monkeypatch.setattr(sp, "test_connection", hold_result)
     win = make()
     page = _open(win, QApplication.instance())
     _fill(page, url)
     page.btn_test.click()
     worker = page._worker
     assert worker is not None
-    win.close()
-    assert win.isVisible() and not win._close_finished  # 等待线程安全结束
-    assert worker in win._closing_workers
+    try:
+        assert ready.wait(5)
+        win.close()
+        assert win.isVisible() and not win._close_finished
+        assert worker in win._closing_workers and worker.isRunning()
+        assert worker._cancel.is_set()
+    finally:
+        resume.set()
     assert _pump(QApplication.instance(), lambda: win._close_finished, timeout=8)
     assert page._closed and not page.btn_test.isEnabled() and not page.save()
     assert "连接成功" not in page.lbl_test.text()
+
+
+def test_close_after_connection_thread_exits_before_signal_delivery(workspace, endpoint):
+    make, _ = workspace
+    url, _ = endpoint
+    win = make()
+    page = _open(win, QApplication.instance())
+    _fill(page, url)
+    page.btn_test.click()
+    worker = page._worker
+    assert worker.wait(5_000)
+    assert page._worker is worker  # finished 仍在 GUI 事件队列中
+    win.close()
+    assert worker not in win._closing_workers
+    assert _pump(QApplication.instance(), lambda: win._close_finished and page._worker is None)
+    assert not win.isVisible() and "连接成功" not in page.lbl_test.text()
