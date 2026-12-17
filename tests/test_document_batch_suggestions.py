@@ -1501,3 +1501,142 @@ def test_budget_follows_the_real_serialized_request_and_preview_fits(
             service,
             cancel_check=cancel_check,
         )
+
+
+# ---------------------------------------------------------- #214 第五轮回归
+
+
+def test_target_key_keeps_spaces_inside_names(tmp_path: Path) -> None:
+    """ContractAB.txt 与 Contract AB.txt 的导出目标不同，不算重名；只有大小写不同才是同一目标。"""
+    docs = {"a.txt": "文件 ContractAB 说明\n正文。", "b.txt": "文件 Contract AB 说明\n正文。"}
+    a, b = SourceRef("r", "a.txt"), SourceRef("r", "b.txt")
+    prepared = _scope_for(tmp_path, docs, sources=[a, b])
+
+    def renamed(source: SourceRef, new: str) -> Suggestion:
+        index = [one.source for one in prepared.items].index(source)
+        cited = _block_of(prepared, "Contract", index)
+        return _suggest(f"d{index + 1}", _data(name=new, field_evidence={"name": [cited]}), [cited])
+
+    parsed = _parse(prepared, renamed(a, "ContractAB.txt"), renamed(b, "Contract AB.txt"))
+    for source in (a, b):
+        field = parsed.for_source(source).field("name")  # type: ignore[union-attr]
+        assert field.state == "valid", field.reason
+    # 仅大小写不同：Windows 下导出目标确实相同
+    parsed = _parse(prepared, renamed(a, "ContractAB.txt"), renamed(b, "Contractab.txt"))
+    for document in parsed.documents:
+        assert document.field("name").state == "pending"
+        assert "建议目标同名" in document.field("name").reason
+
+
+def test_year_must_be_its_own_number_in_a_single_non_reference_fragment(tmp_path: Path) -> None:
+    """附件里的年度、2020123 的一部分、2000元 的金额、两个片段拼出来的数字都不能直接采纳。"""
+    body = (
+        "参见附件《2020年度报告》，本协议未注明签订年度。\n"
+        "合同编号：HT-2020123，总金额 2000元。\n\n"
+        "编号 20\n\n20 签订\n"
+    )
+    prepared = _scope_for(tmp_path, {"说明.txt": body}, sources=[SourceRef("r", "说明.txt")])
+    attachment = _block_of(prepared, "2020年度报告")
+    embedded = _block_of(prepared, "HT-2020123")
+    amount = _block_of(prepared, "2000元")
+    head, tail = _block_of(prepared, "编号 20"), _block_of(prepared, "20 签订")
+    assert head != tail
+    for value, cited, reason in (
+        ("2020", attachment, "引用其他文件"),
+        ("2020", embedded, "与其他数字连在一起"),
+        ("2000", amount, "金额/数量"),
+        ("2020", (head, tail), "未找到该值"),  # 拼接两个片段会凑出 2020：按单片段核验
+    ):
+        ids = list(cited) if isinstance(cited, tuple) else [cited]
+        parsed = _parse(
+            prepared, _suggest("d1", _data(year=value, field_evidence={"year": ids}), ids)
+        )
+        field = parsed.documents[0].field("year")
+        assert field.state == "pending" and reason in field.reason, (value, cited)
+        assert "year" not in {one.name for one in to_accepted(parsed.documents[0], "m")}
+    # 本文件自述的签订年度（独立数字、日期上下文）仍可采纳
+    own = _scope_for(tmp_path, {"说明.txt": "签订日期：2020年3月5日\n正文。"})
+    cited = _block_of(own, "2020年")
+    parsed = _parse(
+        own, _suggest("d1", _data(year="2020", field_evidence={"year": [cited]}), [cited])
+    )
+    assert parsed.documents[0].field("year").state == "valid"
+
+
+def test_reload_rebuilds_candidate_categories_from_the_whole_batch(tmp_path: Path) -> None:
+    """A 无规则分类但正文有“合同”，B 的规则分类为“合同”：保存后重新加载不应把可采纳降为待核实。"""
+    docs = {"说明.txt": "本文件为合同\n正文。", "合同_2023.txt": "正文。"}
+    rules = NamingRules(rules=(NamingRule("kind", "filename", re.compile(r"^(?P<kind>[^_]+)_")),))
+    config = ExportConfig(category_field="kind")
+    a, b = SourceRef("r", "说明.txt"), SourceRef("r", "合同_2023.txt")
+    src = tmp_path / "src"
+    _write(src, docs)
+    roots = RootMap({"r": src})
+    report = ReviewSession().build(roots, rules=rules)
+    prepared = build_scope(roots, report, config, [a, b], "selected", _service())
+    cited = _block_of(prepared, "合同", 0)
+    parsed = _parse(
+        prepared,
+        _suggest("d1", _data(category="合同", field_evidence={"category": [cited]}), [cited]),
+    )
+    assert parsed.for_source(a).field("category").state == "valid"  # type: ignore[union-attr]
+    path = tmp_path / "suggestions.json"
+    write_suggestions(path, parsed)
+    loaded = load_suggestions(path, report, config)
+    field = loaded.for_source(a).field("category")  # type: ignore[union-attr]
+    assert field.state == "valid", field.reason
+    # 真正不在整批候选里的分类仍然只能待确认
+    parsed = _parse(
+        prepared,
+        _suggest("d1", _data(category="协议", field_evidence={"category": [cited]}), [cited]),
+    )
+    write_suggestions(tmp_path / "other.json", parsed)
+    field = (
+        load_suggestions(tmp_path / "other.json", report, config).for_source(a).field("category")
+    )  # type: ignore[union-attr]
+    assert field.state == "pending" and "不在已有分类中" in field.reason
+
+
+def test_suggestion_file_rejects_non_string_state_and_duplicate_item_ids(tmp_path: Path) -> None:
+    """字段状态是列表/字典时须明确拒绝（不是 TypeError）；不同来源共用同一 item_id 会覆盖证据，整份拒绝。"""
+    docs = {"a.txt": "合同\n正文。", "b.txt": "协议\n正文。"}
+    a, b = SourceRef("r", "a.txt"), SourceRef("r", "b.txt")
+    src = tmp_path / "src"
+    _write(src, docs)
+    roots = RootMap({"r": src})
+    report = ReviewSession().build(roots, rules=RULES)
+    prepared = build_scope(roots, report, ExportConfig(), [a, b], "selected", _service())
+    parsed = _parse(
+        prepared,
+        *(
+            _suggest(
+                f"d{index + 1}",
+                _data(
+                    category=word, field_evidence={"category": [_block_of(prepared, word, index)]}
+                ),
+                [_block_of(prepared, word, index)],
+            )
+            for index, word in enumerate(("合同", "协议"))
+        ),
+    )
+    path = tmp_path / "suggestions.json"
+    write_suggestions(path, parsed)
+    data = json.loads(path.read_text("utf-8"))
+    for broken in (["valid"], {"state": "valid"}, None):
+        tampered = json.loads(json.dumps(data))
+        tampered["items"][0]["fields"]["year"]["state"] = broken
+        path.write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
+        with pytest.raises(ValueError, match="字段状态无效"):
+            load_suggestions(path, report, ExportConfig())
+    # 第二个条目改用 d1（证据键也改为 d1-b*）：每个条目自身自洽，但会与第一个条目撞编号
+    tampered = json.loads(json.dumps(data))
+    second = tampered["items"][1]
+    second["item_id"] = "d1"
+    second["evidence"] = {
+        f"d1-{key.split('-', 1)[1]}": text for key, text in second["evidence"].items()
+    }
+    for record in second["fields"].values():
+        record["evidence_ids"] = [f"d1-{one.split('-', 1)[1]}" for one in record["evidence_ids"]]
+    path.write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ValueError, match="条目编号重复"):
+        load_suggestions(path, report, ExportConfig())

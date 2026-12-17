@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import stat
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -73,7 +74,6 @@ SECTION_LABELS: dict[str, str] = {
     "signature": "落款",
     "body": "正文补足",
 }
-IDENTIFIER_FIELDS = frozenset({"document_number", "version"})
 ITEM_SCHEMA: Mapping[str, object] = {
     "type": "object",
     "properties": {
@@ -139,6 +139,10 @@ _EXTRACTABLE = frozenset({"pdf", "docx", "txt", "md", "markdown"})
 # 值所在分句出现“引用/参见/依据/附件”等，视为对其他文件的引用（即使同时出现“编号”），
 # 不能当成本文件的编号或版本；只有“编号/文号/版本”等自述且无引用词才算本文件的值。
 _REF_WORD = re.compile(r"引用|参见|参照|详见|另见|依据|根据|转自|摘自|附件|附录", re.IGNORECASE)
+# 年度值后面紧跟这些单位时是金额/数量（如“2000元”），不是年份
+_YEAR_UNITS = re.compile(
+    r"^(?:万元|亿元|元|万|亿|美元|美金|人民币|份|天|日|人|个|条|页|米|吨|次|%)"
+)
 _NAME_TOKEN = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]+")
 _REF_HINT = "证据疑似引用其他文件（引用/参见/依据），不能直接作为本文件的值"
 _PDF_CHUNK_CHARS = 240
@@ -801,8 +805,8 @@ def _norm(value: str) -> str:
 
 
 def _context_verdict(texts: Sequence[str], compact: str) -> str:
-    """编号/版本的上下文判断：值所在分句（句号/分号切分，前后都算）里有“编号/文号/版本”等
-    视为本文件自述；出现“引用/参见/依据/附件…”等上下文即视为其他文件的值，不能直接采纳。
+    """所有字段的引用上下文判断：值所在分句（句号/分号切分，前后都算）里有“引用/参见/依据/
+    附件…”等词即视为其他文件的值（含年度、项目、名称等），不能直接采纳，一律待核实。
 
     说明可以在值之后（“REF-888 是附件中的文件编号，参见附件原文”）：只看值前面的文字会漏掉
     这种后置说明，所以按完整分句判断。同一分句里自述与引用同时出现（如“引用编号 REF-888
@@ -823,15 +827,39 @@ def _context_verdict(texts: Sequence[str], compact: str) -> str:
     return _REF_HINT if saw_ref else ""
 
 
+def _year_hint(value: str, texts: Sequence[str]) -> str:
+    """年度只在**单个**引用片段内核验（不把两个片段拼起来凑数）：值须以独立数字出现，
+    不与 ``2020123`` 这类长数字相连；紧跟金额/数量单位（``2000元``）或前缀货币符号的是金额，
+    不是年份。"""
+    standalone = amount = found = False
+    for text in texts:
+        for match in re.finditer(re.escape(value), text):
+            found = True
+            before, after = text[: match.start()], text[match.end() :]
+            if before and before[-1].isdigit() or after and after[0].isdigit():
+                continue  # 与其他数字连在一起（如 2020123），不是独立年份
+            if _YEAR_UNITS.match(after) or before and before[-1] in "¥￥$":
+                amount = True
+                continue
+            standalone = True
+    if standalone:
+        return ""
+    if not found:
+        return ""  # 单片段里根本没有该值：交给通用的证据缺失判断
+    if amount:
+        return "年度值在证据中是金额/数量而非年份，待核实"
+    return "年度值在证据中与其他数字连在一起，不是独立年份，待核实"
+
+
 def _target_key(document: DocumentSuggestion) -> str:
-    """与 ``export._target_relative`` 同一回退规则：没有目标目录建议时保留来源父目录。"""
+    """与 ``export._target_relative``/``export._key`` 同一规则：没有目标目录建议时保留来源
+    父目录；比较键只做 normcase（Windows 大小写不敏感），**不去空白**——名称内部的空格是
+    真实差异（``ContractAB.txt`` 与 ``Contract AB.txt`` 导出目标不同，不算重名）。"""
     directory = document.field("target_dir").value
     relative = document.source.relative_path
     parents = directory.split("/") if directory else relative.split("/")[:-1]
-    return _norm(
-        f"{document.field('category').value or document.current_category}/"
-        f"{'/'.join(parents)}/{document.field('name').value}"
-    )
+    category = document.field("category").value or document.current_category
+    return os.path.normcase("/".join([category, *parents, document.field("name").value]))
 
 
 class InputsChanged(ValueError):
@@ -915,9 +943,14 @@ def _verify_value(
         )
     )
     compact = _norm(value)
-    cited_norm = _norm(" ".join(item.block_text(one) for one in cited_ids))
-    # 必须出现在引用片段里的片段；目录片段若与当前所在目录相同则不算模型主张
+    cited_texts = [item.block_text(one) for one in cited_ids]
+    cited_norm = _norm(" ".join(cited_texts))
     needles = [compact]
+    if name == "year":
+        # 年度按单个片段核验（拼接两个无关片段可能凑出年度）：独立数字、非金额/数量
+        hint = _year_hint(value, cited_texts)
+        if hint:
+            return hint
     if name == "name":
         stem = value.rsplit(".", 1)[0] if "." in value else value
         tokens = [one for one in _NAME_TOKEN.findall(stem) if len(_norm(one)) >= 2]
@@ -950,16 +983,21 @@ def _verify_value(
             _norm(parts[0])
         ]
     for needle in needles:
-        if needle not in cited_norm:
+        # 年度只在单个引用片段里找（不拼接）：两段各凑半个数字不算出现在证据里
+        present = (
+            any(needle in _norm(text) for text in cited_texts)
+            if name == "year"
+            else needle in cited_norm
+        )
+        if not present:
             if needle not in haystack:
                 return "建议值未在所给证据或文件名中出现，待核实"
             if not cited_ids:
                 return "模型未引用支撑该值的证据，待核实"
             return "引用的证据片段中未找到该值，待核实"
-    if name in IDENTIFIER_FIELDS:
-        hint = _context_verdict(block_texts, compact)
-        if hint:
-            return hint
+    hint = _context_verdict(block_texts, compact)
+    if hint:
+        return hint
     named = item.fields.get(name)
     if named is not None and named.selected.value != value:
         return f"与已有值「{named.selected.value}」（{named.selected.source}）不同，待核实"
@@ -1320,6 +1358,18 @@ def load_suggestions(path: Path, report: ReviewReport, config: ExportConfig) -> 
     evidence: dict[str, str] = {}
     documents: list[DocumentSuggestion] = []
     seen: set[SourceRef] = set()
+    item_ids: dict[str, SourceRef] = {}
+    # 候选分类范围按建议文件里的整批来源重建（与 build_scope 一致），而不是逐文件缩小
+    batch: list[SourceRef] = []
+    for entry in _array(header.get("items"), "items"):
+        origin = entry.get("source") if isinstance(entry, dict) else None
+        if (
+            isinstance(origin, dict)
+            and isinstance(origin.get("root_id"), str)
+            and isinstance(origin.get("relative_path"), str)
+        ):
+            batch.append(SourceRef(origin["root_id"], origin["relative_path"]))
+    categories = known_categories(report, config, batch)
     for entry in _array(header.get("items"), "items"):
         item = _object(
             entry,
@@ -1364,6 +1414,12 @@ def load_suggestions(path: Path, report: ReviewReport, config: ExportConfig) -> 
         item_id = _string(item, "item_id")
         if not _EVIDENCE_ID.fullmatch(item_id):
             raise ValueError(f"{ref(source)} 的条目编号无效")
+        if item_id in item_ids:
+            # 不同来源共用同一编号会让证据互相覆盖：整份拒绝
+            raise ValueError(
+                f"{ref(source)} 与 {ref(item_ids[item_id])} 的条目编号重复（{item_id}），建议文件无效"
+            )
+        item_ids[item_id] = source
         raw_evidence = _mapping(item.get("evidence"), "证据")
         blocks: list[SampledBlock] = []
         for one, text in raw_evidence.items():
@@ -1396,7 +1452,8 @@ def load_suggestions(path: Path, report: ReviewReport, config: ExportConfig) -> 
                 record["evidence_ids"],
             )
             if (
-                state not in STATE_LABELS
+                not isinstance(state, str)
+                or state not in STATE_LABELS
                 or not isinstance(value, str)
                 or not isinstance(reason, str)
                 or not isinstance(ids, list)
@@ -1426,8 +1483,7 @@ def load_suggestions(path: Path, report: ReviewReport, config: ExportConfig) -> 
         if cited_all != set(raw_evidence):
             raise ValueError(f"{ref(source)} 含未被任何字段引用的证据片段")
         doc = docs[source]
-        categories = known_categories(report, config, (source,))
-        ruled = current_category(doc, config)
+        ruled = current_category(doc, config)  # 候选分类 categories 来自整批来源
         category = ruled
         basis = (
             "manual" if source in config.manual else ("rule" if ruled is not None else "default")
