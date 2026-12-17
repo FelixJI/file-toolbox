@@ -121,6 +121,29 @@ def _units(text: str, context_before: str, context_after: str) -> set[str]:
     return found
 
 
+def quantity(part: OriginalSlice, aspect: str) -> str | None:
+    """只取一个能确定单位的量。单位可能留在相邻上下文，不能只核对数字。"""
+    matches = list(_NUMBER_RE.finditer(part.text))
+    if len(matches) != 1 or aspect not in {"money", "ratio", "duration"}:
+        return None
+    match = matches[0]
+    head = (part.context_before + part.text[: match.start()])[-_UNIT_WINDOW:]
+    tail = (part.text[match.end() :] + part.context_after)[:_UNIT_WINDOW]
+    if re.search(r"[\d.,+\-−－]\s*$", head):
+        return None  # 符号或更长数值的一部分
+    prefix = _MONEY_BEFORE.search(head) if aspect == "money" else None
+    pattern = {"money": _MONEY_AFTER, "duration": _DURATION_AFTER, "ratio": _RATIO_AFTER}[aspect]
+    suffix = pattern.match(tail)
+    if not prefix and not suffix:
+        return None
+    if prefix and not suffix and re.match(r"\s*[\d.,万亿千百]", tail):
+        return None
+    return "".join(
+        value.strip()
+        for value in (prefix[0] if prefix else "", match[0], suffix[0] if suffix else "")
+    )
+
+
 def slice_aspects(*slices: OriginalSlice) -> tuple[str, ...]:
     """差异自身的方面：只取与差异文本重叠的高亮，再加上紧邻单位；无则为“文本”。"""
     found: set[str] = set()

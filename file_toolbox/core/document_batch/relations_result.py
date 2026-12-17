@@ -28,7 +28,7 @@ from file_toolbox.core.document_ai import (
 )
 
 from .comparison import Comparison
-from .relations import RelationRequest, build_relation_request, fit_budget
+from .relations import RelationRequest, build_relation_request, fit_budget, quantity
 from .relations_schema import ASPECTS, ITEM_ID, RELATIONS, SIDES
 
 ChangeStatus = Literal["verified", "model_only", "to_verify"]
@@ -43,7 +43,6 @@ _OUT_OF_SCOPE = re.compile(
     r"|(?<!对)(?<![不无未])(?:建议|应|应当|予以|直接|可以|需要|务必|请)[^。；;\n]{0,6}(?:合并|删除|排除|丢弃)"
     r"|(?:文件|版本|合同|协议)(?:已)?(?:有效|无效|作废)"
 )
-_NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
 
 
 @dataclass(frozen=True)
@@ -225,36 +224,28 @@ def _change(raw: object, request: RelationRequest) -> ModelChange:
             return ModelChange(
                 aspect, before, after, note, "to_verify", "所引证据的本地差异不支持该方面", index
             )
-        if not _note_matches(request, index, note):
+        if not _note_matches(request, index, note, aspect):
             return ModelChange(
                 aspect,
                 before,
                 after,
                 note,
                 "model_only",
-                "证据可定位，但说明未引用两侧原文数值或与原文不一致，请对照原文核对",
+                "证据可定位，无法自动核对数值、单位或变化方向，请对照原文核对",
                 index,
             )
-        return ModelChange(aspect, before, after, note, "verified", "本地差异与说明一致", index)
+        return ModelChange(aspect, before, after, note, "verified", "仅核对原文变化项", index)
     return ModelChange(
         aspect, before, after, note, "model_only", "本地规则无法核实，请对照原文", index
     )
 
 
-def _numbers(text: str) -> list[str]:
-    return [value.replace(",", "") for value in _NUMBER_RE.findall(text)]
-
-
-def _note_matches(request: RelationRequest, index: int | None, note: str) -> bool:
-    """说明是否与所引证据一致：引用两侧数值且方向正确，不提证据里没有的数值。"""
-    if not note.strip():
+def _note_matches(request: RelationRequest, index: int, note: str, aspect: str) -> bool:
+    """仅确认可直接从原文还原的简单变化，不为自由解释背书。"""
+    if not note.strip() or not 1 <= index <= len(request.local_changes):
         return False
-    if index is None or index > len(request.local_changes):
-        return True  # 概况证据：无法本地核对
     change = request.local_changes[index - 1]
-    before_numbers = _numbers(change.before.text)
-    after_numbers = _numbers(change.after.text)
-    if not before_numbers and not after_numbers:
+    if aspect == "negation":
         # 单看倍率或单位片段无法验证金额及方向。仅确认明确的否定词插入/删除。
         before, after = change.before.text.strip(), change.after.text.strip()
         if "negation" not in change.aspects or bool(before) == bool(after):
@@ -266,18 +257,18 @@ def _note_matches(request: RelationRequest, index: int | None, note: str) -> boo
             )
             is not None
         )
-    noted = _numbers(note)
-    expected = before_numbers + after_numbers
-    if any(value not in noted for value in expected):
+    left, right = quantity(change.before, aspect), quantity(change.after, aspect)
+    if not left or not right or left == right or re.search(r"\d\s+\d", note):
         return False
-    if any(value not in expected for value in noted):
-        return False
-    if before_numbers and after_numbers:
-        first_before = min(noted.index(value) for value in before_numbers)
-        first_after = min(noted.index(value) for value in after_numbers)
-        if first_before > first_after:
-            return False
-    return True
+    label = {"money": "金额|费用|违约金", "duration": "时限|响应时限", "ratio": "比例"}[aspect]
+    return (
+        re.fullmatch(
+            rf"(?:{label})?[从由]?{re.escape(left)}(?:改为|变为|调整为|→){re.escape(right)}[。.]?",
+            re.sub(r"\s+", "", note),
+            re.I,
+        )
+        is not None
+    )
 
 
 def _out_of_scope(texts: Iterable[str]) -> tuple[str, ...]:

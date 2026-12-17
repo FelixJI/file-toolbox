@@ -65,7 +65,7 @@ from file_toolbox.core.document_batch.relations_schema import (
 _logger = logging.getLogger(__name__)
 _ACTION_LABELS = {"adopt": "采纳建议", "rejudge": "改判", "split": "拆组", "keep_all": "保留全部"}
 _STATUS_LABELS = {
-    "verified": "说明与原文一致",
+    "verified": "原文变化项已核对",
     "model_only": "证据可定位，说明待核对",
     "to_verify": "待核实",
 }

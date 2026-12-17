@@ -353,8 +353,8 @@ def test_verified_changes_and_adoptive_result(endpoint, tmp_path):
         changes=[
             # 片段顺序：1 = 插入 not，2 = 24→2，3 = 500→700
             change("negation", "A1", "B1", "增加否定词 not"),
-            change("duration", "A2", "B2", "时限 24 小时改为 2 小时"),
-            change("money", "A3", "B3", "费用 500 改为 700"),
+            change("duration", "A2", "B2", "时限 24 hours 改为 2 hours"),
+            change("money", "A3", "B3", "费用 USD 500 改为 USD 700"),
         ]
     )
     cfg = config(endpoint[0])
@@ -598,11 +598,38 @@ def test_scale_in_context_is_part_of_currency(suffix):
         before=replace(part.before, context_after=suffix),
         after=replace(part.after, context_after=suffix),
     )
-    note = change("money", "A1", "B1", f"违约金从100{suffix}提高为200{suffix}")
+    note = change("money", "A1", "B1", f"违约金从100{suffix}改为200{suffix}")
     result = _review_direct(
         make_comparison(fragments=[part]), {**reply_payload(), "changes": [note]}
     )
     assert result.changes[0].status == "verified"
+
+
+@pytest.mark.parametrize(
+    ("aspect", "unit", "note"),
+    [
+        ("duration", "小时", "响应时限由24天缩短为2年"),
+        ("money", "万元", "金额由24元改为2元"),
+        ("ratio", "%", "比例由24%改为2个百分点"),
+        ("duration", "小时", "时限24小时改为2小时，另有24小时"),
+        ("duration", "小时", "时限由24小时改为-2小时"),
+    ],
+)
+def test_number_order_alone_does_not_verify_units(aspect, unit, note):
+    part = fragment(1, "24", "2", (), ())
+    part = replace(
+        part,
+        before=replace(part.before, context_after=unit),
+        after=replace(part.after, context_after=unit),
+    )
+    diff = make_comparison(fragments=[part])
+
+    def status(text):
+        changes = [change(aspect, "A1", "B1", text)]
+        return _review_direct(diff, {**reply_payload(), "changes": changes}).changes[0].status
+
+    assert status(f"24{unit}改为2{unit}") == "verified"
+    assert status(note) == "model_only"
 
 
 def test_reverse_explanation_of_multiplier_insertion_is_not_verified():

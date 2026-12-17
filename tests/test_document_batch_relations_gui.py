@@ -218,7 +218,7 @@ def test_confirmed_send_result_and_adopt_requires_confirmation(
     assert "（模型未解释）" in dialog.table.item(1, 4).text()  # 漏报片段仍在表里
     # 夹具原文含“条款1”的 1，说明未提及它：只标“证据可定位”，不标“说明与原文一致"
     assert "100 元改为 200 元（证据可定位，说明待核对）" in dialog.table.item(0, 4).text()
-    assert "说明与原文一致" not in dialog.table.item(0, 4).text()
+    assert "原文变化项已核对" not in dialog.table.item(0, 4).text()
     support = dialog.txt_support.toPlainText()
     assert "建议共同保留：A、B" in support
     dialog.lst_changes.setCurrentRow(0)
