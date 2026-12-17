@@ -392,12 +392,16 @@ def test_cancel_interrupts_stalled_tls_handshake():
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
     cancelled, release = threading.Event(), threading.Event()
+    cancelled_at = None
 
     def hold():  # 接受 TCP 连接后不回应 ClientHello
+        nonlocal cancelled_at
         conn, _ = listener.accept()
         with conn:
             conn.settimeout(5.0)
             if conn.recv(1):
+                # 只计取消响应时间，排除信号发出前的系统证书加载和建连。
+                cancelled_at = time.monotonic()
                 cancelled.set()
                 release.wait(5)
 
@@ -405,13 +409,13 @@ def test_cancel_interrupts_stalled_tls_handshake():
     peer.start()
     cfg = config(f"https://127.0.0.1:{listener.getsockname()[1]}/v1", timeout_seconds=2.0)
     approved = prepare_preview(cfg, scope())
-    started = time.monotonic()
     try:
         with pytest.raises(RequestCancelled):
             request_suggestions(
                 cfg, scope(), approved, credential_resolver=resolver([]), cancel=cancelled.is_set
             )
-        assert cancelled.is_set() and time.monotonic() - started < 1.5
+        assert cancelled.is_set() and cancelled_at is not None
+        assert time.monotonic() - cancelled_at < 1.5
         _no_watchdog_left()
     finally:
         release.set()
