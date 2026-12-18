@@ -83,7 +83,7 @@ def run_export(
         for item in plan.items:
             _print_item(item)
         typer.echo(_summary(plan.items, False))
-        if not plan.candidates and not plan.conflicts:
+        if not plan.has_selection:
             typer.echo("没有人工确认的代表项，无可导出内容")
         if plan.items and any(item.status in _ATTENTION for item in plan.items):
             raise typer.Exit(1)

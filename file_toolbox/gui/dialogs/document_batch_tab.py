@@ -2135,7 +2135,7 @@ class DocumentBatchTab(QWidget):
             QMessageBox.warning(self, "预览已失效", "输入或决定已变更，请重新预览后再执行。")
             return
         plan = self._plan[1]
-        if not plan.candidates and not plan.conflicts:
+        if not plan.has_selection:
             QMessageBox.information(
                 self, "无可导出项", "没有人工确认的代表项；请先确认分组与代表。"
             )

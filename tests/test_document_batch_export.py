@@ -790,9 +790,24 @@ def test_category_invalid_is_unprocessed(tmp_path: Path) -> None:
     assert by[long_name].status == "unprocessed" and by[long_name].reason_code == "category_invalid"
     assert by[long_name].target is None and not plan.candidates
     result = execute_export(plan, roots)
+    assert result.failed and _entries(result)[long_name]["reason_code"] == "category_invalid"
     assert result.count("unprocessed") == 1 and not any(
         (tmp_path / "out" / PUBLISH_DIR).rglob("*.txt")
     )
+
+
+@pytest.mark.parametrize("subdir", [PUBLISH_DIR, f"{REPORTS_DIR}/nested"])
+def test_reject_batch_inside_existing_output(batch: SimpleNamespace, subdir: str) -> None:
+    decisions = _decide(batch.report, {"独立.txt"})
+    plan = plan_export(batch.roots, batch.report, decisions, batch.config, batch.out)
+    nested = batch.out / subdir
+    early = plan_export(batch.roots, batch.report, decisions, batch.config, nested)
+    assert not execute_export(plan, batch.roots).failed
+    with pytest.raises(ValueError, match="已有批次"):
+        execute_export(early, batch.roots)
+    with pytest.raises(ValueError, match="已有批次"):
+        check_export_location(batch.roots, nested)
+    assert not (nested / PUBLISH_DIR).exists()
 
 
 def test_category_and_report_name_validation() -> None:
