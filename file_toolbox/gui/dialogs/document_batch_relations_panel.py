@@ -408,7 +408,8 @@ class RelationsCoordinator(QObject):
         tab = self._tab
         if tab._task.busy or self._dialog is None:
             return False
-        tab._task.track(worker, "分析候选关系 A → B", cancel_action=self._dialog.cancel_analysis)
+        worker.cancellation_requested.connect(self._dialog.mark_cancelling)
+        tab._task.track(worker, "分析候选关系 A → B")
         worker.finished.connect(tab._on_worker_finished)
         tab._sync_actions()
         return True
