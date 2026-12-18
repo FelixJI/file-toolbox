@@ -190,7 +190,7 @@ class RelationsCoordinator(QObject):
                 parent=tab,
             )
             self._dialog = dialog
-            dialog.set_tracker(self._tracked)  # 线程先登记再 start；宿主忙则不启动
+            dialog.set_tracker(self._tracked, self._cancel_tracked)
             dialog.action_decided.connect(self._decided)
             dialog.jump_requested.connect(self._jump)
             dialog.swap_requested.connect(self._swap)
@@ -399,12 +399,16 @@ class RelationsCoordinator(QObject):
         self.input_changed()
 
     # ------------------------------------------------------------------ 生命周期
+    def _cancel_tracked(self, worker: RelationWorker) -> bool:
+        task = self._tab._task
+        return task.worker is worker and task.cancel()
+
     def _tracked(self, worker: RelationWorker) -> bool:
         """对话框线程 start 之前登记到既有 TaskLifecycle；宿主正忙则拒绝，对话框不会启动它。"""
         tab = self._tab
-        if tab._task.busy:
+        if tab._task.busy or self._dialog is None:
             return False
-        tab._task.track(worker, "分析候选关系 A → B", cancel_action=worker.cancel)
+        tab._task.track(worker, "分析候选关系 A → B", cancel_action=self._dialog.cancel_analysis)
         worker.finished.connect(tab._on_worker_finished)
         tab._sync_actions()
         return True

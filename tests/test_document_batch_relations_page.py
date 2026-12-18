@@ -236,6 +236,41 @@ def test_host_close_and_rescan_close_dialog(app, scanned):
     assert group_of(tab._decisions, _source(tab, "独立.txt")) is not None  # 决定不受影响
 
 
+@pytest.mark.parametrize("from_center", [True, False])
+def test_cancel_relation_once_across_dialog_and_center(app, scanned, from_center):
+    tab = scanned
+    dialog = _open(app, tab, "合同_V1.txt", "合同_V2.txt")
+    snapshots = []
+    tab._task.observe_session("document_batch", snapshots.append)
+
+    class Worker(QObject):
+        finished = Signal()
+        token = dialog._token
+        calls = 0
+
+        def cancel(self):
+            self.calls += 1
+
+    worker = Worker()
+    assert tab._relations._tracked(worker)
+    dialog._worker = worker
+    worker.finished.connect(dialog._on_finished)
+    sequence = snapshots[-1].sequence
+    if from_center:
+        tab._task.cancel_from_session(sequence)
+    else:
+        dialog.cancel_analysis()
+    pending = snapshots[-1]
+    cancel_enabled = dialog.btn_cancel.isEnabled()
+    tab._task.cancel_from_session(sequence)
+    dialog.cancel_analysis()
+    dialog.analysis_cancelled.emit(worker)
+    worker.finished.emit()
+    assert pending.status == "取消中" and not pending.can_cancel
+    assert worker.calls == 1 and not cancel_enabled
+    assert snapshots[-1].finished and snapshots[-1].outcome is TaskOutcome.CANCELLED
+
+
 def test_ai_worker_is_tracked_and_its_finished_does_not_trigger_send(app, scanned, monkeypatch):
     tab = scanned
     dialog = _open(app, tab, "合同_V1.txt", "合同_V2.txt")
