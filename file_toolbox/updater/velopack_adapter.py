@@ -18,10 +18,10 @@ from file_toolbox.updater.models import (
     UpdateCheckResult,
     UpdateCheckStatus,
 )
-from file_toolbox.updater.transport import forward_proxy_environment
+from file_toolbox.updater.transport import DEFAULT_FEED, forward_proxy_environment
 
 _logger = logging.getLogger(__name__)
-_DEFAULT_FEED = "https://github.com/FelixJI/file-toolbox/releases/latest/download/"
+
 
 # 竞速检查中首个成功结果为 LATEST 时,再为其余候选保留的有限确认窗口:
 # 防止陈旧镜像抢先返回"已是最新"掩盖直连/其他镜像上的真实新版;窗口有界,
@@ -97,13 +97,16 @@ class VelopackUpdateCoordinator:
     def __init__(
         self,
         *,
-        feed_candidates: Iterable[str] = (_DEFAULT_FEED,),
+        feed_candidates: Iterable[str] = (DEFAULT_FEED,),
         manager_factory: ManagerFactory = _default_manager_factory,
         forward_proxy: str = "",
+        download_mirror: str = "",
     ) -> None:
         self._feed_candidates = tuple(feed_candidates)
         self._manager_factory = manager_factory
         self._forward_proxy = forward_proxy
+        self._download_mirror = download_mirror
+        self._selected_source = ""
         self._selected_manager: _Manager | None = None
         self._selected_update: object | None = None
 
@@ -125,6 +128,7 @@ class VelopackUpdateCoordinator:
                 UpdateCheckStatus.LATEST, current_version=current_version, source=source
             )
         info = cast("_UpdateInfo", update)
+        self._selected_source = source
         self._selected_manager = manager
         self._selected_update = update
         _logger.info(
@@ -145,7 +149,7 @@ class VelopackUpdateCoordinator:
     def _all_failed() -> UpdateCheckResult:
         return UpdateCheckResult(
             UpdateCheckStatus.FAILED,
-            message="无法连接更新源，请检查网络或代理设置",
+            message="无法连接更新源，请检查网络连接",
         )
 
     @staticmethod
@@ -228,6 +232,35 @@ class VelopackUpdateCoordinator:
             return self._accept(manager, update, source)
         return self._all_failed()
 
+    def _download(
+        self,
+        manager: _Manager,
+        update: object,
+        progress: Callable[[int], None],
+        request: UpdateRequest,
+    ) -> _Manager:
+        # 始终复用已确认的 SDK UpdateInfo（包括包校验信息），不从备用源重新选版本。
+        # 默认仅加速包下载；用户已有镜像配置时优先沿用检查胜出的源。
+        mirror = self._download_mirror
+        if not mirror and (
+            self._selected_source == DEFAULT_FEED or DEFAULT_FEED not in self._feed_candidates
+        ):
+            manager.download_updates(update, progress)
+            return manager
+        try:
+            first = self._manager_factory(mirror) if mirror else manager
+            first.download_updates(update, progress)
+            return first
+        except UpdateCancelled:
+            raise
+        except Exception:
+            request.check_cancelled()
+            _logger.warning("更新镜像下载失败，回退到 GitHub", exc_info=True)
+        direct = manager if mirror else self._manager_factory(DEFAULT_FEED)
+        request.check_cancelled()
+        direct.download_updates(update, progress)
+        return direct
+
     def download_and_apply(
         self,
         progress: Callable[[int], None] | None = None,
@@ -261,7 +294,7 @@ class VelopackUpdateCoordinator:
         try:
             request.check_cancelled()
             with forward_proxy_environment(self._forward_proxy):
-                manager.download_updates(update, report_progress)
+                manager = self._download(manager, update, report_progress, request)
                 request.begin_apply()
                 # 进入提交阶段后消费候选,禁止无新检查的重复 apply。
                 self._selected_manager = None
@@ -281,12 +314,22 @@ def create_update_coordinator() -> VelopackUpdateCoordinator:
     """创建 GUI 使用的生产 Coordinator。"""
 
     from file_toolbox.common import settings
-    from file_toolbox.updater.proxy import get_enabled_proxies
+    from file_toolbox.updater.proxy import DEFAULT_PROXIES, get_enabled_proxies
     from file_toolbox.updater.transport import build_feed_candidates
 
     feeds = build_feed_candidates(get_enabled_proxies())
     forward_proxy = str(settings.get("forward_proxy", "") or "").strip()
+    # 空列表代表显式直连。只在没有历史网络偏好时启用默认下载加速。
+    mirror = ""
+    if (
+        feeds == (DEFAULT_FEED,)
+        and not forward_proxy
+        and settings.get("gh_proxies") is None
+        and settings.get("gh_proxy") is None
+    ):
+        mirror = build_feed_candidates(DEFAULT_PROXIES)[0]
     return VelopackUpdateCoordinator(
         feed_candidates=feeds,
+        download_mirror=mirror,
         forward_proxy=forward_proxy,
     )

@@ -89,7 +89,8 @@ class TaskCenter(QWidget):
         actions.addWidget(self.btn_cancel)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setContentsMargins(16, 12, 16, 16)
+        layout.setSpacing(12)
         layout.addWidget(self._empty)
         layout.addWidget(self.tasks, 1)
         layout.addWidget(self.progress)

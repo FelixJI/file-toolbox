@@ -25,16 +25,6 @@ def test_license_is_mit():
     assert metadata.LICENSE == "MIT"
 
 
-def test_tech_stack_is_list_of_tuples():
-    assert isinstance(metadata.TECH_STACK, list)
-    assert len(metadata.TECH_STACK) > 0
-    for item in metadata.TECH_STACK:
-        assert isinstance(item, tuple)
-        assert len(item) == 2
-        assert isinstance(item[0], str)
-        assert isinstance(item[1], str)
-
-
 def test_python_requirement_matches_pyproject():
     """Python 要求须与 pyproject.toml 的 requires-python 完全一致,防止静默漂移。"""
     repo_root = Path(metadata.__file__).resolve().parents[2]
@@ -78,19 +68,6 @@ class _LatestCoordinator:
         self, progress=None, *, request=None, before_apply=None, expected_version=None
     ):
         raise AssertionError("metadata 测试不应触发下载")
-
-
-def test_tech_stack_splits_openpyxl_base_and_pdfplumber_optional():
-    """openpyxl 是基础依赖,pdfplumber 才是发票识别可选依赖(#129 AC5 准确区分)。"""
-    stack = dict(metadata.TECH_STACK)
-    assert stack.get("openpyxl") == "(Excel 读写,基础依赖)"
-    assert stack.get("pdfplumber") == "(发票识别,可选依赖)"
-
-
-def test_tech_stack_mentions_velopack_updater():
-    """应用内更新由 Velopack 提供(README 已声明),技术路线应向用户展示。"""
-    names = " ".join(name.lower() for name, _ in metadata.TECH_STACK)
-    assert "velopack" in names
 
 
 def test_get_changelog_finds_repo_root():

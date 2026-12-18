@@ -28,7 +28,7 @@ from file_toolbox.gui.home_preferences import HomePreferences
 from file_toolbox.gui.tool_navigation import tool_icon
 
 _GAP = 12
-_MARGIN = 20
+_MARGIN = 16
 _CARD_WIDTH = 250  # 用来选择列数，不固定卡片宽高；文本可以换行。
 _APP_LABELS = {"word": "Word", "excel": "Excel", "ppt": "PowerPoint"}
 _ENGINE_LABELS = {"office": "Microsoft Office", "wps": "WPS"}
@@ -90,18 +90,17 @@ class _ToolCard(QFrame):
         self._pressed = False
         self.details = _label(spec.description or spec.capability)
         dependencies = _declared_dependencies(spec)
-        status = f"{dependencies}（未检测）" if dependencies else "无 Office 或 Pandoc 依赖"
-        self.requirements = _label(f"未检测 · {dependencies}" if dependencies else status)
-        self.requirements.setAccessibleName(status)
-        self.requirements.setObjectName("cardRequirements")
-        for label in (self.details, self.requirements):
-            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setToolTip(dependencies)
+        self.details.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.details.setContentsMargins(6, 0, 6, 4)
 
         self.open_button = _OpenButton(spec.label)
         self.open_button.setObjectName("openTool")
         self.open_button.setIcon(tool_icon(spec.icon_name, self.palette()))
         self.open_button.setIconSize(QSize(16, 16))
-        self.open_button.setAccessibleDescription(f"{self.details.text()} {status}")
+        self.open_button.setAccessibleDescription(
+            " ".join(filter(None, (self.details.text(), dependencies)))
+        )
         self.open_button.clicked.connect(lambda: open_tool(spec.tool_id))
         self.open_button.installEventFilter(self)
         self.star: QToolButton | None = None
@@ -119,12 +118,11 @@ class _ToolCard(QFrame):
             self.set_favorite(False)
             heading.addWidget(self.star)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 10)
-        layout.setSpacing(6)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(4)
         layout.addLayout(heading)
         layout.addWidget(self.details)
         layout.addStretch(1)
-        layout.addWidget(self.requirements)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -310,7 +308,6 @@ class HomePage(QWidget):
             QFrame#toolCard[openFocused="true"], QFrame#toolCard[openFocused="true"]:hover {
                 border-color: palette(highlight);
             }
-            QLabel#cardRequirements { background: palette(alternate-base); padding: 4px; }
             QLineEdit#toolSearch, QPushButton#openTool, QToolButton#favoriteTool {
                 background: palette(base); border: 2px solid palette(midlight); border-radius: 6px;
             }
