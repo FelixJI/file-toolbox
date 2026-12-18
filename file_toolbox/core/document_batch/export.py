@@ -211,6 +211,11 @@ class ExportPlan:
         return sum(item.status in statuses for item in self.items)
 
     @property
+    def has_selection(self) -> bool:
+        """已选但目标无效的材料仍须写入审核报告。"""
+        return any(item.selected for item in self.items)
+
+    @property
     def candidates(self) -> tuple[ExportItem, ...]:
         """进入执行的项：计划态为新增或同哈希且目标有效；冲突与未处理项不暂存。"""
         return tuple(
@@ -335,6 +340,13 @@ def check_export_location(roots: RootMap, export_dir: Path) -> Path:
             for reference in (root, physical_root)
         ):
             raise ValueError("导出目录与来源根交叉；请选择同步范围之外的独立目录")
+    # 既检查输入路径也检查解析后的路径，防止经目录别名写入已有批次。
+    for candidate in {export_dir, physical_export}:
+        for directory in (candidate, *candidate.parents):
+            if os.path.normcase(directory.name) not in (PUBLISH_DIR, REPORTS_DIR):
+                continue
+            if os.path.lexists(lock_path_for(directory.parent / _EXPORT_LOCK_SIDECAR)):
+                raise ValueError("导出目录位于已有批次的发布或报告目录内，请选择独立目录")
     for path in (export_dir, export_dir / PUBLISH_DIR, export_dir / REPORTS_DIR):
         if os.path.lexists(path):
             _verify_real_dir(path)
@@ -1509,7 +1521,7 @@ def execute_export(
     check_cancel(cancel_check)
     config = plan.config
     candidates = plan.candidates
-    if not candidates and not plan.conflicts:
+    if not plan.has_selection:
         if progress is not None:
             progress(1, 1, "没有可导出的代表项")
         return ExportResult(plan.items, None, False, False, (), config)
