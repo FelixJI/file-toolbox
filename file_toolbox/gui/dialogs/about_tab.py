@@ -1,8 +1,6 @@
-"""关于 Tab:应用名/版本/能力简介、仓库与许可证、运行信息、更新面板与快捷方式。
+"""关于 Tab:应用名/版本、仓库与许可证、运行信息、更新面板与快捷方式。
 
-更新检查、下载与代理设置集中在内嵌更新面板(update_tab.UpdateTab 作为普通
-QWidget 面板使用);本页整体包进滚动区,窗口缩小后上下滚动查看。技术路线与
-完整更新日志为次要长内容,默认折叠,需要时展开。
+更新面板内嵌在滚动区，更新日志默认折叠。
 """
 
 import platform
@@ -45,35 +43,28 @@ class AboutTab(QWidget):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         content = QWidget()
         root = QVBoxLayout(content)
+        root.setContentsMargins(16, 12, 16, 16)
+        root.setSpacing(12)
         scroll.setWidget(content)
         outer.addWidget(scroll)
         self._scroll: QScrollArea = scroll
 
         # --- 标题区 ---
         title = QLabel(metadata.APP_NAME)
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         f = title.font()
-        f.setPointSize(20)
+        f.setPointSize(14)
         f.setBold(True)
         title.setFont(f)
         root.addWidget(title)
-
-        version_lbl = QLabel(f"版本 {metadata.runtime_version()}")
-        version_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        root.addWidget(version_lbl)
-
-        desc_lbl = QLabel(metadata.APP_DESCRIPTION)
-        desc_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        desc_lbl.setWordWrap(True)
-        root.addWidget(desc_lbl)
 
         # --- 基本信息组 ---
         info_box = QGroupBox("基本信息")
         info_layout = QVBoxLayout(info_box)
 
         repo_row = QHBoxLayout()
-        repo_row.addWidget(QLabel("开源地址:"))
-        repo_link = QLabel(f'<a href="{metadata.REPO_URL}">{metadata.REPO_URL}</a>')
+        repo_row.addWidget(QLabel("开源地址："))
+        repo_link = QLabel(f'<a href="{metadata.REPO_URL}">FelixJI/file-toolbox</a>')
+        repo_link.setToolTip(metadata.REPO_URL)
         repo_link.setOpenExternalLinks(True)
         repo_link.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         repo_row.addWidget(repo_link, stretch=1)
@@ -82,19 +73,17 @@ class AboutTab(QWidget):
         repo_row.addWidget(btn_copy)
         info_layout.addLayout(repo_row)
 
-        info_layout.addWidget(QLabel(f"许可证: {metadata.LICENSE}"))
-        info_layout.addWidget(QLabel(f"Python 要求: {metadata.PYTHON_REQUIREMENT}"))
-        info_layout.addWidget(QLabel(f"运行环境: {platform.platform()}"))
+        info_layout.addWidget(QLabel(f"许可证：{metadata.LICENSE}"))
+        info_layout.addWidget(QLabel(f"Python 要求：{metadata.PYTHON_REQUIREMENT}"))
+        info_layout.addWidget(QLabel(f"运行环境：{platform.platform()}"))
 
-        log_row = QHBoxLayout()
-        log_row.addWidget(QLabel(f"日志目录: {get_log_dir()}"), stretch=1)
         btn_logs = QPushButton("打开日志目录")
+        btn_logs.setToolTip(str(get_log_dir()))
         btn_logs.clicked.connect(self._open_log_directory)
-        log_row.addWidget(btn_logs)
-        info_layout.addLayout(log_row)
+        info_layout.addWidget(btn_logs, alignment=Qt.AlignmentFlag.AlignLeft)
         root.addWidget(info_box)
 
-        # --- 软件更新组:内嵌完整更新面板(检查/下载/取消 + 高级代理设置) ---
+        # --- 软件更新组:内嵌完整更新面板(检查/下载/取消) ---
         update_box = QGroupBox("软件更新")
         update_layout = QVBoxLayout(update_box)
         panel_layout = self.update_panel.layout()
@@ -104,25 +93,8 @@ class AboutTab(QWidget):
         update_layout.addWidget(self.update_panel)
         root.addWidget(update_box)
 
-        # --- 技术路线组(次要长内容,默认折叠) ---
-        # checkable QGroupBox 未勾选时只禁用不隐藏子控件;用内容容器 +
-        # toggled→setVisible 实现真正的折叠/展开。
-        tech_box = QGroupBox("技术路线(点击展开)")
-        tech_box.setCheckable(True)
-        tech_box.setChecked(False)
-        tech_layout = QVBoxLayout(tech_box)
-        tech_body = QWidget()
-        tech_body_layout = QVBoxLayout(tech_body)
-        tech_body_layout.setContentsMargins(0, 0, 0, 0)
-        for name, note in metadata.TECH_STACK:
-            tech_body_layout.addWidget(QLabel(f"{name}    {note}"))
-        tech_layout.addWidget(tech_body)
-        tech_box.toggled.connect(tech_body.setVisible)
-        tech_body.hide()
-        root.addWidget(tech_box)
-
         # --- 更新日志组(次要长内容,默认折叠) ---
-        log_box = QGroupBox("更新日志(点击展开)")
+        log_box = QGroupBox("更新日志")
         log_box.setCheckable(True)
         log_box.setChecked(False)
         log_layout = QVBoxLayout(log_box)
@@ -137,14 +109,14 @@ class AboutTab(QWidget):
         log_layout.addWidget(log_body)
         log_box.toggled.connect(log_body.setVisible)
         log_body.hide()
-        root.addWidget(log_box, stretch=1)
+        root.addWidget(log_box)
 
         # --- 快捷方式操作区 ---
         sc_box = QGroupBox("快捷方式")
         sc_layout = QVBoxLayout(sc_box)
 
         desk_row = QHBoxLayout()
-        desk_row.addWidget(QLabel("桌面:"))
+        desk_row.addWidget(QLabel("桌面："))
         btn_desk_add = QPushButton("添加到桌面")
         btn_desk_add.clicked.connect(self._add_desktop)
         btn_desk_rm = QPushButton("从桌面移除")
@@ -155,7 +127,7 @@ class AboutTab(QWidget):
         sc_layout.addLayout(desk_row)
 
         start_row = QHBoxLayout()
-        start_row.addWidget(QLabel("开始菜单:"))
+        start_row.addWidget(QLabel("开始菜单："))
         btn_start_add = QPushButton("添加到开始菜单")
         btn_start_add.clicked.connect(self._add_start_menu)
         btn_start_rm = QPushButton("从开始菜单移除")
@@ -168,6 +140,7 @@ class AboutTab(QWidget):
         self._status_lbl = QLabel("")
         sc_layout.addWidget(self._status_lbl)
         root.addWidget(sc_box)
+        root.addStretch(1)
 
     # --- 快捷方式操作 ---
     def _copy_repo_url(self) -> None:

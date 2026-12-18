@@ -166,7 +166,7 @@ class MainWindow(QMainWindow):
         # --- 自更新:状态栏 banner + 后台 worker(仅便携 exe 形态启用检查) ---
         self._update_banner = UpdateBanner()
         self.statusBar().addPermanentWidget(self._update_banner)
-        # 每轮检查经工厂重读代理设置:保存代理后下一轮检查即生效,无需重启窗口。
+        # 每轮检查经工厂读取更新源配置。
         # ContextVar 不随线程继承:工厂在 worker 线程执行,须用主线程捕获的
         # 数据根 policy 重新进入上下文,否则会落到 cwd 的 CLI 数据根。
         # 注入 coordinator(测试)时工厂复用注入实例,保持测试缝隙不变。
@@ -232,6 +232,24 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._navigation)
 
         workspace = QWidget()
+        workspace.setStyleSheet("""
+            QGroupBox {
+                background: palette(base); border: 2px solid palette(midlight);
+                border-radius: 8px; margin-top: 0.6em; padding: 0.8em 4px 4px;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin; subcontrol-position: top left;
+                left: 10px; padding: 0 4px;
+            }
+            QPushButton {
+                background: palette(button); color: palette(button-text);
+                border: 1px solid palette(mid); border-radius: 6px; padding: 5px 9px;
+            }
+            QPushButton:enabled:hover, QPushButton:focus { border-color: palette(highlight); }
+            QPushButton:pressed, QPushButton:checked {
+                background: palette(highlight); color: palette(highlighted-text);
+            }
+        """)
         body = QVBoxLayout(workspace)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
@@ -242,7 +260,7 @@ class MainWindow(QMainWindow):
             "QFrame#workspaceHeader { border-bottom: 1px solid palette(midlight); }"
         )
         header_row = QHBoxLayout(header)
-        header_row.setContentsMargins(14, 8, 12, 8)
+        header_row.setContentsMargins(16, 10, 16, 10)
         titles = QVBoxLayout()
         titles.setSpacing(2)
         self._page_title = QLabel("工作区")

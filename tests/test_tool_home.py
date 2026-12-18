@@ -350,15 +350,14 @@ def test_card_body_opens_but_star_only_toggles_favorite(workspace, app):
     app.processEvents()
     _assert_home(win)
     assert visits == [] and card.star.isChecked()
-    for label in (card.details, card.requirements):
-        pos = label.mapTo(win, label.rect().center())
-        # 用窗口实际命中的控件验证事件路由（透明的标签本身不吃事件）。
-        target = win.childAt(pos)
-        assert target is card
-        QTest.mouseClick(target, Qt.MouseButton.LeftButton, pos=target.mapFrom(win, pos))
-        assert win._current_tool_id == "rename"
-        win._navigation._home.click()
-        app.processEvents()
+    pos = card.details.mapTo(win, card.details.rect().center())
+    # 用窗口实际命中的控件验证事件路由（透明的标签本身不吃事件）。
+    target = win.childAt(pos)
+    assert target is card
+    QTest.mouseClick(target, Qt.MouseButton.LeftButton, pos=target.mapFrom(win, pos))
+    assert win._current_tool_id == "rename"
+    win._navigation._home.click()
+    app.processEvents()
     assert visits == ["rename"]
 
 
@@ -380,16 +379,14 @@ def test_home_search_uses_metadata_only(workspace, monkeypatch):
     for spec in TOOL_SPECS:
         card = cards[spec.tool_id]
         assert card.details.text() == spec.description and not card.open_button.icon().isNull()
-    pdf = cards["pdf"].requirements.accessibleName()
-    assert all(text in pdf for text in ("Windows", "Office", "WPS", "Word", "PowerPoint", "未检测"))
-    assert "未检测" in cards["pdf"].requirements.text()
-    replace_req = cards["replace"].requirements.accessibleName()
+    pdf = cards["pdf"].toolTip()
+    assert all(text in pdf for text in ("Windows", "Office", "WPS", "Word", "PowerPoint"))
+    assert pdf in cards["pdf"].open_button.accessibleDescription()
+    replace_req = cards["replace"].toolTip()
     assert "Microsoft Office" in replace_req and "WPS" not in replace_req
-    assert cards["markdown_convert"].requirements.accessibleName() == "转 Word 需 Pandoc（未检测）"
-    assert cards["invoice"].requirements.accessibleName() == (
-        "PDF 发票解析需 pdfplumber（invoice 扩展）（未检测）"
-    )
-    assert cards["rename"].requirements.text() == "无 Office 或 Pandoc 依赖"
+    assert cards["markdown_convert"].toolTip() == "转 Word 需 Pandoc"
+    assert cards["invoice"].toolTip() == ("PDF 发票解析需 pdfplumber（invoice 扩展）")
+    assert not cards["rename"].toolTip()
     for query in ("办公", "Excel", "pdf", "Pandoc", "更新", ""):
         home.search.setText(query)
     assert visits == unexpected == [] and win._stack.count() == 1
@@ -409,8 +406,8 @@ def test_cards_reflow_wrap_and_are_keyboard_reachable(workspace, app, size, colu
     area = home.scroll_area
     assert area.horizontalScrollBar().maximum() == 0
     for item in catalog.cards.values():
-        for label in (item.details, item.requirements):
-            assert label.wordWrap() and label.height() >= label.heightForWidth(label.width())
+        label = item.details
+        assert label.wordWrap() and label.height() >= label.heightForWidth(label.width())
         button = item.open_button
         assert button.width() >= button.sizeHint().width(), item.open_button.text()
     assert area.verticalScrollBar().value() == 0 and home.search.hasFocus()

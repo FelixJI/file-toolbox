@@ -36,22 +36,6 @@ def runtime_version() -> str:
     return VERSION
 
 
-# (组件名, 说明)元组列表 —— UI 控制格式化,数据不绑死呈现方式
-# 说明只写用途,不写版本(版本随依赖漂移,易过期;版本要求见"基本信息"区)
-TECH_STACK: list[tuple[str, str]] = [
-    ("Python", "(主语言)"),
-    ("PySide6", "(GUI 框架)"),
-    ("typer", "(CLI 框架)"),
-    ("pypdf + pypdfium2", "(PDF 处理)"),
-    ("Pillow", "(图片处理)"),
-    ("openpyxl", "(Excel 读写,基础依赖)"),
-    ("Pandoc + markdown-it-py", "(Markdown 转 Word/Excel)"),
-    ("pdfplumber", "(发票识别,可选依赖)"),
-    ("pywin32", "(Windows COM 自动化,仅 Windows)"),
-    ("velopack", "(应用内自动更新)"),
-]
-
-
 def _repo_root_changelog_path() -> Path:
     """开发环境下 CHANGELOG.md 的路径(包目录上两级 = 仓库根)。"""
     # metadata.py 在 file_toolbox/common/,上两级到仓库根

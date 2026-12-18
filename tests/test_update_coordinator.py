@@ -114,7 +114,7 @@ def test_all_feed_candidates_failing_is_observable_without_sdk_exception_leak() 
     result = coordinator.check()
 
     assert result.status is UpdateCheckStatus.FAILED
-    assert result.message == "无法连接更新源，请检查网络或代理设置"
+    assert result.message == "无法连接更新源，请检查网络连接"
 
 
 # ---------------------------------------------------------------------------
@@ -443,3 +443,65 @@ def test_create_update_coordinator_wires_proxies_and_forward_proxy(monkeypatch) 
     assert captured_feeds == [("https://mirror.example", "")]
     assert coordinator._forward_proxy == "http://proxy.local:8080"
     assert coordinator._feed_candidates[-1].startswith("https://github.com/")
+
+
+def test_default_acceleration_uses_original_release(monkeypatch):
+    from file_toolbox.updater.transport import DEFAULT_FEED
+    from file_toolbox.updater.velopack_adapter import create_update_coordinator
+
+    monkeypatch.setattr("file_toolbox.common.settings.get", lambda key, default=None: default)
+    coordinator = create_update_coordinator()
+    direct = FakeManager(update=FakeUpdateInfo())
+    mirror = FakeManager(update=VersionedUpdateInfo("9.9.9"))
+    coordinator._manager_factory = lambda source: direct if source == DEFAULT_FEED else mirror
+    assert coordinator.check().source == DEFAULT_FEED
+    assert coordinator.download_and_apply().status is UpdateApplyStatus.APPLY_STARTED
+    assert mirror.downloaded is mirror.applied is direct.update
+    assert direct.downloaded is None
+
+
+def test_explicit_direct_skips_default_mirror(monkeypatch):
+    from file_toolbox.updater.transport import DEFAULT_FEED
+    from file_toolbox.updater.velopack_adapter import create_update_coordinator
+
+    monkeypatch.setattr(
+        "file_toolbox.common.settings.get",
+        lambda key, default=None: [] if key == "gh_proxies" else default,
+    )
+    coordinator = create_update_coordinator()
+    calls = []
+
+    def factory(source):
+        calls.append(source)
+        return FakeManager(update=FakeUpdateInfo())
+
+    coordinator._manager_factory = factory
+    coordinator.check()
+    assert coordinator.download_and_apply().status is UpdateApplyStatus.APPLY_STARTED
+    assert calls == [DEFAULT_FEED]
+
+
+def test_failed_custom_mirror_falls_back_without_rechecking():
+    from file_toolbox.updater.transport import DEFAULT_FEED
+
+    mirror = CancellingManager(FakeUpdateInfo(), RuntimeError("timeout"))
+    direct = FakeManager(error=RuntimeError("must not recheck"))
+    coordinator = VelopackUpdateCoordinator(
+        feed_candidates=("mirror", DEFAULT_FEED),
+        manager_factory=lambda source: direct if source == DEFAULT_FEED else mirror,
+    )
+    assert coordinator.check().source == "mirror"
+    assert coordinator.download_and_apply().status is UpdateApplyStatus.APPLY_STARTED
+    assert direct.downloaded is direct.applied is mirror.update
+
+
+def test_cancelled_mirror_never_falls_back():
+    direct = FakeManager(update=FakeUpdateInfo())
+    mirror = CancellingManager(FakeUpdateInfo())
+    coordinator = VelopackUpdateCoordinator(
+        download_mirror="mirror",
+        manager_factory=lambda source: mirror if source == "mirror" else direct,
+    )
+    coordinator.check()
+    assert coordinator.download_and_apply().status is UpdateApplyStatus.CANCELLED
+    assert direct.downloaded is direct.applied is None

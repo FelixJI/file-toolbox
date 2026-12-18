@@ -114,18 +114,18 @@ def test_about_tab_opens_log_directory(app, monkeypatch, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 更新面板内嵌:检查/下载/代理控件随 UpdateTab 面板出现在关于页
+# 更新面板内嵌:检查/下载控件随 UpdateTab 面板出现在关于页
 # ---------------------------------------------------------------------------
 
 
 def test_about_tab_hosts_update_panel(app):
-    """关于页内嵌完整更新面板:检查/下载/取消按钮与代理输入随面板出现。"""
+    """关于页内嵌完整更新面板:检查/下载/取消按钮随面板出现。"""
     from PySide6.QtWidgets import QLineEdit
 
     tab = AboutTab()
     buttons = [b.text() for b in tab.findChildren(QPushButton)]
     assert "检查更新" in buttons and "下载并更新" in buttons and "取消" in buttons
-    assert tab.findChild(QLineEdit) is not None  # 代理设置输入随面板内嵌
+    assert tab.findChild(QLineEdit) is None
 
 
 def test_about_tab_content_is_scrollable(app):
@@ -149,7 +149,7 @@ def test_about_tab_ensure_update_visible_scrolls_into_view(app):
     tab.resize(640, 420)
     tab.show()
     boxes = {b.title(): b for b in tab.findChildren(QGroupBox)}
-    boxes["更新日志(点击展开)"].setChecked(True)  # 展开后页面下方内容高于视口
+    boxes["更新日志"].setChecked(True)  # 展开后页面下方内容高于视口
     app.processEvents()
     scroll = tab._scroll
     bar = scroll.verticalScrollBar()
@@ -165,18 +165,17 @@ def test_about_tab_ensure_update_visible_scrolls_into_view(app):
     assert 0 <= top_after <= scroll.viewport().height()
 
 
-def test_about_tab_tech_and_changelog_collapsed_by_default(app):
-    """技术路线与完整更新日志为次要长内容,默认真折叠(内容隐藏)。"""
+def test_about_tab_changelog_collapsed_by_default(app):
+    """移除技术路线，保留可折叠更新日志。"""
     from PySide6.QtWidgets import QGroupBox, QWidget
 
     tab = AboutTab()
     tab.show()
     app.processEvents()
     boxes = {b.title(): b for b in tab.findChildren(QGroupBox)}
-    tech = boxes[next(t for t in boxes if t.startswith("技术路线"))]
+    assert not any(t.startswith("技术路线") for t in boxes)
     changelog = boxes[next(t for t in boxes if t.startswith("更新日志"))]
-    assert tech.isChecked() is False and changelog.isChecked() is False
-    assert [c for c in tech.findChildren(QWidget) if c.isVisible()] == []
+    assert changelog.isChecked() is False
     assert [c for c in changelog.findChildren(QWidget) if c.isVisible()] == []
     # 展开恢复可见
     changelog.setChecked(True)

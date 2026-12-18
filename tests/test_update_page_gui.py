@@ -1,6 +1,6 @@
 """更新面板(UpdateTab,内嵌关于页)行为与跨入口集成测试(#129)。
 
-覆盖:面板状态展示(检查/新版/失败/不支持/下载/应用/取消)、代理设置、
+覆盖:面板状态展示(检查/新版/失败/不支持/下载/应用/取消)、
 横幅导航仅定位不下载(AC1)、懒构造回放(AC3)、下载期间业务页锁定而
 更新面板可操作(AC4)。
 """
@@ -190,132 +190,12 @@ def test_finish_without_pending_collapses_action(app):
 
 
 # ---------------------------------------------------------------------------
-# 代理设置(自关于页迁移,语义不变;默认折叠)
-# ---------------------------------------------------------------------------
-
-
-def test_proxy_group_collapsed_by_default(app):
-    """折叠是真隐藏而非仅禁用:checkable QGroupBox 未勾选时内容仍会显示。"""
-    from PySide6.QtWidgets import QWidget
-
+def test_update_sources_are_automatic(app):
     tab = UpdateTab()
-    tab.show()
-    app.processEvents()
-    visible = [c for c in tab._proxy_box.findChildren(QWidget) if c.isVisible()]
-    assert visible == []
-    tab._proxy_box.setChecked(True)
-    app.processEvents()
-    assert [c for c in tab._proxy_box.findChildren(QWidget) if c.isVisible()] != []
+    assert tab.findChild(QListWidget) is None
+    assert tab.findChild(QLineEdit) is None
 
 
-def _expand_proxy(tab: UpdateTab) -> None:
-    """折叠组内的控件在展开前是禁用的;测试先按用户路径展开。"""
-    tab._proxy_box.setChecked(True)
-
-
-def test_proxy_edit_exists(app):
-    assert isinstance(UpdateTab()._proxy_edit, QLineEdit)
-
-
-def test_proxy_list_has_defaults(app):
-    from file_toolbox.updater.proxy import DEFAULT_PROXIES
-
-    tab = UpdateTab()
-    _expand_proxy(tab)
-    lst = tab.findChild(QListWidget)
-    assert lst is not None
-    texts = [lst.item(i).text() for i in range(lst.count())]
-    for proxy in DEFAULT_PROXIES:
-        assert any(proxy in t for t in texts), f"默认代理 {proxy} 未出现在列表"
-
-
-def test_proxy_select_all_and_none(app):
-    from PySide6.QtCore import Qt
-
-    tab = UpdateTab()
-    _expand_proxy(tab)
-    lst = tab.findChild(QListWidget)
-    tab.btn_proxy_select_none.click()
-    for i in range(lst.count()):
-        assert lst.item(i).checkState() == Qt.CheckState.Unchecked
-    tab.btn_proxy_select_all.click()
-    for i in range(lst.count()):
-        assert lst.item(i).checkState() == Qt.CheckState.Checked
-
-
-def test_proxy_add_custom_and_duplicate(app):
-    from PySide6.QtCore import Qt
-
-    tab = UpdateTab()
-    _expand_proxy(tab)
-    custom = "https://my-proxy.example"
-    tab._proxy_edit.setText(custom)
-    tab.btn_proxy_add.click()
-    lst = tab.findChild(QListWidget)
-    urls = [lst.item(i).data(Qt.ItemDataRole.UserRole) for i in range(lst.count())]
-    assert urls.count(custom) == 1
-    assert tab._proxy_edit.text() == ""
-    # 重复添加 → 不重复,仅勾选
-    tab._proxy_edit.setText(custom)
-    tab.btn_proxy_add.click()
-    urls = [lst.item(i).data(Qt.ItemDataRole.UserRole) for i in range(lst.count())]
-    assert urls.count(custom) == 1
-
-
-def test_proxy_save_writes_checked_and_forward(app, monkeypatch, tmp_path):
-    from PySide6.QtCore import Qt
-
-    monkeypatch.chdir(tmp_path)
-    from file_toolbox.common import settings
-
-    tab = UpdateTab()
-    _expand_proxy(tab)
-    tab.btn_proxy_select_none.click()
-    lst = tab.findChild(QListWidget)
-    first_url = lst.item(0).data(Qt.ItemDataRole.UserRole)
-    lst.item(0).setCheckState(Qt.CheckState.Checked)
-    tab._forward_proxy_edit.setText("http://127.0.0.1:8899")
-    tab.btn_proxy_save.click()
-    assert settings.get("gh_proxies") == [first_url]
-    assert settings.get("forward_proxy") == "http://127.0.0.1:8899"
-
-
-def test_proxy_save_none_means_direct(app, monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
-    from file_toolbox.common import settings
-
-    tab = UpdateTab()
-    _expand_proxy(tab)
-    tab.btn_proxy_select_none.click()
-    tab.btn_proxy_save.click()
-    assert settings.get("gh_proxies") == []
-
-
-def test_proxy_remove_custom_keeps_defaults(app):
-    tab = UpdateTab()
-    _expand_proxy(tab)
-    custom = "https://removable.example"
-    tab._proxy_edit.setText(custom)
-    tab.btn_proxy_add.click()
-    lst = tab.findChild(QListWidget)
-    custom_row = next(
-        i for i in range(lst.count()) if lst.item(i).data(Qt.ItemDataRole.UserRole) == custom
-    )
-    lst.setCurrentRow(custom_row)
-    tab.btn_proxy_remove.click()
-    urls = [lst.item(i).data(Qt.ItemDataRole.UserRole) for i in range(lst.count())]
-    assert urls.count(custom) == 0
-    # 默认项不可移除:选中第一个默认项移除 → 仅取消勾选,数量不变
-    count_before = lst.count()
-    lst.setCurrentRow(0)
-    first_url = lst.item(0).data(Qt.ItemDataRole.UserRole)
-    tab.btn_proxy_remove.click()
-    urls = [lst.item(i).data(Qt.ItemDataRole.UserRole) for i in range(lst.count())]
-    assert first_url in urls
-    assert lst.count() == count_before
-
-
-# ---------------------------------------------------------------------------
 # 主窗口集成:入口收敛 / 回放 / 业务保护
 # ---------------------------------------------------------------------------
 
@@ -373,7 +253,7 @@ def test_banner_click_scrolls_update_panel_into_view(app, monkeypatch, tmp_path)
     about = win._about_tab
     assert about is not None
     boxes = {b.title(): b for b in about.findChildren(QGroupBox)}
-    boxes["更新日志(点击展开)"].setChecked(True)  # 展开后页面下方内容高于视口
+    boxes["更新日志"].setChecked(True)  # 展开后页面下方内容高于视口
     app.processEvents()
     scroll = about._scroll
     bar = scroll.verticalScrollBar()
