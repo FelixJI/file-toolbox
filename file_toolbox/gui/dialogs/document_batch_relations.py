@@ -88,6 +88,7 @@ class RelationAction:
 class RelationWorker(QThread):
     """后台执行一次关系分析；信号携带启动时的 token，协作取消沿用 #191 的 cancel 回调。"""
 
+    cancellation_requested = Signal(int)
     finished_ok = Signal(int, object)  # token, RelationResult
     failed = Signal(int, str, str)  # token, code, message
 
@@ -113,6 +114,7 @@ class RelationWorker(QThread):
 
     def cancel(self) -> None:
         self._cancel.set()
+        self.cancellation_requested.emit(self.token)
 
     def _cancel_check(self) -> bool:
         self.cancellation_observed = self._cancel.is_set()
@@ -219,6 +221,7 @@ class RelationDialog(QDialog):
         self._closing = False
         self._host_busy = False  # 主页面正忙（按需比较/导出等）：对话框不得启动分析、交换或应用动作
         self._input_guard: Callable[[], str | None] | None = None  # A、B 文件状态快照复核
+        self._cancel_tracked: Callable[[RelationWorker], bool] | None = None
         self._tracker: Callable[[RelationWorker], bool] | None = None  # 宿主登记线程（先于 start）
         self._local: tuple[LocalChange, ...] = ()
         self._build_ui()
@@ -258,9 +261,14 @@ class RelationDialog(QDialog):
         """绑定当前展示这一对的文件状态快照复核：发送前、返回后与采纳前都会调用（只 lstat）。"""
         self._input_guard = guard
 
-    def set_tracker(self, tracker: Callable[[RelationWorker], bool] | None) -> None:
+    def set_tracker(
+        self,
+        tracker: Callable[[RelationWorker], bool] | None,
+        cancel: Callable[[RelationWorker], bool] | None = None,
+    ) -> None:
         """宿主登记线程：返回 False 表示宿主正忙，对话框不启动该线程。"""
         self._tracker = tracker
+        self._cancel_tracked = cancel
 
     def set_extra_facts(self, facts: Iterable[str]) -> None:
         """确定性事实（文件名提示、人工组状态）：随下一次比较一起进入本地事实与请求。"""
@@ -427,13 +435,25 @@ class RelationDialog(QDialog):
         self._set_status("正在交换 A/B：主页面将按 B → A 重新比较。")
         self.swap_requested.emit()
 
+    def _request_cancel(self, worker: RelationWorker) -> None:
+        if self._cancel_tracked is not None:
+            self._cancel_tracked(worker)
+        else:
+            worker.cancel()
+            self.mark_cancelling(worker.token)
+
+    def mark_cancelling(self, token: int) -> None:
+        # 宿主的页面、任务中心和退出路径都可直接取消同一线程。
+        if self._worker is None or token != self._token:
+            return
+        self._token += 1
+        self._set_status("正在取消分析；原分组与文件选择不变。")
+        self._sync_actions()
+
     def cancel_analysis(self) -> None:
         self._clear_pending()
         if self._worker is not None:
-            self._token += 1  # 迟到的结果一律丢弃；取消本身在线程退出时按取消口径上报
-            self._worker.cancel()
-            self._set_status("正在取消分析；原分组与文件选择不变。")
-            self._sync_actions()
+            self._request_cancel(self._worker)
 
     def reject_suggestion(self) -> None:
         """拒绝模型建议：只清模型解释，不改任何分组或选择。"""
@@ -782,7 +802,9 @@ class RelationDialog(QDialog):
             self.btn_start.setText(f"确认发送（{size} 字符）")
         else:
             self.btn_start.setText("分析中…" if self._worker is not None else "开始分析")
-        self.btn_cancel.setEnabled(self._worker is not None or pending)
+        self.btn_cancel.setEnabled(
+            pending or (self._worker is not None and self._worker.token == self._token)
+        )
         self.btn_reject.setEnabled(self._result is not None or self._worker is not None)
         result = self._result
         self.btn_adopt.setEnabled(
@@ -801,7 +823,20 @@ class RelationDialog(QDialog):
             return False
         return True
 
+    def _discarded_after_cancel(self, token: int) -> bool:
+        # 只读分析可能在取消前已返回，信号仍在队列里。仅丢弃本次分析的结果。
+        worker = self._worker
+        return (
+            worker is not None
+            and self.sender() is worker
+            and token == worker.token
+            and token != self._token
+        )
+
     def _on_result(self, token: int, result: object) -> None:
+        if self._discarded_after_cancel(token):
+            self._on_failed(token, "cancelled", "已取消分析")
+            return
         if not self._current(token):
             return
         if not isinstance(result, RelationResult) or result.request.key != self._input_key:
@@ -815,7 +850,7 @@ class RelationDialog(QDialog):
         self.analyzed.emit(result)
 
     def _on_failed(self, token: int, code: str, message: str) -> None:
-        if code == "cancelled":
+        if code == "cancelled" or self._discarded_after_cancel(token):
             # 取消口径（对话框取消或任务中心取消）：带线程身份上报，宿主只认当前登记的线程。
             worker = self.sender()
             self.analysis_cancelled.emit(worker)
@@ -853,8 +888,7 @@ class RelationDialog(QDialog):
         worker = self._worker
         if worker is None:
             return True
-        self._token += 1
-        worker.cancel()
+        self._request_cancel(worker)
         if not worker.wait(5_000):
             self._set_status("后台线程尚未结束，仍在取消；请稍候再关闭。")
             self._sync_actions()
@@ -869,7 +903,7 @@ class RelationDialog(QDialog):
     def _on_app_quit(self) -> None:
         worker = self._worker
         if worker is not None:
-            worker.cancel()
+            self._request_cancel(worker)
             worker.wait(5_000)
 
     # ------------------------------------------------------------- 用户动作

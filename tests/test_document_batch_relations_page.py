@@ -236,12 +236,67 @@ def test_host_close_and_rescan_close_dialog(app, scanned):
     assert group_of(tab._decisions, _source(tab, "独立.txt")) is not None  # 决定不受影响
 
 
+@pytest.mark.parametrize("source", ["center", "dialog", "page", "close"])
+def test_cancel_relation_once_across_views(app, scanned, monkeypatch, source):
+    from threading import Event
+
+    from test_document_batch_relations_gui import config, launch
+
+    from file_toolbox.gui.dialogs import document_batch_relations as relations
+
+    tab = scanned
+    monkeypatch.setattr(tab, "_service", config)
+    dialog = _open(app, tab, "合同_V1.txt", "合同_V2.txt")
+    snapshots = []
+    tab._task.observe_session("document_batch", snapshots.append)
+    release = Event()
+    calls = []
+    cancel = relations.RelationWorker.cancel
+
+    def record(worker):
+        calls.append(worker)
+        cancel(worker)
+
+    def delayed(worker):
+        if release.wait(5):
+            # 请求已经返回，结果信号晚于 UI 取消。不得采纳或误报成功。
+            worker.finished_ok.emit(worker.token, object())
+
+    monkeypatch.setattr(relations.RelationWorker, "cancel", record)
+    monkeypatch.setattr(relations.RelationWorker, "run", delayed)
+    assert launch(dialog)
+    worker = dialog.worker
+    sequence = snapshots[-1].sequence
+    try:
+        if source == "center":
+            tab._task.cancel_from_session(sequence)
+        elif source == "page":
+            tab.btn_cancel.click()
+        elif source == "close":
+            tab._task.begin_owner_close(lambda: None)
+        else:
+            dialog.btn_cancel.click()
+        pending = snapshots[-1]
+        cancel_enabled = dialog.btn_cancel.isEnabled()
+        tab._task.cancel_from_session(sequence)
+        dialog.cancel_analysis()
+    finally:
+        release.set()
+        assert worker.wait(5000)
+        app.processEvents()
+    assert pending.status == "取消中" and not pending.can_cancel
+    assert calls == [worker] and not cancel_enabled
+    assert dialog.worker is None and dialog.model_result is None
+    assert snapshots[-1].finished and snapshots[-1].outcome is TaskOutcome.CANCELLED
+
+
 def test_ai_worker_is_tracked_and_its_finished_does_not_trigger_send(app, scanned, monkeypatch):
     tab = scanned
     dialog = _open(app, tab, "合同_V1.txt", "合同_V2.txt")
 
     class Worker(QObject):  # 真实信号：页面槽以 self.sender() 收尾，与生产路径一致
         finished = Signal()
+        cancellation_requested = Signal(int)
         cancelled = False
 
         def cancel(self):
