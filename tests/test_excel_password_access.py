@@ -205,6 +205,43 @@ def test_real_recommended_readonly_workbook_respects_requested_access(
     os.environ.get("FILE_TOOLBOX_REAL_EXCEL") != "1",
     reason="需要显式启用本机 Microsoft Excel 真机验证",
 )
+@pytest.mark.parametrize(
+    ("number", "find", "replacement", "expected", "count"),
+    [(2024, "2024", "2025", 2025, 1), (2020, "0", "1", 2121, 2)],
+)
+def test_real_excel_replaces_numeric_constant_alongside_formula(
+    tmp_path, monkeypatch, number, find, replacement, expected, count
+):
+    from openpyxl import Workbook, load_workbook
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "数字与公式.xlsx"
+    book = Workbook()
+    book.active["A1"] = number
+    book.active["B1"] = "=1+1"
+    book.save(path)
+    book.close()
+    rules = [{"type": "simple_replace", "params": {"find": find, "replace": replacement}}]
+    service = ContentReplaceService()
+    try:
+        preview = service.preview_replace([path], rules)[path]
+        result = service.execute_replace([path], rules, keep_backup=False)
+    finally:
+        service.close(strict=True)
+    assert preview["match_count"] == count
+    assert result == (1, count, [])
+    saved = load_workbook(path)
+    try:
+        assert saved.active["A1"].value == expected
+        assert saved.active["B1"].value == "=1+1"
+    finally:
+        saved.close()
+
+
+@pytest.mark.skipif(
+    os.environ.get("FILE_TOOLBOX_REAL_EXCEL") != "1",
+    reason="需要显式启用本机 Microsoft Excel 真机验证",
+)
 @pytest.mark.parametrize("regex", [False, True])
 def test_real_replace_preserves_displayed_text_formula(tmp_path, monkeypatch, regex):
     from openpyxl import Workbook, load_workbook

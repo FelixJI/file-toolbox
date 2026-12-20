@@ -5,6 +5,7 @@ Task142 后构造函数无参(不再注入 PID 回调),直接构造不触发任�
 Office 依赖。
 """
 
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -497,6 +498,21 @@ def test_excel_edits_only_matching_text_constants_in_mixed_ranges(kind):
     assert count == 1
     sheet.Cells.Replace.assert_not_called()
     assert area.Cells.call_count == 2  # 未命中的单元格无需跨进程取对象。
+
+
+@pytest.mark.parametrize("value", [2024.0, Decimal("2024.0000")])
+def test_excel_simple_replace_targets_numeric_constant_but_skips_numeric_formula(value):
+    number = Mock(HasFormula=False)
+    formula = Mock(HasFormula=True)
+    area = Mock(HasFormula=None, Value=((value, 2024.0, 42.0),))
+    area.Cells.side_effect = lambda row, col: (number, formula)[col - 1]
+    sheet = SimpleNamespace(UsedRange=area, Cells=Mock(), PageSetup=SimpleNamespace())
+    operation = {"type": SIMPLE, "params": {"find": "2024", "replace": "2025"}}
+    count = _excel()._execute_operation(SimpleNamespace(Worksheets=[sheet]), operation)
+    assert count == 1
+    number.Replace.assert_called_once()
+    formula.Replace.assert_not_called()
+    sheet.Cells.Replace.assert_not_called()
 
 
 def _workbook(monkeypatch, sheet):

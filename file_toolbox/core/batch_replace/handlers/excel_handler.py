@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Callable, Iterator, Mapping
+from decimal import Decimal
 from functools import partial
 from os import stat_result
 from pathlib import Path
@@ -94,6 +95,16 @@ def _value_rows(values: object) -> Iterator[tuple[object, ...]]:
         yield row if isinstance(row, tuple) else (row,)
 
 
+def _cell_text(value: object) -> str:
+    """COM 会给整数附加 .0，货币值也可能补零，这些零不参与查找。"""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    if isinstance(value, Decimal):
+        text = format(value, "f")
+        return text.rstrip("0").rstrip(".") if "." in text else text
+    return str(value)
+
+
 def _workbook_cells(workbook: Any) -> list[str]:
     """只把单元格值带出读取阶段，在工作簿关闭前释放工作表和区域引用。"""
     parts: list[str] = []
@@ -103,7 +114,7 @@ def _workbook_cells(workbook: Any) -> list[str]:
             if used_range is None:
                 continue
             for row in _value_rows(used_range.Value):
-                parts.extend(str(value) for value in row if value is not None)
+                parts.extend(_cell_text(value) for value in row if value is not None)
     finally:
         # 读取异常的 traceback 也可能在调用方关闭工作簿后继续存活。
         workbook = sheet = used_range = None
@@ -233,7 +244,7 @@ class ExcelHandler(LoggableMixin):
         check_timeout: Callable[[], None] | None = None,
         pending_headers: HeaderChanges | None = None,
     ) -> int:
-        """无公式表的简单替换使用 Excel 原生查找。其他情况只写命中的文本常量。"""
+        """简单替换支持数字常量。混合区域逐格确认，避免改写公式。"""
         params = operation.get("params", {})
         literal = operation.get("type") == ReplaceOperationType.SIMPLE_REPLACE.value
         target: str = params.get("find" if literal else "pattern", "")
@@ -248,6 +259,19 @@ class ExcelHandler(LoggableMixin):
         )
         # Excel 只对 What 使用 ~ 转义，Python 简单替换则必须按字面量写回反斜杠。
         what = target.replace("~", "~~").replace("*", "~*").replace("?", "~?") if literal else ""
+
+        def replace_literal(cells: Any) -> bool:
+            return bool(
+                cells.Replace(
+                    What=what,
+                    Replacement=replacement,
+                    LookAt=2,
+                    SearchOrder=1,
+                    MatchCase=sensitive,
+                    SearchFormat=False,
+                    ReplaceFormat=False,
+                )
+            )
 
         def edit(value: str) -> str:
             return (
@@ -270,17 +294,8 @@ class ExcelHandler(LoggableMixin):
                             check_timeout()
                         for value in row:
                             if value is not None:
-                                count += sum(1 for _ in pattern.finditer(str(value)))
-                    replaced = sheet.Cells.Replace(
-                        What=what,
-                        Replacement=replacement,
-                        LookAt=2,
-                        SearchOrder=1,
-                        MatchCase=sensitive,
-                        SearchFormat=False,
-                        ReplaceFormat=False,
-                    )
-                    if replaced:
+                                count += sum(1 for _ in pattern.finditer(_cell_text(value)))
+                    if replace_literal(sheet.Cells):
                         total += count
                 else:
                     # 一次读取值，避免每个单元格多次跨进程访问。公式结果不能写回成常量。
@@ -288,15 +303,22 @@ class ExcelHandler(LoggableMixin):
                         if check_timeout:
                             check_timeout()
                         for column, value in enumerate(row, 1):
-                            if not isinstance(value, str):
+                            numeric = literal and type(value) in (int, float, Decimal)
+                            if not isinstance(value, str) and not numeric:
                                 continue
+                            text = _cell_text(value)
                             new, count = pattern.subn(
-                                (lambda _: replacement) if literal else replacement, value
+                                (lambda _: replacement) if literal else replacement, text
                             )
-                            if not count or new == value:
+                            if not count or new == text:
                                 continue
                             cell = area.Cells(row_index, column)
                             if cell.HasFormula is not False:
+                                continue
+                            # 沿用无公式表的原生替换，保留 Excel 对数字类型的处理。
+                            if numeric and not replacement.startswith("="):
+                                if replace_literal(cell):
+                                    total += count
                                 continue
                             cell.Value = "'" + new if new.startswith("=") else new
                             total += count
