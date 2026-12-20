@@ -16,6 +16,7 @@ Office引擎管理器
 """
 
 import contextlib
+import re
 import sys
 import threading
 from collections.abc import Callable
@@ -72,6 +73,36 @@ _APP_CONFIG: dict[str, _AppSpec] = {
         "PowerPoint",
     ),
 }
+
+
+def _pdf_device_for_wsd(active: str) -> str | None:
+    """默认 WSD 队列可能令 Excel 导出等待设备响应。只读取已登记的本地 PDF 端口。"""
+    import winreg
+
+    current = r"Software\Microsoft\Windows NT\CurrentVersion"
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, current + r"\Windows") as key:
+        device, _ = winreg.QueryValueEx(key, "Device")
+    if not isinstance(device, str):
+        return None
+    name, separator, alias_port = device.rpartition(",winspool,")
+    if not separator or not name or "\\" in name or not alias_port:
+        return None
+    # Excel 用本地化连接词显示端口，例如「在」或「on」。只替换能确认的默认设备。
+    if not active.startswith(name) or not active.endswith(alias_port):
+        return None
+    joiner = active[len(name) : -len(alias_port)]
+    if not joiner.startswith(" ") or not joiner.endswith(" "):
+        return None
+    printers = r"SYSTEM\CurrentControlSet\Control\Print\Printers"
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, printers + "\\" + name) as key:
+        port, _ = winreg.QueryValueEx(key, "Port")
+    if not isinstance(port, str) or not port.upper().startswith("WSD-"):
+        return None
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, current + r"\Devices") as key:
+        alias, _ = winreg.QueryValueEx(key, "Microsoft Print to PDF")
+    if isinstance(alias, str) and (match := re.fullmatch(r"winspool,(Ne[0-9]+:)", alias)):
+        return f"Microsoft Print to PDF{joiner}{match[1]}"
+    return None
 
 
 def _engine_suite_for_prog_id(prog_id: str) -> str | None:
@@ -672,6 +703,39 @@ class EngineManager(LoggableMixin):
     def init_word(self, engine: str = ENGINE_AUTO) -> Any:
         """初始化Word应用，支持引擎切换"""
         return self._init_office_app("word", engine)
+
+    def prepare_excel_pdf(self) -> None:
+        """在打开工作簿后选择本次导出的排版设备，借用的会话和系统设置不动。"""
+        app = self._excel_app
+        if (
+            app is None
+            or self._office_thread != threading.get_ident()
+            or self._current_excel_engine != "Excel.Application"
+            or not is_microsoft_application_prog_id(self._current_excel_engine)
+        ):
+            return
+        try:
+            active = app.ActivePrinter
+            if not isinstance(active, str) or active.startswith("Microsoft Print to PDF "):
+                return
+            device = _pdf_device_for_wsd(active)
+        except (ImportError, OSError):
+            self.logger.debug("未能读取本地 PDF 排版设备，沿用 Excel 默认设置", exc_info=True)
+            return
+        except Exception as error:
+            self.logger.warning("Excel 无法读取排版设备，沿用默认设置（%s）", error)
+            return
+        if device:
+            try:
+                app.ActivePrinter = device
+                selected = app.ActivePrinter
+            except Exception as error:
+                raise RuntimeError(
+                    f"无法从 WSD 打印机切换到 Microsoft Print to PDF，请检查本地打印设备（{error}）"
+                ) from error
+            if selected != device:
+                raise RuntimeError("WSD 打印机切换未生效，请检查 Microsoft Print to PDF")
+            self.logger.info("Excel 已从 WSD 打印机切换到本地 PDF 排版设备")
 
     def init_excel(self, engine: str = ENGINE_AUTO) -> Any:
         """初始化Excel应用，支持引擎切换"""

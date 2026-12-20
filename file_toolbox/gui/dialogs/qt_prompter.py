@@ -1,13 +1,11 @@
-"""基于 QInputDialog 的 Prompter 实现(供 rename/replace View 共用)。
-
-把 Prompter protocol 映射到 PySide6 的 QInputDialog;取消时抛 PromptCancelled。
-"""
+"""重命名和替换共用的 Qt 输入窗口。取消通过 PromptCancelled 传回控制器。"""
 
 from __future__ import annotations
 
-from PySide6.QtWidgets import QInputDialog, QWidget
+from PySide6.QtWidgets import QDialog, QInputDialog, QWidget
 
 from file_toolbox.gui.controllers.operation_params import PromptCancelled
+from file_toolbox.gui.dialogs.replacement_editor import ReplacementEditor
 
 
 class QInputDialogPrompter:
@@ -15,6 +13,23 @@ class QInputDialogPrompter:
 
     def __init__(self, parent: QWidget | None = None):
         self._parent = parent
+
+    def get_replacement(
+        self, *, regex: bool, find: str, replacement: str | None, case_sensitive: bool
+    ) -> tuple[str, str, bool]:
+        editor = ReplacementEditor(
+            self._parent,
+            regex=regex,
+            find=find,
+            replacement=replacement,
+            case_sensitive=case_sensitive,
+        )
+        try:
+            if editor.exec() != QDialog.DialogCode.Accepted:
+                raise PromptCancelled
+            return editor.values()
+        finally:
+            editor.deleteLater()
 
     def get_text(self, title: str, label: str, text: str = "") -> str:
         result, ok = QInputDialog.getText(self._parent, title, label, text=text)

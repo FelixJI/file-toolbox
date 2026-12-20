@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from file_toolbox.core.batch_replace import ReplaceOperationType
+from file_toolbox.gui.controllers.operation_params import describe_replacement
 
 
 class ReplaceController:
@@ -18,17 +18,11 @@ class ReplaceController:
     - format_history_line:历史记录 -> 一行展示文本(替代 replace_tab._show_history 内联)。
     """
 
-    def format_op_label(self, op: dict[str, Any]) -> str:
-        """单个操作 -> 操作列表展示文本。
-
-        与原 replace_tab._refresh_op_list 内联格式一致:
-        - SIMPLE_REPLACE: "替换: <find> -> <replace>"
-        - REGEX_REPLACE: "正则: /<pattern>/ -> <replace>"
-        """
-        p = op.get("params", {})
-        if op.get("type") == ReplaceOperationType.SIMPLE_REPLACE.value:
-            return f"替换: {p.get('find', '')!r} -> {p.get('replace', '')!r}"
-        return f"正则: /{p.get('pattern', '')}/ -> {p.get('replace', '')!r}"
+    def format_op_label(self, op: dict[str, object]) -> str:
+        params = op.get("params")
+        return describe_replacement(
+            params if isinstance(params, dict) else {}, regex=op.get("type") == "regex_replace"
+        )
 
     def format_history_line(self, record: dict[str, Any]) -> str:
         """历史记录 -> 一行展示文本(与 replace_tab._show_history 内联格式一致)。
@@ -37,9 +31,10 @@ class ReplaceController:
         """
         rid = record.get("id", "?")
         ts = str(record.get("timestamp", ""))[:19]
-        data = record.get("data", {})
-        files = data.get("files", [])
-        return f"#{rid} {ts}  {files[:1]}"
+        data = record.get("data")
+        files = data.get("files") if isinstance(data, dict) else None
+        first = str(files[0]) if isinstance(files, list) and files else "无文件"
+        return f"#{rid} {ts}  {first}"
 
 
 __all__ = ["ReplaceController"]

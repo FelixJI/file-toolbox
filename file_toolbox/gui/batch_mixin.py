@@ -1,11 +1,10 @@
 """批处理对话框混入类 - 提供文件选择、预览、进度显示等公共功能。"""
 
-import contextlib
 import logging
 from collections import deque
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, cast
+from typing import cast
 
 from PySide6.QtCore import QEvent, QObject, QThread, QTimer
 from PySide6.QtWidgets import (
@@ -18,37 +17,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from file_toolbox.common.file_utils import format_file_size, get_file_info
 from file_toolbox.gui.file_models import FileListModel, table_model
 from file_toolbox.gui.task_lifecycle import TaskLifecycle
 from file_toolbox.gui.workers.file_scan_worker import FileScanWorker, ScannedFile
-
-# 预览防抖 / worker 停止超时(毫秒)
-PREVIEW_DEBOUNCE_MS = 200
-WORKER_STOP_TIMEOUT_MS = 3000
-
-
-class SignalManager(QObject):
-    """集中管理信号槽连接,便于清理。"""
-
-    def __init__(self, parent: QObject | None = None) -> None:
-        super().__init__(parent)
-        self._connections: list[tuple[Any, Any, str]] = []
-
-    # NOTE: 故意不叫 connect() —— 那会与 QObject.connect 签名冲突(mypy [override]),
-    # 且本管理器的三参形态(带 description)与 Qt 单参 connect 语义不同。
-    def add_connection(self, signal: Any, slot: Callable[..., Any], description: str = "") -> None:
-        try:
-            signal.connect(slot)
-            self._connections.append((signal, slot, description))
-        except Exception:
-            pass
-
-    def disconnect_all(self) -> None:
-        for signal, slot, _ in self._connections:
-            with contextlib.suppress(RuntimeError):
-                signal.disconnect(slot)
-        self._connections.clear()
 
 
 class _PreviewTimer(QTimer):
@@ -61,6 +32,7 @@ class _PreviewTimer(QTimer):
         self._preview = preview
         self._deferred = False
         self.setSingleShot(True)
+        self.timeout.connect(self.dispatch)
         owner.installEventFilter(self)
 
     def dispatch(self) -> None:
@@ -120,7 +92,11 @@ class FileImportMixin:
         self._import_check_files = check_files
         self._import_metadata = metadata
         self._file_metadata: dict[Path, ScannedFile] = {}
-        self._import_errors: list[str] = []
+        self._reset_import_errors()
+
+    def _reset_import_errors(self) -> None:
+        self._import_error_count = 0
+        self._last_import_error = ""
 
     def _queue_import(
         self,
@@ -130,6 +106,7 @@ class FileImportMixin:
         recursive: bool = False,
         *,
         unchecked: bool = False,
+        expand_folders: bool = False,
     ) -> None:
         if self._task.closing:
             return
@@ -137,7 +114,7 @@ class FileImportMixin:
         if not self._import_pending and (
             not isinstance(active, FileScanWorker) or active.cancel_requested
         ):
-            self._import_errors.clear()
+            self._reset_import_errors()
         worker = FileScanWorker(
             self._import_generation,
             paths,
@@ -151,6 +128,7 @@ class FileImportMixin:
             cast(QWidget, self),
         )
         worker.deduplicate = not unchecked
+        worker.expand_folders = expand_folders
         self._import_pending.append(worker)
         self._resume_import()
 
@@ -185,14 +163,19 @@ class FileImportMixin:
         self._import_updated(batch)
 
     def _on_import_error(self, generation: int, message: str) -> None:
+        worker = self._task.worker
         if (
-            cast(QObject, self).sender() is not self._task.worker
+            not isinstance(worker, FileScanWorker)
+            or cast(QObject, self).sender() is not worker
             or generation != self._import_generation
             or self._task.closing
         ):
             return
-        self._import_errors.append(message)
-        logging.getLogger(type(self).__module__).warning("文件扫描失败: %s", message)
+        self._import_error_count += worker.error_count
+        self._last_import_error = message
+        logging.getLogger(type(self).__module__).warning(
+            "扫描发生 %d 项错误，最后一项为 %s", worker.error_count, message
+        )
         self._import_status(f"扫描失败: {message}")
 
     def _report_scan_result(self, sender: QObject | None, worker: FileScanWorker) -> None:
@@ -229,15 +212,20 @@ class FileImportMixin:
                 self._after_import()
                 self._after_import_queue_drained()
             self._import_changed = False
-            if self._import_errors:
-                self._import_status(
-                    f"已选择 {len(self._import_files)} 个文件，扫描错误 "
-                    f"{len(self._import_errors)} 项: {self._import_errors[-1]}"
-                )
+            if self._import_error_count:
+                self._import_status(self._import_summary())
+
+    def _import_summary(self) -> str:
+        result = f"已添加 {len(self._import_files)} 个文件"
+        if self._import_error_count:
+            result += (
+                f"，扫描错误 {self._import_error_count} 项，最后一项为 {self._last_import_error}"
+            )
+        return result
 
     def _invalidate_import(self) -> None:
         self._import_generation += 1
-        self._import_errors.clear()
+        self._reset_import_errors()
         self._discard_import_queue()
         self._import_changed = False
         self._task.cancel()
@@ -319,7 +307,7 @@ class BatchDialogMixin(FileImportMixin):
         else:
             self._selected_files = files
 
-    def _init_batch_dialog(self) -> None:
+    def _init_batch_dialog(self, *, resolved: bool = False) -> None:
         """初始化批处理对话框功能（在__init__中调用）"""
         # logger 兜底:实例属性而非 @property——property 与 Qt 元类在解释器退出期
         # GC 交互有堆损坏风险(见 pdf_tab 中放弃 LoggableMixin 的同类注释)。
@@ -329,30 +317,24 @@ class BatchDialogMixin(FileImportMixin):
         self._import_auto_preview = True
         if not hasattr(self, "_task"):
             self._task = TaskLifecycle(cast(QWidget, self))
-        self._init_import(self.selected_files, metadata=True)
+        self._init_import(self.selected_files, metadata=True, resolved=resolved)
         # 本 mixin 总是被混入 QDialog(本身是 QObject)。用 cast 如实表达
         # "运行期 self 即为 QWidget"这一契约,以满足 Qt API 的类型要求。
-        self._signal_manager = SignalManager(cast(QObject, self))
         self._preview_timer = _PreviewTimer(
             cast(QObject, self), self._task, self._do_refresh_preview
-        )
-        self._signal_manager.add_connection(
-            self._preview_timer.timeout, self._preview_timer.dispatch, "预览防抖定时器"
         )
 
     def _get_file_filter(self) -> str:
         """获取文件选择过滤器"""
         if self.SUPPORTED_FORMATS:
-            formats = " ".join(f"*{ext}" for ext in self.SUPPORTED_FORMATS)
+            formats = " ".join(f"*{ext}" for ext in sorted(self.SUPPORTED_FORMATS))
             return f"支持的文件 ({formats});;所有文件 (*.*)"
         return "所有文件 (*.*)"
 
     def _is_temp_file(self, file_path: Path) -> bool:
         """检查是否为临时文件（Word/Excel临时文件、.tmp文件等）"""
         name = file_path.name
-        if name.startswith("~$") or name.startswith("~"):
-            return True
-        return file_path.suffix.lower() == ".tmp"
+        return name.startswith("~") or file_path.suffix.lower() == ".tmp"
 
     def _is_file_supported(self, file_path: Path) -> bool:
         """检查文件是否支持"""
@@ -463,31 +445,19 @@ class BatchDialogMixin(FileImportMixin):
         """执行刷新预览（子类必须实现）"""
         pass
 
-    def _stop_worker(self, timeout_ms: int = WORKER_STOP_TIMEOUT_MS) -> None:
+    def _stop_worker(self, timeout_ms: int = 3000) -> None:
         """请求工作线程协作停止(cancel),不阻塞 GUI 线程、不强制终止。
 
         线程引用的清空与 deleteLater 只由真实 finished(TaskLifecycle.finish)消费:
         这里既不清引用,也不断开 worker 信号——清理期间线程可能仍在收尾(尤其持
         COM 的 worker),断开信号会让 finished 无法投递回页面,terminate/同步 wait
         则可能泄漏 Office 进程或冻结关闭。业务 worker 无事件循环,quit() 是 no-op,
-        不再调用。timeout_ms 仅保留兼容旧签名,不再等待。
+        不再调用。保留 timeout_ms 兼容已有调用，GUI 线程始终不阻塞等待。
         """
         worker = self.worker
         if worker is None or not worker.isRunning():
             return
         self._task.cancel()
-
-    def _set_ui_enabled(self, enabled: bool) -> None:
-        """设置UI启用状态（子类可覆盖）"""
-        pass
-
-    def _format_size(self, size: int) -> str:
-        """格式化文件大小"""
-        return format_file_size(size)
-
-    def _get_file_info(self, file_path: Path) -> dict[str, object]:
-        """获取文件信息"""
-        return get_file_info(file_path)
 
     def _update_status(self) -> None:
         """文件列表变更后的钩子(选择/清空文件后由 mixin 自动调用)。
@@ -503,5 +473,4 @@ class BatchDialogMixin(FileImportMixin):
         self._preview_timer.stop()
         self._discard_import_queue()
         self._stop_worker()
-        self._signal_manager.disconnect_all()
-        self.logger.debug(f"{self.__class__.__name__} 信号已清理")
+        self.logger.debug("%s 已停止预览并清空导入队列", type(self).__name__)

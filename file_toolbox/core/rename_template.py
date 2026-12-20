@@ -1,256 +1,199 @@
-"""重命名操作模板管理服务。持久化为 rename_templates.json,支持保存/加载常用操作组合。"""
+"""重命名模板的文件事务。读取独立快照，修改时在锁内重新读取最新记录。"""
 
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import NotRequired, TypedDict, TypeGuard
 
+from file_toolbox.common.atomic_json import write_json_atomic
 from file_toolbox.common.paths import get_data_dir
+from file_toolbox.common.store_lock import DEFAULT_TIMEOUT_SECONDS, file_transaction_lock
+
+
+class TemplateData(TypedDict):
+    operations: list[dict[str, object]]
+    description: NotRequired[str]
+    created_at: NotRequired[str]
+    updated_at: NotRequired[str]
+
+
+class NamedTemplate(TemplateData):
+    name: str
+
+
+def _valid_template(data: object) -> TypeGuard[TemplateData]:
+    """持久层只校验结构，操作类型与参数语义由重命名服务判断。"""
+    if not isinstance(data, dict):
+        return False
+    rules = data.get("operations")
+    return (
+        isinstance(rules, list)
+        and bool(rules)
+        and all(
+            isinstance(op, dict)
+            and isinstance(op.get("type"), str)
+            and isinstance(op.get("params", {}), dict)
+            for op in rules
+        )
+        and all(
+            isinstance(data.get(k, ""), str) for k in ("created_at", "updated_at", "description")
+        )
+    )
 
 
 class RenameTemplateService:
-    """重命名模板服务"""
-
-    def __init__(self, config_path: str | Path | None = None) -> None:
-        """
-        初始化模板服务
-
-        Args:
-            config_path: 配置文件路径(默认落到 DATA_DIR,与 history/backup 一致,
-                避免从不同工作目录启动时找不到模板)
-        """
-        if config_path is None:
-            config_path = get_data_dir() / "rename_templates.json"
-        self.config_path = Path(config_path)
-        self._templates: dict[str, dict[str, Any]] | None = None  # 延迟加载，使用时才读取
+    def __init__(
+        self,
+        config_path: str | Path | None = None,
+        *,
+        lock_timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    ) -> None:
+        self._lock_timeout = lock_timeout
+        self.config_path = (
+            Path(config_path)
+            if config_path is not None
+            else get_data_dir() / "rename_templates.json"
+        )
 
     @property
-    def templates(self) -> dict[str, dict[str, Any]]:
-        """延迟加载模板"""
-        if self._templates is None:
-            self._templates = self._load_templates()
-        return self._templates
-
-    @templates.setter
-    def templates(self, value: dict[str, dict[str, Any]]) -> None:
-        """设置模板"""
-        self._templates = value
-
-    def _load_templates(self) -> dict[str, dict[str, Any]]:
-        """加载模板配置"""
-        if not self.config_path.exists():
-            return {}
-
+    def templates(self) -> dict[str, TemplateData]:
+        """按需读取。只有文件不存在代表尚未保存过模板。"""
         try:
-            with open(self.config_path, encoding="utf-8") as f:
-                data: dict[str, dict[str, Any]] = json.load(f)
-                return data
-        except (OSError, json.JSONDecodeError):
+            data: object = json.loads(self.config_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
             return {}
+        except (OSError, ValueError) as exc:
+            raise OSError(f"无法读取模板文件 {self.config_path}（{exc}）") from exc
+        if not isinstance(data, dict) or not all(
+            name.strip() and _valid_template(entry) for name, entry in data.items()
+        ):
+            raise OSError(f"模板格式有误，请检查文件 {self.config_path}")
+        return data
 
-    def _save_templates(self) -> None:
-        """保存模板配置"""
+    def _save(self, templates: dict[str, TemplateData]) -> None:
         try:
-            with open(self.config_path, "w", encoding="utf-8") as f:
-                json.dump(self.templates, f, ensure_ascii=False, indent=2)
-        except OSError as e:  # pragma: no cover - 磁盘满/权限拒绝难以在测试中触发
-            raise Exception(f"保存模板失败: {e!s}") from e
+            write_json_atomic(self.config_path, templates, indent=2)
+        except (OSError, TypeError, ValueError) as exc:
+            raise OSError(f"保存模板失败，原文件未更改（{exc}）") from exc
+
+    def _put(
+        self,
+        name: str,
+        operations: list[dict[str, object]],
+        description: str,
+        *,
+        update: bool,
+        expected: TemplateData | None = None,
+    ) -> bool:
+        entry = TemplateData(operations=operations, description=description)
+        if not name.strip() or not _valid_template(entry):
+            return False
+        with file_transaction_lock(self.config_path, timeout=self._lock_timeout):
+            templates = self.templates
+            if (name in templates) != update:
+                return False
+            # 覆盖确认框打开时其他窗口仍可保存，比较用户当时看到的那份记录。
+            if expected is not None and templates.get(name) != expected:
+                return False
+            now = datetime.now().isoformat()
+            if update:
+                templates[name].update(entry)
+            else:
+                templates[name] = entry
+                entry["created_at"] = now
+            templates[name]["updated_at"] = now
+            self._save(templates)
+        return True
 
     def add_template(
-        self, name: str, operations: list[dict[str, Any]], description: str = ""
+        self, name: str, operations: list[dict[str, object]], description: str = ""
     ) -> bool:
-        """
-        添加模板
-
-        Args:
-            name: 模板名称
-            operations: 操作列表
-            description: 描述
-
-        Returns:
-            是否成功
-        """
-        if not name or not operations:
-            return False
-
-        if name in self.templates:
-            return False  # 模板已存在
-
-        self.templates[name] = {
-            "operations": operations,
-            "description": description,
-            "created_at": datetime.now().isoformat(),
-            "updated_at": datetime.now().isoformat(),
-        }
-
-        self._save_templates()
-        return True
+        return self._put(name, operations, description, update=False)
 
     def update_template(
-        self, name: str, operations: list[dict[str, Any]], description: str = ""
+        self,
+        name: str,
+        operations: list[dict[str, object]],
+        description: str = "",
+        *,
+        expected: TemplateData | None = None,
     ) -> bool:
-        """
-        更新模板
-
-        Args:
-            name: 模板名称
-            operations: 操作列表
-            description: 描述
-
-        Returns:
-            是否成功
-        """
-        if name not in self.templates:
-            return False
-
-        self.templates[name]["operations"] = operations
-        self.templates[name]["description"] = description
-        self.templates[name]["updated_at"] = datetime.now().isoformat()
-
-        self._save_templates()
-        return True
+        return self._put(name, operations, description, update=True, expected=expected)
 
     def delete_template(self, name: str) -> bool:
-        """
-        删除模板
-
-        Args:
-            name: 模板名称
-
-        Returns:
-            是否成功
-        """
-        if name not in self.templates:
-            return False
-
-        del self.templates[name]
-        self._save_templates()
+        with file_transaction_lock(self.config_path, timeout=self._lock_timeout):
+            templates = self.templates
+            if name not in templates:
+                return False
+            del templates[name]
+            self._save(templates)
         return True
 
-    def get_template(self, name: str) -> dict[str, Any] | None:
-        """
-        获取模板
-
-        Args:
-            name: 模板名称
-
-        Returns:
-            模板数据或None
-        """
+    def get_template(self, name: str) -> TemplateData | None:
         return self.templates.get(name)
 
-    def get_all_templates(self) -> list[dict[str, Any]]:
-        """
-        获取所有模板
-
-        Returns:
-            模板列表
-        """
-        result = []
-        for name, data in self.templates.items():
-            result.append(
-                {
-                    "name": name,
-                    "operations": data["operations"],
-                    "description": data.get("description", ""),
-                    "created_at": data.get("created_at", ""),
-                    "updated_at": data.get("updated_at", ""),
-                }
+    def get_all_templates(self) -> list[NamedTemplate]:
+        result = [
+            NamedTemplate(
+                name=name,
+                operations=data["operations"],
+                description=data.get("description", ""),
+                created_at=data.get("created_at", ""),
+                updated_at=data.get("updated_at", ""),
             )
-
-        # 按更新时间倒序排序
-        result.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
+            for name, data in self.templates.items()
+        ]
+        result.sort(key=lambda t: t.get("updated_at", ""), reverse=True)
         return result
 
     def template_exists(self, name: str) -> bool:
-        """检查模板是否存在"""
         return name in self.templates
 
     def rename_template(self, old_name: str, new_name: str) -> bool:
-        """
-        重命名模板
-
-        Args:
-            old_name: 原名称
-            new_name: 新名称
-
-        Returns:
-            是否成功
-        """
-        if old_name not in self.templates or new_name in self.templates:
-            return False
-
-        self.templates[new_name] = self.templates.pop(old_name)
-        self.templates[new_name]["updated_at"] = datetime.now().isoformat()
-
-        self._save_templates()
+        with file_transaction_lock(self.config_path, timeout=self._lock_timeout):
+            templates = self.templates
+            if not new_name.strip() or old_name not in templates or new_name in templates:
+                return False
+            templates[new_name] = templates.pop(old_name)
+            templates[new_name]["updated_at"] = datetime.now().isoformat()
+            self._save(templates)
         return True
 
     def clear_all(self) -> None:
-        """清空所有模板"""
-        self.templates = {}
-        self._save_templates()
+        with file_transaction_lock(self.config_path, timeout=self._lock_timeout):
+            if self.templates:
+                self._save({})
 
     def export_template(self, name: str, file_path: str) -> bool:
-        """
-        导出单个模板到文件
-
-        Args:
-            name: 模板名称
-            file_path: 导出文件路径
-
-        Returns:
-            是否成功
-        """
-        template = self.get_template(name)
-        if not template:
-            return False
-
         try:
-            export_data = {"template_name": name, "template_data": template}
-            with open(file_path, "w", encoding="utf-8") as f:
-                json.dump(export_data, f, ensure_ascii=False, indent=2)
+            template = self.get_template(name)
+            target = Path(file_path)
+            if not template or target.resolve() == self.config_path.resolve():
+                return False
+            write_json_atomic(target, {"template_name": name, "template_data": template}, indent=2)
             return True
         except OSError:
             return False
 
     def import_template(self, file_path: str) -> str | None:
-        """
-        从文件导入模板
-
-        Args:
-            file_path: 导入文件路径
-
-        Returns:
-            导入的模板名称或None
-        """
         try:
-            with open(file_path, encoding="utf-8") as f:
-                data: dict[str, Any] = json.load(f)
-
-            name: str | None = data.get("template_name")
-            template_data: dict[str, Any] | None = data.get("template_data")
-
-            if not name or not template_data:
+            data: object = json.loads(Path(file_path).read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
                 return None
-
-            # template_data 必须含 operations 列表:get_all_templates 会硬访问
-            # data["operations"]。导入文件若缺该子键(手写/旧版导出常见),导入会
-            # 成功但列表渲染抛 KeyError,UI 必崩。此处与"非法返回 None"语义一致。
-            if not isinstance(template_data.get("operations"), list):
+            original = data.get("template_name")
+            entry = data.get("template_data")
+            if not isinstance(original, str) or not original.strip() or not _valid_template(entry):
                 return None
-
-            # 如果模板已存在，添加后缀
-            original_name = name
-            counter = 1
-            while name in self.templates:
-                name = f"{original_name}_{counter}"
-                counter += 1
-
-            self.templates[name] = template_data
-            self.templates[name]["updated_at"] = datetime.now().isoformat()
-            self._save_templates()
-
+            with file_transaction_lock(self.config_path, timeout=self._lock_timeout):
+                templates = self.templates
+                name = original
+                counter = 1
+                while name in templates:
+                    name = f"{original}_{counter}"
+                    counter += 1
+                entry["updated_at"] = datetime.now().isoformat()
+                templates[name] = entry
+                self._save(templates)
             return name
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             return None

@@ -6,7 +6,7 @@
 """
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -41,6 +41,17 @@ class ParamRule:
 def _is_empty(value: object) -> bool:
     """空字符串/None 视为缺失。"""
     return value is None or (isinstance(value, str) and value.strip() == "")
+
+
+def regex_pattern_error(pattern: object, *, ignore_case: bool = False) -> str:
+    """编辑、预览和执行使用同一份模式校验。"""
+    if not isinstance(pattern, str):
+        return "正则表达式必须是文本"
+    try:
+        re.compile(pattern, re.IGNORECASE if ignore_case else 0)
+    except (re.error, OverflowError, RecursionError) as error:
+        return f"正则表达式错误（{error}）"
+    return ""
 
 
 def validate_params(
@@ -112,13 +123,28 @@ def validate_params(
     if rule.regex_key is not None:
         pattern = params.get(rule.regex_key, "")
         if pattern:
-            try:
-                re.compile(pattern)
-            except re.error as e:
-                return False, f"{label} {n}: 正则表达式错误 - {e!s}"
+            error = regex_pattern_error(pattern, ignore_case=bool(params.get("ignore_case")))
+            if error:
+                return False, f"{label} {n}: {error}"
 
     # 3. 业务自定义校验
     if rule.extra is not None:
         return rule.extra(operation, index)
 
     return True, ""
+
+
+def regex_replacement_error(operations: Sequence[Mapping[str, object]]) -> str:
+    """检查 Python 正则替换模板，包括没有命中时也会出错的分组引用。"""
+    for index, operation in enumerate(operations, 1):
+        if operation["type"] != "regex_replace":
+            continue
+        params = operation.get("params")
+        if not isinstance(params, dict):
+            return f"操作 {index} 的正则参数必须是对象"
+        try:
+            flags = re.IGNORECASE if params.get("ignore_case") else 0
+            re.compile(params["pattern"], flags).sub(params.get("replace", ""), "")
+        except (re.error, IndexError, OverflowError, RecursionError) as exc:
+            return f"操作 {index} 的正则替换无效，请检查分组引用和转义字符（{exc}）"
+    return ""

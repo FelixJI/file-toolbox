@@ -2,14 +2,22 @@
 
 import stat
 from copy import deepcopy
+from os import stat_result
 from pathlib import Path
-from typing import Any
 
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QWidget
 
 from file_toolbox.core.batch_rename import FileRenameService
+from file_toolbox.core.rename_execution import PlanState
 from file_toolbox.gui.workers.file_scan_worker import ScannedFile
+
+_PREVIEW_STATES = {
+    PlanState.READY: "可重命名",
+    PlanState.NOOP: "无变化",
+    PlanState.INVALID: "名称无效",
+    PlanState.CONFLICT: "重名冲突",
+}
 
 
 class RenamePreviewWorker(QThread):
@@ -20,7 +28,7 @@ class RenamePreviewWorker(QThread):
         self,
         svc: FileRenameService,
         files: list[Path],
-        operations: list[dict[str, Any]],
+        operations: list[dict[str, object]],
         metadata: dict[Path, ScannedFile],
         parent: QWidget,
     ) -> None:
@@ -49,21 +57,18 @@ class RenamePreviewWorker(QThread):
             for path, entry in plan.items():
                 if self._cancel_check():
                     return
-                cached = self.metadata.get(path)
-                if cached is None:
-                    try:
-                        info = path.stat()
-                        cached = (
-                            ScannedFile.from_stat(path, info)
-                            if stat.S_ISREG(info.st_mode)
-                            else ScannedFile(path, "未知", "未知")
-                        )
-                    except OSError as exc:
-                        cached = ScannedFile(path, "未知", "未知", str(exc))
+                info = entry.source_stat
+                if info is not None and stat.S_ISREG(info.st_mode):
+                    cached = ScannedFile.from_stat(path, info)
                     self.metadata[path] = cached
+                else:
+                    cached = self.metadata.get(path, ScannedFile(path, "未知", "未知"))
+                status = _PREVIEW_STATES[entry.state]
+                if entry.detail:
+                    status += f"（{entry.detail}）"
                 rows.append(
                     (
-                        [path.name, entry.target.name, cached.size, cached.modified, entry.message],
+                        [path.name, entry.target.name, cached.size, cached.modified, status],
                         None,
                     )
                 )
@@ -77,17 +82,27 @@ class RenameExecuteWorker(QThread):
     execute_ok = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, svc: FileRenameService, mapping: dict[Path, Path], parent: QWidget) -> None:
+    def __init__(
+        self,
+        svc: FileRenameService,
+        mapping: dict[Path, Path],
+        parent: QWidget,
+        *,
+        preview_stats: dict[Path, stat_result] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.svc = svc
         self.mapping = dict(mapping)
+        self._preview_stats = dict(preview_stats or {})
 
     def cancel(self) -> None:
         self.requestInterruption()
 
     def run(self) -> None:
         try:
-            result = self.svc.execute_rename_result(self.mapping, self.isInterruptionRequested)
+            result = self.svc.execute_rename_result(
+                self.mapping, self.isInterruptionRequested, preview_stats=self._preview_stats
+            )
             self.execute_ok.emit(result)
         except Exception as exc:
             self.failed.emit(str(exc))

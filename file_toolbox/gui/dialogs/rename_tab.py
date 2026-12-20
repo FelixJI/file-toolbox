@@ -1,14 +1,12 @@
 """重命名 Tab:批量重命名界面(文件选择 + 操作列表 + 预览/执行)。"""
 
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
-from typing import Any
 
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
-    QDialog,
     QInputDialog,
-    QListWidgetItem,
     QMessageBox,
     QWidget,
 )
@@ -17,53 +15,37 @@ from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.core.batch_rename import FileRenameService, OperationType
 from file_toolbox.core.rename_execution import PlanEntry, PlanState, RenameResult
 from file_toolbox.core.rename_template import RenameTemplateService
-from file_toolbox.gui.batch_mixin import BatchDialogMixin
-from file_toolbox.gui.controllers.operation_params import OperationParamCollector
-from file_toolbox.gui.controllers.qt_prompter import QInputDialogPrompter
 from file_toolbox.gui.controllers.rename_controller import RenameController
-from file_toolbox.gui.file_models import table_model
+from file_toolbox.gui.dialogs.operation_dialog import OperationDialog
 from file_toolbox.gui.generated.ui_rename_dialog import Ui_FileRenamerDialog
-from file_toolbox.gui.task_lifecycle import TaskLifecycle, cancellation_observed
-from file_toolbox.gui.workers.file_scan_worker import ScannedFile
+from file_toolbox.gui.task_lifecycle import cancellation_observed
 from file_toolbox.gui.workers.rename_worker import RenameExecuteWorker, RenamePreviewWorker
 
 
-class FileRenamerDialog(QDialog, BatchDialogMixin):
+class FileRenamerDialog(OperationDialog):
     """文件重命名对话框(作为 Tab 嵌入)。"""
 
-    SUPPORTED_FORMATS: set[str] = set()
+    ui: Ui_FileRenamerDialog
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._task = TaskLifecycle(self)
         self._init_batch_dialog()
         self.ui = Ui_FileRenamerDialog()
         self.ui.setupUi(self)
-        self.ui.list_files.setUniformItemSizes(True)
-        self.ui.list_files.setModel(self._file_model)
-        self._file_model.full_path = True
         self._preview_plan: dict[Path, PlanEntry] = {}
-        self._preview_snapshot: tuple[list[Path], list[dict[str, Any]]] | None = None
-        self._preview_pending = False
+        self._ready_count = 0
 
         self._controller = RenameController()
         # history_store 先于 svc 创建并注入:CLI 与 GUI 共用同一记录路径(记录下沉 service)
         self._history = JsonHistoryStore()
         self._svc = FileRenameService(history_store=self._history)
-        self._template_svc = RenameTemplateService()
-        self.operations: list[dict[str, Any]] = []
-
-        # 隐藏 Tab 场景下不需要的按钮
-        self.ui.btn_cancel.setVisible(False)
-
+        self._template_svc = RenameTemplateService(lock_timeout=0)
+        self._bind_editor(self._controller.format_op_label)
         self._connect_signals()
         self._update_status()
 
     # ---------- 信号连接 ----------
     def _connect_signals(self) -> None:
-        self.ui.btn_select_files.clicked.connect(lambda: self._select_files(self.ui.list_files))
-        self.ui.btn_select_folder.clicked.connect(lambda: self._select_folder(self.ui.list_files))
-        self.ui.btn_clear_files.clicked.connect(lambda: self._clear_files(self.ui.list_files))
         self.ui.btn_add_prefix.clicked.connect(
             lambda: self._add_operation(OperationType.ADD_PREFIX.value)
         )
@@ -85,65 +67,22 @@ class FileRenamerDialog(QDialog, BatchDialogMixin):
         self.ui.btn_add_date.clicked.connect(
             lambda: self._add_operation(OperationType.ADD_DATE.value)
         )
-        self.ui.btn_edit_operation.clicked.connect(self._edit_operation)
-        self.ui.btn_remove_operation.clicked.connect(self._remove_operation)
-        self.ui.btn_refresh_preview.clicked.connect(self._do_refresh_preview)
         self.ui.btn_execute.clicked.connect(self._execute)
         self.ui.btn_cancel.clicked.connect(self._on_cancel)
         self.ui.btn_show_history.clicked.connect(self._show_history)
         self.ui.btn_load_template.clicked.connect(self._load_template)
         self.ui.btn_save_template.clicked.connect(self._save_template)
 
-    # ---------- 操作管理 ----------
-    def _add_operation(self, op_type: str) -> None:
-        params = self._prompt_operation_params(op_type)
-        if params is None:
-            return
-        self.operations.append({"type": op_type, "params": params})
-        self._refresh_operation_list()
-        self._refresh_preview()
+    def _can_execute(self) -> bool:
+        return self._preview_snapshot is not None and self._ready_count > 0
 
-    def _edit_operation(self) -> None:
-        row = self.ui.list_operations.currentRow()
-        if row < 0 or row >= len(self.operations):
-            return
-        op = self.operations[row]
-        params = self._prompt_operation_params(op["type"], op["params"])
-        if params is None:
-            return
-        self.operations[row] = {"type": op["type"], "params": params}
-        self._refresh_operation_list()
-        self._refresh_preview()
-
-    def _remove_operation(self) -> None:
-        row = self.ui.list_operations.currentRow()
-        if row < 0 or row >= len(self.operations):
-            return
-        del self.operations[row]
-        self._refresh_operation_list()
-        self._refresh_preview()
-
-    def _refresh_operation_list(self) -> None:
-        self.ui.list_operations.clear()
-        for op in self.operations:
-            label = self._controller.op_label(op["type"])
-            item = QListWidgetItem(f"{label}: {op['params']}")
-            self.ui.list_operations.addItem(item)
-
-    def _prompt_operation_params(
-        self, op_type: str, existing: dict[str, Any] | None = None
-    ) -> dict[str, Any] | None:
-        """通过输入对话框收集操作参数。existing 用于编辑预填。
-
-        委托给 OperationParamCollector(纯逻辑,可无 Qt 单测),View 仅提供 QInputDialog 实现。
-        """
-        collector = OperationParamCollector(QInputDialogPrompter(self))
-        return collector.collect(op_type, existing)
-
-    # ---------- 预览 / 执行 ----------
-    def _refresh_preview(self) -> None:
-        self._preview_snapshot = None
+    def _clear_preview(self) -> None:
         self._preview_plan = {}
+        self._ready_count = 0
+        super()._clear_preview()
+
+    def _refresh_preview(self) -> None:
+        self._clear_preview()
         if isinstance(self.worker, RenamePreviewWorker):
             self._preview_pending = True
             self._task.cancel()
@@ -151,18 +90,14 @@ class FileRenamerDialog(QDialog, BatchDialogMixin):
 
     def _do_refresh_preview(self) -> None:
         self._preview_timer.stop()
-        self._preview_snapshot = None
-        self._preview_plan = {}
+        self._clear_preview()
         if not self.selected_files or not self.operations:
-            table_model(self.ui.table_preview).replace_rows([])
             return
         if self._task.busy:
             self._preview_pending = True
             return
-        if self._task.close_pending:
-            return
         self._preview_pending = False
-        snapshot = (list(self.selected_files), deepcopy(self.operations))
+        snapshot = self._inputs()
         worker = RenamePreviewWorker(self._svc, *snapshot, self._file_metadata, self)
         self._requested_snapshot = snapshot
         worker.preview_ok.connect(self._on_preview_ok)
@@ -171,6 +106,7 @@ class FileRenamerDialog(QDialog, BatchDialogMixin):
         self._business_generation = self._import_generation
         self._task.track(worker, "预览重命名", cancel_action=self._on_cancel)
         self._set_busy(True)
+        self.ui.preview_hint.setText("正在检查新文件名和冲突…")
         self.ui.label_status.setText("正在计算预览…")
         worker.start()
 
@@ -187,42 +123,38 @@ class FileRenamerDialog(QDialog, BatchDialogMixin):
             self._preview_pending = True
             apply = False
         ready = sum(entry.state == PlanState.READY for entry in plan.values())
-        invalid = sum(
-            entry.state in (PlanState.CONFLICT, PlanState.INVALID) for entry in plan.values()
-        )
+        issues = [
+            i
+            for i, entry in enumerate(plan.values())
+            if entry.state in (PlanState.CONFLICT, PlanState.INVALID)
+        ]
+        invalid = len(issues)
         summary = f"预览 {len(rows)} 个文件；就绪 {ready} 个，冲突或错误 {invalid} 个。"
         if not apply:
             summary += "未应用到当前预览。"
-        self._task.report_result(sender, summary, success=len(rows) > invalid, partial=invalid > 0)
+        errors = sum(entry.state == PlanState.INVALID for entry in plan.values())
+        if invalid > errors:
+            self._task.report_warning(sender, "发现重名冲突，仅预览，未修改任何文件。")
+        self._task.report_result(sender, summary, success=len(rows) > errors, partial=errors > 0)
         self.ui.btn_cancel.setEnabled(False)
         if not apply:
             return
-        self._preview_snapshot = deepcopy(self._requested_snapshot)
+        self._preview_snapshot = self._requested_snapshot
+        self._ready_count = ready
+        unchanged = len(rows) - ready - invalid
+        parts = [f"可重命名 {ready} 个"]
+        if unchanged:
+            parts.append(f"无变化 {unchanged} 个")
+        if invalid:
+            parts.append(f"冲突或错误 {invalid} 个")
+        self.ui.preview_hint.setText("   ·   ".join(parts))
         self._preview_plan = plan
         if isinstance(self.worker, RenamePreviewWorker):
             self._file_metadata.update(self.worker.metadata)
-        table_model(self.ui.table_preview).replace_rows(rows)
-
-    def _render_preview(self, result: dict[Path, tuple[Path, str]]) -> None:
-        # 显示已有数据；元数据只能由扫描/预览 worker 提供。
-        table_model(self.ui.table_preview).replace_rows(
-            [
-                (
-                    [
-                        old.name,
-                        new.name,
-                        self._file_metadata.get(old, ScannedFile(old)).size,
-                        self._file_metadata.get(old, ScannedFile(old)).modified,
-                        status,
-                    ],
-                    None,
-                )
-                for old, (new, status) in result.items()
-            ]
-        )
+        self._show_preview(rows, list(plan), issues)
 
     def _execute(self) -> None:
-        if self._task.busy:
+        if self._task.busy or not self.isEnabled():
             return
         if self._preview_snapshot != (self.selected_files, self.operations):
             QMessageBox.information(self, "提示", "请先等待当前文件和规则的预览完成。")
@@ -236,18 +168,21 @@ class FileRenamerDialog(QDialog, BatchDialogMixin):
         if not ready:
             QMessageBox.warning(self, "无可执行", "没有就绪的文件(可能全部冲突或无变化)。")
             return
-        snapshot = deepcopy(self._preview_snapshot)
-        reply = QMessageBox.question(self, "确认执行", f"将重命名 {len(ready)} 个文件,是否继续?")
-        if (
-            reply != QMessageBox.StandardButton.Yes
-            or self._task.busy
-            or snapshot != (self.selected_files, self.operations)
-            or snapshot != self._preview_snapshot
-        ):
+        snapshot = self._preview_snapshot
+        skipped = len(self.selected_files) - len(ready)
+        message = f"将按预览重命名 {len(ready)} 个文件。"
+        if skipped:
+            message += f"另有 {skipped} 个无变化、冲突或无效的文件会跳过。"
+        if not self._confirm_execution("确认重命名", message + "\n是否继续？", snapshot):
             return
         self._preview_timer.stop()
         self._preview_snapshot = None
-        worker = RenameExecuteWorker(self._svc, ready, self)
+        observed = {
+            path: info
+            for path in ready
+            if (info := self._preview_plan[path].source_stat) is not None
+        }
+        worker = RenameExecuteWorker(self._svc, ready, self, preview_stats=observed)
         worker.execute_ok.connect(self._on_execute_ok)
         worker.failed.connect(self._on_worker_failed)
         worker.finished.connect(self._on_worker_finished)
@@ -293,41 +228,34 @@ class FileRenamerDialog(QDialog, BatchDialogMixin):
             or self._requested_snapshot != (self.selected_files, self.operations)
         ):
             return
+        self.ui.preview_hint.setText("操作未完成，请检查文件和规则后刷新预览。")
         QMessageBox.warning(self, "重命名失败", message)
 
     def _on_worker_finished(self) -> None:
         if isinstance(self.worker, RenamePreviewWorker) and cancellation_observed(self.sender()):
-            self._task.report_result(self.sender(), "预览在安全检查点停止。", cancelled=True)
+            self._task.report_result(self.sender(), "已取消重命名预览。", cancelled=True)
+            if not self._preview_pending and self._requested_snapshot == (
+                self.selected_files,
+                self.operations,
+            ):
+                self.ui.preview_hint.setText("已取消预览。点击刷新预览可重新检查文件名。")
         if not self._task.finish(self.sender()):
             return
+        self._requested_snapshot = None
         self._set_busy(False)
         self._update_status()
         if self._task.close_pending or self._resume_import():
             return
-        if self._preview_pending:
-            self._preview_pending = False
-            self._refresh_preview()
+        self._rerun_pending_preview()
 
     def _set_busy(self, busy: bool, executing: bool = False) -> None:
-        self.ui.btn_execute.setEnabled(not busy)
+        self.ui.btn_execute.setEnabled(not busy and self._can_execute())
+        self.ui.btn_refresh_preview.setEnabled(not busy)
         self.ui.btn_cancel.setVisible(busy)
         self.ui.btn_cancel.setEnabled(busy)
-        for button in (
-            self.ui.btn_select_files,
-            self.ui.btn_select_folder,
-            self.ui.btn_clear_files,
-            self.ui.btn_add_prefix,
-            self.ui.btn_add_suffix,
-            self.ui.btn_replace_text,
-            self.ui.btn_regex_replace,
-            self.ui.btn_add_number,
-            self.ui.btn_delete_chars,
-            self.ui.btn_add_date,
-            self.ui.btn_edit_operation,
-            self.ui.btn_remove_operation,
-            self.ui.btn_load_template,
-        ):
-            button.setEnabled(not (busy and executing))
+        self.ui.btn_next_issue.setEnabled(not executing)
+        self.ui.groupBox_files.setEnabled(not executing)
+        self.ui.groupBox_operations.setEnabled(not executing)
 
     def _on_cancel(self) -> None:
         if not self._cancel_active():
@@ -339,9 +267,14 @@ class FileRenamerDialog(QDialog, BatchDialogMixin):
 
     def _sync_selected_paths_after_rename(self, rename_map: dict[Path, Path]) -> None:
         self._file_model.replace_paths([rename_map.get(p, p) for p in self.selected_files])
-        self._file_metadata = {
-            rename_map.get(p, p): value for p, value in self._file_metadata.items()
-        }
+        metadata = {}
+        for path, info in self._file_metadata.items():
+            if path in rename_map:
+                target = rename_map[path]
+                metadata[target] = replace(info, path=target)
+            else:
+                metadata[path] = info
+        self._file_metadata = metadata
 
     def _show_history(self) -> None:
         records = self._history.get_records("rename")
@@ -354,7 +287,11 @@ class FileRenamerDialog(QDialog, BatchDialogMixin):
     # ---------- 模板管理 ----------
     def _load_template(self) -> None:
         """加载已保存的重命名模板,替换当前操作列表。"""
-        templates = self._template_svc.get_all_templates()
+        try:
+            templates = self._template_svc.get_all_templates()
+        except OSError as exc:
+            QMessageBox.warning(self, "无法加载模板", str(exc))
+            return
         if not templates:
             QMessageBox.information(self, "加载模板", "暂无已保存的模板。")
             return
@@ -368,10 +305,13 @@ class FileRenamerDialog(QDialog, BatchDialogMixin):
             return
         idx = labels.index(choice)
         chosen = templates[idx]
-        # 替换当前操作列表
-        self.operations = [dict(o) for o in chosen["operations"]]
-        self._refresh_operation_list()
-        self._refresh_preview()
+        operations = chosen["operations"]
+        valid, reason = self._svc.validate_operations(operations)
+        if not valid:
+            QMessageBox.warning(self, "模板规则无效", reason)
+            return
+        self.operations = operations
+        self._rules_changed(0)
         QMessageBox.information(self, "加载模板", f"已加载模板「{chosen['name']}」。")
 
     def _save_template(self) -> None:
@@ -383,24 +323,36 @@ class FileRenamerDialog(QDialog, BatchDialogMixin):
         if not ok or not name.strip():
             return
         name = name.strip()
-        exists = self._template_svc.template_exists(name)
-        if exists:
-            reply = QMessageBox.question(self, "覆盖确认", f"模板「{name}」已存在,是否覆盖?")
-            if reply != QMessageBox.StandardButton.Yes:
-                return
-            self._template_svc.update_template(name, self.operations)
-        else:
-            self._template_svc.add_template(name, self.operations)
+        rules = deepcopy(self.operations)
+        valid, reason = self._svc.validate_operations(rules)
+        if not valid:
+            QMessageBox.warning(self, "无法保存模板", reason)
+            return
+        try:
+            previous = self._template_svc.get_template(name)
+            if previous is not None:
+                reply = QMessageBox.question(self, "覆盖模板", f"模板「{name}」已存在，是否覆盖？")
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
+                saved = self._template_svc.update_template(
+                    name, rules, previous.get("description", ""), expected=previous
+                )
+            else:
+                saved = self._template_svc.add_template(name, rules)
+        except TimeoutError:
+            QMessageBox.warning(self, "模板正在使用", "另一个窗口正在保存模板，请稍后重试。")
+            return
+        except OSError as exc:
+            QMessageBox.warning(self, "无法保存模板", str(exc))
+            return
+        if not saved:
+            QMessageBox.warning(self, "模板未保存", "模板已更改，请重新检查内容后再保存。")
+            return
         QMessageBox.information(self, "保存模板", f"已保存模板「{name}」。")
 
-    def _op_label(self, op: dict[str, Any]) -> str:
+    def _op_label(self, op: dict[str, object]) -> str:
         """操作转简短描述(供模板列表展示)。委托给 RenameController。"""
         return self._controller.op_label(op.get("type", ""))
-
-    # ---------- 文件列表变更后刷新状态/预览 ----------
-    def _update_status(self) -> None:
-        n = len(self.selected_files)
-        self.ui.label_status.setText(f"已选择 {n} 个文件")
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._task.defer_close(event):

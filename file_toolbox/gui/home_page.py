@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Sequence
 from unicodedata import normalize
 
@@ -25,7 +26,7 @@ from PySide6.QtWidgets import (
 
 from file_toolbox.common.tool_registry import NavigationGroup, ToolCategory, ToolSpec
 from file_toolbox.gui.home_preferences import HomePreferences
-from file_toolbox.gui.tool_navigation import tool_icon
+from file_toolbox.gui.tool_icons import tool_icon
 
 _GAP = 12
 _MARGIN = 16
@@ -54,6 +55,14 @@ def _declared_dependencies(spec: ToolSpec) -> str:
 
 def _search_text(text: str) -> str:
     return normalize("NFKC", text).casefold()
+
+
+def _search_entry(spec: ToolSpec) -> tuple[str, str]:
+    # 只读注册表里的静态信息，搜索本身不会启动 Office 或加载工具页。
+    terms = [spec.label, spec.capability, spec.description, spec.cli_command or "", *spec.keywords]
+    for need in spec.office_needs:
+        terms.extend((need.kind, _APP_LABELS.get(need.kind, ""), *need.suffixes))
+    return _search_text(spec.label), _search_text(" ".join(terms))
 
 
 def _label(text: str, *, bold: bool = False) -> QLabel:
@@ -96,7 +105,7 @@ class _ToolCard(QFrame):
 
         self.open_button = _OpenButton(spec.label)
         self.open_button.setObjectName("openTool")
-        self.open_button.setIcon(tool_icon(spec.icon_name, self.palette()))
+        self._icon_name = spec.icon_name
         self.open_button.setIconSize(QSize(16, 16))
         self.open_button.setAccessibleDescription(
             " ".join(filter(None, (self.details.text(), dependencies)))
@@ -110,7 +119,6 @@ class _ToolCard(QFrame):
         if spec.category is ToolCategory.BUSINESS:
             self.star = QToolButton()
             self.star.setObjectName("favoriteTool")
-            self.star.setIcon(tool_icon("star", self.palette()))
             self.star.setFixedSize(34, 34)
             self.star.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
             self.star.setCheckable(True)
@@ -123,6 +131,12 @@ class _ToolCard(QFrame):
         layout.addLayout(heading)
         layout.addWidget(self.details)
         layout.addStretch(1)
+        self.refresh_icons()
+
+    def refresh_icons(self) -> None:
+        self.open_button.setIcon(tool_icon(self._icon_name, self.palette()))
+        if self.star is not None:
+            self.star.setIcon(tool_icon("star", self.palette()))
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -227,20 +241,14 @@ class HomePage(QWidget):
             ),
         )
         self.specs = {spec.tool_id: spec for spec in ordered}
-        self._search_entries = {
-            spec.tool_id: (
-                _search_text(spec.label),
-                _search_text(" ".join((spec.label, spec.capability, *spec.keywords))),
-            )
-            for spec in ordered
-        }
+        self._search_entries = {spec.tool_id: _search_entry(spec) for spec in ordered}
 
         self.search = QLineEdit()
         self.search.setObjectName("toolSearch")
-        self.search.setPlaceholderText("搜索名称或关键词，如：重命名、PDF")
+        self.search.setPlaceholderText("搜索工具、格式或操作，例如 批量改名、Word 转 PDF")
         self.search.setAccessibleName("搜索工具")
         self.search.setAccessibleDescription("回车打开第一个结果，Esc 退出搜索。")
-        self.search.addAction(
+        self._search_action = self.search.addAction(
             tool_icon("search", self.palette()), QLineEdit.ActionPosition.LeadingPosition
         )
         self.search.setClearButtonEnabled(True)
@@ -252,7 +260,12 @@ class HomePage(QWidget):
         bar = QHBoxLayout()
         bar.setSpacing(_GAP)
         bar.addWidget(self.search, 1)
-        bar.addWidget(_label("Ctrl+K"))
+        shortcut = QPushButton("Ctrl+K")
+        shortcut.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        shortcut.setToolTip("聚焦搜索框")
+        shortcut.clicked.connect(lambda: self.focus_search())
+        shortcut.setObjectName("searchShortcut")
+        bar.addWidget(shortcut)
         options = QVBoxLayout()
         options.setContentsMargins(_MARGIN, 16, _MARGIN, 10)
         options.setSpacing(8)
@@ -299,8 +312,13 @@ class HomePage(QWidget):
         layout.addWidget(self.scroll_area, 1)
         self.setStyleSheet("""
             QWidget#homeContent { background: palette(window); }
+            QPushButton#searchShortcut {
+                padding: 3px 7px; border: 1px solid palette(midlight); border-radius: 4px;
+                background: palette(base); color: palette(text);
+            }
+            QPushButton#searchShortcut:hover { border-color: palette(highlight); }
             QFrame#toolCard {
-                background: palette(base); border: 2px solid palette(midlight); border-radius: 8px;
+                background: palette(base); border: 1px solid palette(midlight); border-radius: 8px;
             }
             QFrame#toolCard:hover {
                 background: palette(alternate-base); border-color: palette(mid);
@@ -316,6 +334,8 @@ class HomePage(QWidget):
                 padding: 6px 4px; font-weight: bold; text-align: left;
                 background: transparent; border-color: transparent;
             }
+            QToolButton#favoriteTool { background: transparent; border-color: transparent; }
+            QToolButton#favoriteTool:hover { background: palette(window); }
             QToolButton#favoriteTool:checked {
                 background: palette(highlight); color: palette(highlighted-text);
             }
@@ -327,9 +347,22 @@ class HomePage(QWidget):
         """)
         self._refresh()
 
+    def refresh_icons(self) -> None:
+        self._search_action.setIcon(tool_icon("search", self.palette()))
+        for section in (self.favorites, self.recent, self.catalog):
+            for card in section.cards.values():
+                card.refresh_icons()
+
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
-        self._refresh()
+        if self._column_count() != self.catalog._columns:
+            self._refresh()
+
+    def _column_count(self) -> int:
+        # 固定预留滚动条宽度，避免滚动条出现时反复变列。
+        reserve = self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent)
+        usable = self.width() - 2 * _MARGIN - reserve
+        return max(1, min(4, (usable + _GAP) // (_CARD_WIDTH + _GAP)))
 
     def focus_search(self, *, clear: bool = False) -> None:
         if clear:
@@ -363,26 +396,31 @@ class HomePage(QWidget):
         prefs = self._preferences
         ids = tuple(self.specs)
         if query:
-            terms = query.split()
+            # “Word转PDF”和“Word 转 PDF”按相同关键词匹配。纯标点不能打开工具。
+            terms = re.findall(r"[a-z0-9]+|[\u3400-\u9fff]+|[^\W_]+", query)
             matches = [
                 tool_id
                 for tool_id, (_, text) in self._search_entries.items()
-                if all(term in text for term in terms)
+                if terms and all(term in text for term in terms)
             ]
 
-            def priority(tool_id: str) -> tuple[bool, bool, bool]:
+            compact = query.replace(" ", "")
+
+            def priority(tool_id: str) -> tuple[bool, bool, bool, bool]:
                 label = self._search_entries[tool_id][0]
-                return label != query, not label.startswith(query), query not in label
+                return (
+                    label != compact,
+                    self.specs[tool_id].cli_command != query,
+                    not label.startswith(compact),
+                    compact not in label,
+                )
 
             ids = tuple(sorted(matches, key=priority))
         self.catalog.heading.setText(f"搜索结果 · {len(ids)} 项" if query else "全部工具")
         focused = self.focusWidget()
         self.favorites.setVisible(not query and bool(prefs.favorites))
         self.recent.setVisible(not query and bool(prefs.recent))
-        # 预留滚动条宽度，滚动条出现/消失时不来回切换列数。
-        reserve = self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent)
-        usable = self.width() - 2 * _MARGIN - reserve
-        columns = max(1, min(4, (usable + _GAP) // (_CARD_WIDTH + _GAP)))
+        columns = self._column_count()
         previous: QWidget = self.restore
         for section, items in (
             (self.favorites, prefs.favorites if not query else ()),

@@ -19,7 +19,7 @@ from file_toolbox.common.office_session import (
     office_document,
 )
 from file_toolbox.core.batch_replace.handlers import excel_handler
-from file_toolbox.core.batch_replace.handlers.excel_handler import _legacy_layout_may_match
+from file_toolbox.core.batch_replace.handlers.excel_handler import _layout_may_match
 from file_toolbox.core.batch_replace.service import ContentReplaceService
 
 
@@ -155,24 +155,42 @@ def test_legacy_header_probe_checks_individual_fields_and_falls_back(layout, pat
         Name='Hidden "Plan"',
         Application=SimpleNamespace(ExecuteExcel4Macro=macro),
     )
-    assert _legacy_layout_may_match(sheet, re.compile(pattern)) is expected
+    assert _layout_may_match(sheet, re.compile(pattern)) is expected
     assert [call.args[0] for call in macro.call_args_list] == [
         'GET.DOCUMENT(54,"[report.xls]Hidden ""Plan""")',
         'GET.DOCUMENT(55,"[report.xls]Hidden ""Plan""")',
     ]
 
 
-def test_legacy_body_replace_does_not_call_the_printer_dependent_header_path(monkeypatch):
+def test_body_replace_does_not_call_the_printer_dependent_header_path(monkeypatch):
     handler = excel_handler.ExcelHandler()
     sheet = Mock()
     sheet.Application.ExecuteExcel4Macro.return_value = "&Cprint label"
-    sheet.UsedRange.Find.return_value = None
+    sheet.UsedRange.HasFormula = False
+    sheet.UsedRange.Value = "body"
     monkeypatch.setattr(
         handler, "_replace_headers_footers", lambda *_: pytest.fail("意外访问 PageSetup")
     )
     handler._execute_operation(
         SimpleNamespace(Worksheets=[sheet]),
         {"type": "simple_replace", "params": {"find": "body", "replace": "new"}},
-        legacy=True,
     )
     sheet.Cells.Replace.assert_called_once()
+
+
+def test_header_read_failure_does_not_silently_commit_the_body():
+    class Sheet:
+        UsedRange = None
+        Parent = SimpleNamespace(Name="report.xlsx")
+        Name = "Sheet1"
+        Application = SimpleNamespace(ExecuteExcel4Macro=lambda _: "&Lold")
+
+        @property
+        def PageSetup(self):
+            raise RuntimeError("打印服务不可用")
+
+    with pytest.raises(RuntimeError, match="页眉页脚.*默认打印机.*打印服务不可用"):
+        excel_handler.ExcelHandler()._execute_operation(
+            SimpleNamespace(Worksheets=[Sheet()]),
+            {"type": "simple_replace", "params": {"find": "old", "replace": "new"}},
+        )

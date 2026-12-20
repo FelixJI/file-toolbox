@@ -8,7 +8,7 @@ pytest.importorskip("PySide6.QtWidgets")
 
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLineEdit, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
 from file_toolbox.common import settings
 from file_toolbox.common.tool_registry import TOOL_SPECS
@@ -250,6 +250,9 @@ def test_search_shortcuts_and_all_entries_reuse_same_page(workspace):
     QTest.keyClick(win, Qt.Key.Key_K, mods)
     assert home.search.hasFocus()
     home.search.setText("文件名")
+    home.restore.setFocus()
+    home.findChild(QPushButton, "searchShortcut").click()
+    assert home.search.hasFocus() and home.search.selectedText() == "文件名"
     assert home.catalog.active_ids == ("rename",)
     home.search.setText("ＰｄＦ")
     assert set(home.catalog.active_ids) == {"pdf", "pdf_sort", "invoice"}
@@ -441,3 +444,32 @@ def test_home_respects_update_lock_and_close(workspace):
     assert win.close()
     assert not win.navigate_to("rename") and not win.navigate_to(None)
     assert visits == ["mkdir"]
+
+
+def test_search_by_task_format_or_cli_command_then_open_first(workspace):
+    make, visits = workspace
+    window = make()
+    home = window._home
+    queries = {
+        "批量改名": "rename",
+        "新建多级目录": "mkdir",
+        "文档归档": "document_batch",
+        "提取表格": "markdown_convert",
+        "Ｗｏｒｄ转ＰＤＦ": "pdf",
+        "PPT 转 PDF": "pdf",
+        "图片 合并": "pdf",
+        "TXT替换": "replace",
+        ".docx 查找": "replace",
+        "excel-merge": "excel_merge",
+        "PDF 排序": "pdf_sort",
+    }
+    for query, expected in queries.items():
+        home.search.setText(query)
+        assert home.catalog.active_ids[:1] == (expected,), query
+    assert not visits
+    home.search.setText("。")
+    QTest.keyClick(home.search, Qt.Key.Key_Return)
+    assert not visits
+    home.search.setText("WORD 转 PDF")
+    QTest.keyClick(home.search, Qt.Key.Key_Return)
+    assert visits == ["pdf"] and window._current_tool_id == "pdf"

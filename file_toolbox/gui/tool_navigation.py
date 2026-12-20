@@ -9,11 +9,10 @@ from PySide6.QtCore import (
     QItemSelectionModel,
     QModelIndex,
     QPersistentModelIndex,
-    QPointF,
     Qt,
     Signal,
 )
-from PySide6.QtGui import QIcon, QKeyEvent, QMouseEvent, QPainter, QPalette, QPen, QPixmap
+from PySide6.QtGui import QIcon, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
@@ -27,149 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from file_toolbox.common.tool_registry import ABOUT_TOOL_ID, NavigationGroup, ToolSpec
-
-# 16×16 逻辑像素的线图标；各平台一致，并跟随系统文字及选中文本颜色。
-_ICONS = {
-    "home": (((1, 7), (8, 1), (15, 7)), ((3, 6), (3, 14), (13, 14), (13, 6))),
-    "search": (
-        ((5, 2), (9, 2), (12, 5), (12, 9), (9, 12), (5, 12), (2, 9), (2, 5), (5, 2)),
-        ((11, 11), (15, 15)),
-    ),
-    "star": (
-        (
-            (8, 1),
-            (10, 6),
-            (15, 6),
-            (11, 9),
-            (13, 14),
-            (8, 11),
-            (3, 14),
-            (5, 9),
-            (1, 6),
-            (6, 6),
-            (8, 1),
-        ),
-    ),
-    "navigation": (((2, 3), (14, 3), (14, 13), (2, 13), (2, 3)), ((6, 3), (6, 13))),
-    "tasks": (
-        ((2, 3), (14, 3), (14, 13), (2, 13), (2, 3)),
-        ((4, 8), (7, 8), (8, 5), (10, 10), (11, 8), (12, 8)),
-    ),
-    "rename": (((2, 11), (11, 2), (14, 5), (5, 14), (2, 14), (2, 11)), ((9, 4), (12, 7))),
-    "folder": (((1, 4), (6, 4), (8, 6), (15, 6), (15, 13), (1, 13), (1, 4)),),
-    "pdf": (
-        ((3, 1), (9, 1), (13, 5), (13, 15), (3, 15), (3, 1)),
-        ((9, 1), (9, 5), (13, 5)),
-        ((5, 11), (11, 11)),
-    ),
-    "replace": (
-        ((2, 5), (14, 5), (11, 2)),
-        ((14, 11), (2, 11), (5, 14)),
-    ),
-    "calendar": (
-        ((2, 4), (14, 4), (14, 14), (2, 14), (2, 4)),
-        ((5, 2), (5, 6)),
-        ((11, 2), (11, 6)),
-        ((2, 8), (14, 8)),
-    ),
-    "receipt": (
-        ((3, 2), (13, 2), (13, 14), (10.5, 12), (8, 14), (5.5, 12), (3, 14), (3, 2)),
-        ((5.5, 6), (10.5, 6)),
-        ((5.5, 9), (10.5, 9)),
-    ),
-    "table": (
-        ((2, 3), (14, 3), (14, 13), (2, 13), (2, 3)),
-        ((7, 3), (7, 13)),
-        ((2, 6.5), (14, 6.5)),
-        ((2, 10), (14, 10)),
-    ),
-    "sort": (
-        ((2, 4), (10, 4)),
-        ((2, 8), (8, 8)),
-        ((2, 12), (6, 12)),
-        ((10, 9), (12, 12), (15, 9)),
-        ((12, 12), (12, 5)),
-    ),
-    "schedule": (
-        ((2, 3), (2, 13), (14, 13)),
-        ((4, 5), (9, 5)),
-        ((7, 8), (13, 8)),
-        ((10, 11), (14, 11)),
-    ),
-    "document": (
-        ((3, 1), (9, 1), (13, 5), (13, 15), (3, 15), (3, 1)),
-        ((6, 7), (10, 7)),
-        ((6, 10), (10, 10)),
-        ((6, 13), (10, 13)),
-    ),
-    "info": (
-        ((8, 1), (13, 3), (15, 8), (13, 13), (8, 15), (3, 13), (1, 8), (3, 3), (8, 1)),
-        ((8, 8), (8, 11.5)),
-        ((8, 5), (8, 5.2)),
-    ),
-    "settings": (
-        (
-            (8, 1),
-            (9.5, 3),
-            (12, 2.5),
-            (13, 5),
-            (15, 6),
-            (14, 8),
-            (15, 10),
-            (13, 11),
-            (12, 13.5),
-            (9.5, 13),
-            (8, 15),
-            (6.5, 13),
-            (4, 13.5),
-            (3, 11),
-            (1, 10),
-            (2, 8),
-            (1, 6),
-            (3, 5),
-            (4, 2.5),
-            (6.5, 3),
-            (8, 1),
-        ),
-        (
-            (10.5, 8),
-            (10, 9.8),
-            (8, 10.5),
-            (6, 9.8),
-            (5.5, 8),
-            (6, 6.2),
-            (8, 5.5),
-            (10, 6.2),
-            (10.5, 8),
-        ),
-    ),
-}
-
-
-def tool_icon(name: str, palette: QPalette) -> QIcon:
-    icon = QIcon()
-    paths = _ICONS.get(name, _ICONS["document"])
-    for scale in (1.0, 1.5, 2.0):
-        for mode, state, role in (
-            (QIcon.Mode.Normal, QIcon.State.Off, QPalette.ColorRole.WindowText),
-            (QIcon.Mode.Normal, QIcon.State.On, QPalette.ColorRole.HighlightedText),
-            (QIcon.Mode.Selected, QIcon.State.Off, QPalette.ColorRole.HighlightedText),
-        ):
-            pixmap = QPixmap(int(16 * scale), int(16 * scale))
-            pixmap.setDevicePixelRatio(scale)
-            pixmap.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pixmap)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            pen = QPen(palette.color(role))
-            pen.setWidthF(1.35)
-            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-            painter.setPen(pen)
-            for path in paths:
-                painter.drawPolyline([QPointF(x, y) for x, y in path])
-            painter.end()
-            icon.addPixmap(pixmap, mode, state)
-    return icon
+from file_toolbox.gui.tool_icons import tool_icon
 
 
 class _ToolTree(QTreeWidget):
@@ -230,7 +87,6 @@ class ToolNavigation(QWidget):
         self._toggle.setObjectName("toggleToolNavigation")
         self._toggle.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._toggle.setMinimumSize(36, 34)
-        self._toggle.setIcon(tool_icon("navigation", self.palette()))
         header.addWidget(self._heading, stretch=1)
         header.addWidget(self._toggle)
         layout.addLayout(header)
@@ -241,7 +97,6 @@ class ToolNavigation(QWidget):
         self._home.setToolTip("首页 · 搜索 Ctrl+K")
         self._home.setMinimumHeight(36)
         self._home.setCheckable(True)
-        self._home.setIcon(tool_icon("home", self.palette()))
         self._home.clicked.connect(self.home_requested.emit)
         layout.addWidget(self._home)
         self._tree = _ToolTree()
@@ -272,7 +127,6 @@ class ToolNavigation(QWidget):
             heading.setData(0, Qt.ItemDataRole.AccessibleTextRole, group.value)
             for spec in members:
                 item = QTreeWidgetItem(heading, [spec.label])
-                item.setIcon(0, tool_icon(spec.icon_name, self.palette()))
                 item.setData(0, Qt.ItemDataRole.UserRole, spec.tool_id)
                 item.setData(0, Qt.ItemDataRole.AccessibleTextRole, spec.label)
                 item.setData(0, Qt.ItemDataRole.AccessibleDescriptionRole, spec.description)
@@ -280,14 +134,12 @@ class ToolNavigation(QWidget):
                 self._items[spec.tool_id] = item
             heading.setExpanded(True)
         layout.addWidget(self._tree, stretch=1)
-        self._tasks_icon = tool_icon("tasks", self.palette())
         self._tasks = _DestinationButton()
         self._tasks.setObjectName("taskNavigation")
         self._tasks.setMinimumHeight(36)
         self._tasks.setCheckable(True)
         self._tasks.clicked.connect(self.tasks_requested.emit)
         layout.addWidget(self._tasks)
-        self.set_task_status(0, 0)
         self._rail_space = QWidget()
         layout.addWidget(self._rail_space, stretch=1)
 
@@ -298,7 +150,6 @@ class ToolNavigation(QWidget):
         self._settings.setToolTip("设置")
         self._settings.setMinimumHeight(36)
         self._settings.setCheckable(True)
-        self._settings.setIcon(tool_icon("settings", self.palette()))
         self._settings.clicked.connect(self.settings_requested.emit)
         layout.addWidget(self._settings)
 
@@ -308,10 +159,8 @@ class ToolNavigation(QWidget):
         self._about.setToolTip("关于与更新")
         self._about.setMinimumHeight(36)
         self._about.setCheckable(True)
-        about = next((s for s in specs if s.tool_id == ABOUT_TOOL_ID), None)
-        if about is not None:
-            self._about.setIcon(tool_icon(about.icon_name, self.palette()))
-        else:
+        self._icon_names = {spec.tool_id: spec.icon_name for spec in specs}
+        if ABOUT_TOOL_ID not in self._icon_names:
             self._about.hide()
         self._about.clicked.connect(lambda: self.tool_requested.emit(ABOUT_TOOL_ID))
         layout.addWidget(self._about)
@@ -323,7 +172,7 @@ class ToolNavigation(QWidget):
                 show-decoration-selected: 1;
             }
             QTreeWidget#toolTree:focus { border-color: palette(highlight); border-radius: 5px; }
-            QTreeWidget#toolTree::item { height: 34px; border: 1px solid transparent; }
+            QTreeWidget#toolTree::item { height: 30px; border: 1px solid transparent; }
             QTreeWidget#toolTree::item:hover { border-color: palette(mid); border-radius: 5px; }
             QTreeWidget#toolTree::item:selected {
                 background: palette(highlight); color: palette(highlighted-text); border: none;
@@ -349,6 +198,21 @@ class ToolNavigation(QWidget):
                 border-color: palette(window-text);
             }
         """)
+
+        self.refresh_icons()
+        self.set_task_status(0, 0)
+
+    def refresh_icons(self) -> None:
+        palette = self.palette()
+        self._toggle.setIcon(tool_icon("navigation", palette))
+        self._home.setIcon(tool_icon("home", palette))
+        self._settings.setIcon(tool_icon("settings", palette))
+        self._tasks_icon = tool_icon("tasks", palette)
+        self._render_task_button()
+        if ABOUT_TOOL_ID in self._icon_names:
+            self._about.setIcon(tool_icon(self._icon_names[ABOUT_TOOL_ID], palette))
+        for tool_id, item in self._items.items():
+            item.setIcon(0, tool_icon(self._icon_names[tool_id], palette))
 
     def _activate_item(self, item: QTreeWidgetItem, column: int) -> None:
         tool_id = item.data(column, Qt.ItemDataRole.UserRole)

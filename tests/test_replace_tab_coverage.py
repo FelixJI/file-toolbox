@@ -13,11 +13,12 @@ pytest.importorskip("PySide6.QtWidgets")
 from pathlib import Path
 
 from gui_model_helpers import wait_page
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.core.batch_replace.types import ReplaceOperationType
 from file_toolbox.gui.dialogs.replace_tab import ContentReplaceDialog
+from file_toolbox.gui.dialogs.replacement_editor import ReplacementEditor
 
 
 @pytest.fixture(scope="module")
@@ -86,7 +87,7 @@ def test_remove_no_selection(dlg):
 def test_edit_operation(dlg, monkeypatch):
     monkeypatch.setattr(dlg, "_prompt_params", lambda t, e=None: {"find": "new", "replace": "x"})
     dlg.operations = [{"type": SIMPLE, "params": {"find": "old", "replace": "x"}}]
-    dlg._refresh_op_list()
+    dlg._refresh_operation_list()
     dlg.ui.list_operations.setCurrentRow(0)
     dlg._edit_operation()
     assert dlg.operations[0]["params"]["find"] == "new"
@@ -101,23 +102,23 @@ def test_edit_no_selection(dlg):
 def test_edit_cancelled(dlg, monkeypatch):
     monkeypatch.setattr(dlg, "_prompt_params", lambda t, e=None: None)
     dlg.operations = [{"type": SIMPLE, "params": {"find": "a", "replace": "b"}}]
-    dlg._refresh_op_list()
+    dlg._refresh_operation_list()
     dlg.ui.list_operations.setCurrentRow(0)
     dlg._edit_operation()
     assert dlg.operations[0]["params"]["find"] == "a"
 
 
-def test_refresh_op_list_regex_label(dlg):
+def test_refresh_operation_list_regex_label(dlg):
     """regex 操作的标签格式(行 93-94)。"""
     dlg.operations = [{"type": REGEX, "params": {"pattern": r"\d+", "replace": "X"}}]
-    dlg._refresh_op_list()
+    dlg._refresh_operation_list()
     assert dlg.ui.list_operations.count() == 1
     assert "正则" in dlg.ui.list_operations.item(0).text()
 
 
-def test_refresh_op_list_simple_label(dlg):
+def test_refresh_operation_list_simple_label(dlg):
     dlg.operations = [{"type": SIMPLE, "params": {"find": "a", "replace": "b"}}]
-    dlg._refresh_op_list()
+    dlg._refresh_operation_list()
     assert "替换" in dlg.ui.list_operations.item(0).text()
 
 
@@ -127,34 +128,31 @@ def test_refresh_op_list_simple_label(dlg):
 
 
 def test_prompt_params_delegates_to_collector(dlg, monkeypatch):
-    """_prompt_params:构造 collector 并委托 collect,返回 simple_replace 参数(行 101-102)。
+    def accept(editor):
+        editor.find_input.setText("foo")
+        editor.replacement.setText("bar")
+        return QDialog.DialogCode.Accepted
 
-    monkeypatch QInputDialog.getText 以顺序返回 find/replace。
-    """
-    from PySide6.QtWidgets import QInputDialog
-
-    answers = iter([("foo", True), ("bar", True)])
-    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: next(answers))
+    monkeypatch.setattr(ReplacementEditor, "exec", accept)
     result = dlg._prompt_params(SIMPLE)
     assert result == {"find": "foo", "replace": "bar", "case_sensitive": False}
 
 
 def test_prompt_params_passes_existing(dlg, monkeypatch):
-    """编辑预填:existing 透传给 collector(行 101-102 的 existing 参数链路)。"""
-    from PySide6.QtWidgets import QInputDialog
+    def edit(editor):
+        assert editor.values() == ("old", "oldr", False)
+        editor.find_input.setText("newfind")
+        editor.replacement.setText("newreplace")
+        return QDialog.DialogCode.Accepted
 
-    answers = iter([("newfind", True), ("newreplace", True)])
-    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: next(answers))
+    monkeypatch.setattr(ReplacementEditor, "exec", edit)
     result = dlg._prompt_params(SIMPLE, existing={"find": "old", "replace": "oldr"})
     assert result["find"] == "newfind"
     assert result["replace"] == "newreplace"
 
 
 def test_prompt_params_cancelled_returns_none(dlg, monkeypatch):
-    """_prompt_params:用户取消 → collector 返回 None(行 101-102 的取消路径)。"""
-    from PySide6.QtWidgets import QInputDialog
-
-    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("", False))
+    monkeypatch.setattr(ReplacementEditor, "exec", lambda editor: QDialog.DialogCode.Rejected)
     assert dlg._prompt_params(SIMPLE) is None
 
 
@@ -360,3 +358,31 @@ def test_close_event(dlg, monkeypatch):
     dlg.closeEvent(QCloseEvent())
     assert cleaned["n"] == 1
     assert closed["n"] == 1
+
+
+@pytest.mark.parametrize(
+    ("suffix", "upgrade", "removes_original"),
+    [(".DOC", True, True), (".xls", True, True), (".xlsx", True, False), (".doc", False, False)],
+)
+def test_confirm_replacement_warns_only_for_legacy_removal(
+    dlg, monkeypatch, tmp_path, suffix, upgrade, removes_original
+):
+    source = tmp_path / f"original{suffix}"
+    source.write_bytes(b"before")
+    dlg.selected_files = [source]
+    dlg.operations = [{"type": SIMPLE, "params": {"find": "before", "replace": "after"}}]
+    dlg.ui.chk_keep_new_format.setChecked(upgrade)
+    messages = []
+
+    def decline(parent, title, message, buttons, default):
+        assert default == QMessageBox.StandardButton.No
+        messages.append(message)
+        return QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(QMessageBox, "question", decline)
+    dlg._execute()
+    assert len(messages) == 1
+    assert ("移除旧格式原件" in messages[0]) is removes_original
+    assert "备份" in messages[0]
+    assert source.read_bytes() == b"before"
+    assert not dlg._task.busy

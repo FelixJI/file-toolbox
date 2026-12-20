@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Iterator, Mapping
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
+from file_toolbox.common.atomic_json import write_json_atomic
 from file_toolbox.common.paths import get_data_dir
 from file_toolbox.common.store_lock import file_transaction_lock
 from file_toolbox.core.attendance.types import AttendancePlan, plan_from_dict, plan_to_dict
@@ -58,25 +57,10 @@ class AttendancePlanStore:
         return keys[0] if keys else None
 
     def _write(self, payload: Mapping[str, object]) -> None:
-        temp_path: Path | None = None
         try:
-            with NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=self.config_path.parent,
-                prefix=f".{self.config_path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as stream:
-                temp_path = Path(stream.name)
-                json.dump(payload, stream, ensure_ascii=False, indent=2)
-            os.replace(temp_path, self.config_path)
-            temp_path = None
+            write_json_atomic(self.config_path, payload, indent=2)
         except OSError as exc:
             raise OSError(f"保存考勤方案失败: {exc}") from exc
-        finally:
-            if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
 
     def list(self) -> list[AttendancePlan]:
         return sorted(self._load().values(), key=lambda plan: plan.name)

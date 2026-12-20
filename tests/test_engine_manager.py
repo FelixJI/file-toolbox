@@ -1392,3 +1392,130 @@ def test_auto_engine_uses_rebound_ms_prog_id_when_wps_is_absent(monkeypatch, eng
     assert engine_cache_stub["saved"] == []
     em.close()
     app.Quit.assert_not_called()
+
+
+@pytest.mark.parametrize("state", ["ms-bound", "taken-over", "unbound", "read-error"])
+def test_only_owned_excel_can_select_a_local_device_for_pdf(monkeypatch, state, engine_cache_stub):
+    from file_toolbox.core.batch_pdf import engine_manager
+
+    _bind_prog_ids(
+        monkeypatch,
+        {"Excel.Application": _binding_state("excel", state), "Ket.Application": _WPS_ET_CLSID},
+    )
+    app = MagicMock()
+    app.Workbooks.Count = 0
+    app.ActivePrinter = "原设备"
+    lookup = MagicMock(return_value="Microsoft Print to PDF on Ne07:")
+    monkeypatch.setattr(engine_manager, "_pdf_device_for_wsd", lookup)
+    _stub_dispatch(monkeypatch, return_value=app)
+    manager = EngineManager()
+    try:
+        from pathlib import Path
+
+        from file_toolbox.core.batch_pdf.converters.excel_converter import ExcelConverter
+
+        assert manager.init_excel("office") is app
+        assert app.ActivePrinter == "原设备"
+        converter = ExcelConverter(manager)
+        app.Workbooks.Open.side_effect = lambda *a, **k: MagicMock()
+        ok, error = converter.convert(Path("临时.xlsx"), Path("临时.pdf"), {"engine": "office"})
+        assert ok, error
+        if state == "ms-bound":
+            assert app.ActivePrinter == "Microsoft Print to PDF on Ne07:"
+            lookup.assert_called_once_with("原设备")
+        else:
+            assert app.ActivePrinter == "原设备"
+            lookup.assert_not_called()
+    finally:
+        manager.close(strict=True)
+
+
+@pytest.mark.parametrize(
+    "unavailable", [FileNotFoundError("缺少队列"), PermissionError("访问受限")]
+)
+def test_pdf_device_lookup_failure_never_discards_a_working_excel(
+    monkeypatch, engine_cache_stub, unavailable
+):
+    from file_toolbox.core.batch_pdf import engine_manager
+
+    _bind_prog_ids(monkeypatch, {"Excel.Application": _MS_EXCEL_CLSID})
+    app = MagicMock()
+    app.Workbooks.Count = 0
+    app.ActivePrinter = "原设备"
+    dispatch = _stub_dispatch(monkeypatch, return_value=app)
+    lookup = MagicMock(side_effect=unavailable)
+    monkeypatch.setattr(engine_manager, "_pdf_device_for_wsd", lookup)
+    manager = EngineManager()
+    try:
+        assert manager.init_excel("office") is app
+        manager.prepare_excel_pdf()
+        lookup.assert_called_once_with("原设备")
+        assert app.ActivePrinter == "原设备"
+        dispatch.assert_called_once_with("Excel.Application")
+    finally:
+        manager.close(strict=True)
+    app.Quit.assert_called_once_with()
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("设备不可用"), None])
+def test_unavailable_pdf_driver_does_not_start_a_second_engine(
+    monkeypatch, engine_cache_stub, failure, tmp_path
+):
+    from unittest.mock import PropertyMock
+
+    from file_toolbox.core.batch_pdf import engine_manager
+    from file_toolbox.core.batch_pdf.converters.excel_converter import ExcelConverter
+
+    _bind_prog_ids(monkeypatch, {"Excel.Application": _MS_EXCEL_CLSID})
+    app = MagicMock()
+    app.Workbooks.Count = 0
+    rejected = PropertyMock(side_effect=["原设备", failure, "原设备"])
+    book = app.Workbooks.Open.return_value
+    monkeypatch.setattr(type(app), "ActivePrinter", rejected, raising=False)
+    dispatch = _stub_dispatch(monkeypatch, return_value=app)
+    monkeypatch.setattr(
+        engine_manager,
+        "_pdf_device_for_wsd",
+        lambda active: "Microsoft Print to PDF on Ne05:",
+    )
+    manager = EngineManager()
+    try:
+        assert manager.init_excel("office") is app
+        ok, error = ExcelConverter(manager).convert(
+            tmp_path / "source.xlsx", tmp_path / "out.pdf", {"engine": "office"}
+        )
+        assert not ok and "WSD" in error
+        book.ExportAsFixedFormat.assert_not_called()
+        book.Close.assert_called_once_with(False)
+        rejected.assert_any_call("Microsoft Print to PDF on Ne05:")
+        dispatch.assert_called_once_with("Excel.Application")
+    finally:
+        manager.close(strict=True)
+    app.Quit.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("port", "pdf", "expected"),
+    [
+        ("WSD-设备", "winspool,Ne08:", "Microsoft Print to PDF on Ne08:"),
+        ("USB001", "winspool,Ne08:", None),
+        ("WSD-设备", "winspool,不支持", None),
+        ("WSD-设备", None, None),
+    ],
+)
+def test_pdf_layout_uses_only_a_registered_pdf_port_for_a_wsd_default(
+    monkeypatch, port, pdf, expected
+):
+    from contextlib import nullcontext
+
+    from file_toolbox.core.batch_pdf.engine_manager import _pdf_device_for_wsd
+
+    winreg = pytest.importorskip("winreg")
+    data = {"Device": "办公室,winspool,Ne22:", "Port": port, "Microsoft Print to PDF": pdf}
+    monkeypatch.setattr(winreg, "OpenKey", lambda root, key: nullcontext(key))
+    monkeypatch.setattr(winreg, "QueryValueEx", lambda key, value: (data[value], 1))
+    assert _pdf_device_for_wsd("办公室 on Ne22:") == expected
+    assert _pdf_device_for_wsd("办公室 在 Ne22:") == (
+        expected.replace(" on ", " 在 ") if expected else None
+    )
+    assert _pdf_device_for_wsd("其他设备 在 Ne22:") is None

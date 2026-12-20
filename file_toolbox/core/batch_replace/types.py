@@ -4,9 +4,38 @@
 
 import re
 from enum import Enum
-from typing import Any
+from os import stat_result
+from pathlib import Path
+from typing import Any, NotRequired, TypedDict
 
 from file_toolbox.common.op_schema import ParamRule
+
+TEXT_FORMATS = frozenset({".txt", ".md"})
+WORD_FORMATS = frozenset({".doc", ".docx"})
+EXCEL_FORMATS = frozenset({".xls", ".xlsx"})
+OFFICE_FORMATS = WORD_FORMATS | EXCEL_FORMATS
+LEGACY_UPGRADES = {".doc": ".docx", ".xls": ".xlsx"}
+
+
+class ReplacePreview(TypedDict):
+    """单文件预览。状态文字用于展示，调用方按 failed 判定成败。"""
+
+    match_count: int
+    status: str
+    file_size: str
+    needs_conversion: bool
+    failed: bool
+    estimated: bool
+    unchanged: bool
+    converted_path: NotRequired[Path]
+    source_stat: NotRequired[stat_result]
+
+
+class OfficeBatchResult(TypedDict):
+    success_count: int
+    total_replacements: int
+    errors: list[str]
+    upgraded: NotRequired[dict[Path, Path]]
 
 
 class ReplaceOperationType(Enum):
@@ -36,38 +65,43 @@ REPLACE_PARAM_RULES: dict[str, ParamRule] = {
 }
 
 
-def count_text_matches(content: str, operations: list[dict[str, Any]]) -> int:
-    """统计文本 content 中按 operations 规则可命中的匹配数。
+def needs_case_folding(target: str, case_sensitive: bool) -> bool:
+    """中文、数字和标点等没有大小写差异的字面量可直接按原文查找。"""
+    return not case_sensitive and target.lower() != target.upper()
 
-    供 word/excel/text 三个 handler 复用,统一 simple/regex 两类替换的计数口径:
-    - simple_replace:大小写敏感时 content.count(find),否则 lower() 后 count。
-    - regex_replace:re.finditer 计数;非法 pattern 静默跳过(返回 0)。
-    - 空 find/空 pattern 贡献 0。
-    """
+
+def count_text_matches(content: str | list[str], operations: list[dict[str, Any]]) -> int:
+    """独立估算各条规则。Excel 的锚点、换行和匹配范围限于单个单元格。"""
+    texts = (content,) if isinstance(content, str) else content
     total = 0
     for operation in operations:
-        op_type = operation.get("type")
+        kind = operation.get("type")
         params = operation.get("params", {})
-
-        if op_type == ReplaceOperationType.SIMPLE_REPLACE.value:
-            find_text = params.get("find", "")
-            case_sensitive = params.get("case_sensitive", False)
-            if not find_text:
+        if kind == ReplaceOperationType.SIMPLE_REPLACE.value:
+            target = params.get("find", "")
+            if not target:
                 continue
-            if case_sensitive:
-                total += content.count(find_text)
-            else:
-                total += content.lower().count(find_text.lower())
-
-        elif op_type == ReplaceOperationType.REGEX_REPLACE.value:
+            if not needs_case_folding(target, params.get("case_sensitive", False)):
+                total += sum(text.count(target) for text in texts)
+                continue
+            # 保留 ASCII 快速路径，Unicode lower 可能产生额外码点。
+            lowered = target.lower() if target.isascii() else None
+            literal: re.Pattern[str] | None = None
+            for text in texts:
+                if lowered is not None and text.isascii():
+                    total += text.lower().count(lowered)
+                else:
+                    if literal is None:
+                        literal = re.compile(re.escape(target), re.IGNORECASE)
+                    total += sum(1 for _ in literal.finditer(text))
+        elif kind == ReplaceOperationType.REGEX_REPLACE.value:
             pattern = params.get("pattern", "")
-            ignore_case = params.get("ignore_case", False)
             if not pattern:
                 continue
             try:
-                flags = re.IGNORECASE if ignore_case else 0
-                total += len(list(re.finditer(pattern, content, flags)))
+                regex = re.compile(pattern, re.IGNORECASE if params.get("ignore_case") else 0)
             except re.error:
-                pass
-
+                # 历史规则可在校验前请求估算。实际执行前由服务报告语法错误。
+                continue
+            total += sum(1 for text in texts for _ in regex.finditer(text))
     return total

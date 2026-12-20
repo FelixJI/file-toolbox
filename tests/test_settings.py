@@ -153,9 +153,7 @@ class TestWriteFailurePreservation:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text('{"old": 1}', encoding="utf-8")
         with (
-            patch(
-                "file_toolbox.common.settings.os.replace", side_effect=OSError("injected replace")
-            ),
+            patch("os.replace", side_effect=OSError("injected replace")),
             pytest.raises(OSError, match="injected replace"),
         ):
             settings.set("new", 2)

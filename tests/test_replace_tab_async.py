@@ -87,6 +87,8 @@ def _arm(dlg, tmp_path) -> Path:
     f.write_text("hello")
     dlg.selected_files = [f]
     dlg.operations = [{"type": SIMPLE, "params": {"find": "hello", "replace": "hi"}}]
+    dlg._refresh_operation_list()
+    dlg.ui.list_operations.setCurrentRow(0)
     return f
 
 
@@ -294,7 +296,7 @@ def test_preview_failure_shows_critical_and_restores(app, tmp_path, monkeypatch)
     )
     assert dlg.ui.btn_execute.isEnabled()
     assert dlg.ui.progress_bar.isHidden()
-    assert "已选择" in dlg.ui.label_status.text()
+    assert "已添加 1 个文件" in dlg.ui.label_status.text()
 
 
 def test_cancel_requests_worker_cancel(app, tmp_path):

@@ -136,7 +136,7 @@ def test_store_write_failure_cleans_temp(tmp_path, monkeypatch):
     def fail_replace(source, target):
         raise OSError("locked")
 
-    monkeypatch.setattr("file_toolbox.core.attendance.plan_store.os.replace", fail_replace)
+    monkeypatch.setattr("os.replace", fail_replace)
     with pytest.raises(OSError, match="保存考勤方案失败"):
         store.save(_plan())
     assert unrelated.read_bytes() == b"existing"

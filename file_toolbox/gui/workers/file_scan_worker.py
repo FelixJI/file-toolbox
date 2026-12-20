@@ -1,7 +1,8 @@
 """文件扫描及元数据分批交付；没有 QWidget/模型跨线程写入。"""
 
+import logging
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from os import stat_result
@@ -10,7 +11,7 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QWidget
 
-from file_toolbox.common.file_utils import format_datetime, format_file_size
+from file_toolbox.common.file_utils import format_file_size
 
 
 @dataclass(frozen=True)
@@ -24,7 +25,7 @@ class ScannedFile:
     def from_stat(cls, path: Path, info: stat_result) -> "ScannedFile":
         error = ""
         try:
-            modified = format_datetime(datetime.fromtimestamp(info.st_mtime))
+            modified = datetime.fromtimestamp(info.st_mtime).isoformat(sep=" ", timespec="seconds")
         except (OverflowError, ValueError, OSError) as exc:
             modified = "未知"
             error = f"修改时间不可用: {exc}"
@@ -59,6 +60,7 @@ class FileScanWorker(QThread):
         self.check_files = check_files
         self.metadata = metadata
         self.deduplicate = True
+        self.expand_folders = False
         self.cancel_requested = False
         self.cancellation_observed = False
         self.scanned_count = 0
@@ -70,60 +72,105 @@ class FileScanWorker(QThread):
         self.requestInterruption()
 
     def _stopping(self) -> bool:
-        self.cancellation_observed = self.isInterruptionRequested()
+        self.cancellation_observed = self.cancel_requested or self.isInterruptionRequested()
         return self.cancellation_observed
 
     def _report_error(self, message: str) -> None:
         self.error_count += 1
         self.last_error = message
-        self.failed.emit(self.generation, message)
+
+    def _candidates(self) -> Iterator[Path]:
+        if self.expand_folders:
+            # 拖入的文件和文件夹可混排。所有磁盘访问留在线程内，单个目录失败后继续。
+            for path in self.paths:
+                if self._stopping():
+                    return
+                try:
+                    if path.is_dir():
+                        yield from path.iterdir()
+                    else:
+                        yield path
+                except OSError as exc:
+                    self._report_error(f"{path}: {exc}")
+        elif self.folder is None:
+            yield from self.paths
+        elif not self.recursive:
+            yield from self.folder.iterdir()
+        else:
+            # rglob 会忽略不可读的子目录。保留其余文件，同时告诉用户有遗漏。
+            for directory, _, files in self.folder.walk(on_error=self._directory_error):
+                if self._stopping():
+                    return
+                for name in files:
+                    yield directory / name
+
+    def _directory_error(self, error: OSError) -> None:
+        self._report_error(str(error))
+
+    def _key(self, path: Path) -> Path | None:
+        if not self.resolved or not self.deduplicate:
+            return path
+        try:
+            return path.resolve()
+        except OSError as exc:
+            self._report_error(f"{path}: {exc}")
+            return None
+
+    def _read_file(self, path: Path) -> ScannedFile | None:
+        require_file = self.check_files or self.folder is not None or self.expand_folders
+        if not require_file and not self.metadata:
+            return ScannedFile(path)
+        try:
+            info = path.stat()
+        except OSError as exc:
+            self._report_error(f"{path}: {exc}")
+            return None if require_file else ScannedFile(path, error=str(exc))
+        if require_file and not stat.S_ISREG(info.st_mode):
+            return None
+        item = ScannedFile.from_stat(path, info)
+        if item.error:
+            self._report_error(f"{path}: {item.error}")
+        return item
+
+    def _deliver(self, batch: list[ScannedFile]) -> None:
+        self.scanned_count += len(batch)
+        self.batch.emit(self.generation, batch)
 
     def run(self) -> None:
         pending: list[ScannedFile] = []
         try:
-            seen = set()
+            seen: set[Path] = set()
             for path in self.existing if self.deduplicate else ():
                 if self._stopping():
                     return
-                seen.add(path.resolve() if self.resolved else path)
-            candidates = (
-                (self.folder.rglob("*") if self.recursive else self.folder.iterdir())
-                if self.folder
-                else iter(self.paths)
-            )
-            for path in candidates:
+                seen.add(self._key(path) or path)
+            for path in self._candidates():
                 if self._stopping():
                     break
                 if not self.supported(path):
                     continue
-                try:
-                    key = path.resolve() if self.resolved else path
-                    if self.deduplicate and key in seen:
-                        continue
-                    info = path.stat() if self.check_files or self.metadata or self.folder else None
-                    if (
-                        (self.check_files or self.folder)
-                        and info
-                        and not stat.S_ISREG(info.st_mode)
-                    ):
-                        continue
-                    item = ScannedFile.from_stat(path, info) if info else ScannedFile(path)
-                    if item.error:
-                        self._report_error(f"{path}: {item.error}")
-                except OSError as exc:
-                    self._report_error(f"{path}: {exc}")
-                    if self.check_files or self.folder:
-                        continue
-                    item = ScannedFile(path, error=str(exc))
+                key = self._key(path)
+                if key is None or key in seen:
+                    continue
+                item = self._read_file(path)
                 if self._stopping():
                     break
-                seen.add(key)
-                self.scanned_count += 1
+                if item is None:
+                    continue
+                if self.deduplicate:
+                    seen.add(key)
                 pending.append(item)
                 if len(pending) == 64:
-                    self.batch.emit(self.generation, pending)
+                    self._deliver(pending)
                     pending = []
-            if pending and not self._stopping():
-                self.batch.emit(self.generation, pending)
+        except OSError as exc:
+            self._directory_error(exc)
         except Exception as exc:
+            logging.getLogger(__name__).exception("扫描文件时发生异常")
             self._report_error(str(exc))
+        finally:
+            # 枚举中断时仍交付已读取的文件，用户主动取消时则丢弃尚未交付的一批。
+            if pending and not self._stopping():
+                self._deliver(pending)
+            if self.error_count:
+                self.failed.emit(self.generation, self.last_error)

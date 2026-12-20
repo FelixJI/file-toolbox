@@ -30,7 +30,7 @@ flowchart TD
     C --> D["生成并展示计划"]
     D -->|"没有 --yes"| E["安全退出"]
     D -->|"传入 --yes"| F["执行重命名"]
-    F --> G["历史 / 备份 / 恢复"]
+    F --> G["记录成功改名的文件 / 按历史撤销"]
     C --> H["tests 中的相邻回归测试"]
 ```
 
@@ -54,6 +54,8 @@ flowchart TD
 3. 找到后台 worker/thread 的边界，确认耗时操作不会阻塞 UI。
 4. 追踪计划、进度和错误如何回到界面。
 5. 对照 GUI 测试，确认信号、状态和取消路径。
+
+以重命名和内容替换为例，`gui/operation_workspace.py` 布局文件列表、规则和预览，`gui/dialogs/operation_dialog.py` 负责把拖放、选中和行移动同步到输入与规则列表。`gui/controllers/operation_params.py` 只依赖输入协议，Qt 对话框实现位于 `gui/dialogs/qt_prompter.py`。首页和导航栏通过 `gui/tool_icons.py` 共用工具图标。可从 `tests/test_operation_workflow.py` 对照界面顺序、预览和最终落盘结果。
 
 不要从 `gui/generated` 学业务逻辑；那里只应包含由 `.ui` 派生（uic 再生）或人工手写维护（HANDMADE 白名单）的纯布局代码。
 
@@ -88,6 +90,8 @@ flowchart TD
 可用/缺失/检测失败三态（复用 `core/batch_pdf/engine_manager.py` 的注册表预筛
 与真实 Dispatch 证据，不新造缓存）。预筛命中只展示"检测到"，不冒称真实
 COM 可用；各 kind 独立探测，Word 缺失不能否定 Excel/PPT。
+
+内容替换由 `core/batch_replace/service.py` 组织。文本处理器在预览时按顺序模拟规则，写入前通过 `staged_write.py` 复核原件并排他提交。Word 的预览和执行共用 `_word_ranges`，Excel 按单元格类型保护公式。`office_rules.py` 共用批处理、单文件规则执行、取消和关闭逻辑。排队和只读预检期间文件都可能变化，打开可写文档前会复核源文件状态。旧格式升级也通过 `staged_write.py` 提交。真机回读用例见 `tests/test_word_text_ranges.py`、`tests/test_excel_password_access.py` 和 `tests/test_excel_legacy_print_layout.py`，分别通过 `FILE_TOOLBOX_REAL_WORD=1`、`FILE_TOOLBOX_REAL_EXCEL=1` 启用。
 
 Markdown 转 Word / Excel 走 `core/markdown_convert.py`，使用内置 Pandoc 和
 `markdown-it-py` / `openpyxl`，不经过 COM。CLI 为 `markdown-convert`，GUI 为“Markdown转换”。

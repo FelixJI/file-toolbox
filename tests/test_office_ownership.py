@@ -353,9 +353,9 @@ def test_replace_service_rejects_overlapping_batch_and_close(monkeypatch, tmp_pa
         if len(calls) == 1:
             entered.set()
             assert release.wait(5)
-        return 1
+        return 1, True
 
-    monkeypatch.setattr(service, "_count_matches", count)
+    monkeypatch.setattr(service._text_handler, "preview_file", count)
 
     def preview():
         try:
@@ -454,6 +454,7 @@ def test_saved_word_result_survives_cancel_or_close_failure(monkeypatch, tmp_pat
         cancel_check=cancelled.is_set,
     )
     written_document.Save.assert_called_once_with()
+    written_document.Close.assert_called_once_with(False)
     assert result["success_count"] == 1 and result["total_replacements"] == 1
     assert any(
         ("取消" if close_behavior == "cancel" else "controlled close failure") in error

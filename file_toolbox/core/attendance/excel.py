@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import re
+import traceback
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 from pathlib import Path
@@ -109,7 +110,7 @@ class ExcelComAdapter:
     """通过隔离 Microsoft Excel COM 会话读源并写模板副本。"""
 
     def validate_template(self, template_path: Path, plan: AttendancePlan) -> tuple[str, ...]:
-        with _excel_workbook(template_path, read_only=True) as (_, workbook):
+        def validate(_app: Any, workbook: Any) -> tuple[str, ...]:
             sheet_names = _worksheet_names(workbook)
             available_sheets = {name.casefold(): name for name in sheet_names}
             pairs = [(plan.target.detail_sheet, plan.target.summary_sheet)]
@@ -178,6 +179,8 @@ class ExcelComAdapter:
                     )
             return sheet_names
 
+        return _run_excel(template_path, validate, read_only=True)
+
     def read_source(
         self,
         source_path: Path,
@@ -186,10 +189,8 @@ class ExcelComAdapter:
         cancel_check: CancelCheck | None = None,
     ) -> SourceAttendance:
         employees: list[EmployeeAttendance] = []
-        with _excel_workbook(source_path, read_only=True, cancel_check=cancel_check) as (
-            _,
-            workbook,
-        ):
+
+        def read(_app: Any, workbook: Any) -> None:
             sheet = _excel_call(lambda: workbook.Worksheets(layout.sheet_name))
             group_start = layout.attendance_group_start
             for offset in range(MAX_EMPLOYEES):
@@ -294,6 +295,7 @@ class ExcelComAdapter:
             else:
                 raise ValueError(f"员工数超过安全上限 {MAX_EMPLOYEES}")
 
+        _run_excel(source_path, read, read_only=True, cancel_check=cancel_check)
         if not employees:
             raise ValueError("源工作表未读取到员工姓名")
         departments = {item.department.strip() for item in employees if item.department.strip()}
@@ -313,10 +315,8 @@ class ExcelComAdapter:
             layout.name_start,
             layout.employee_id_start,
         )
-        with _excel_workbook(roster_path, read_only=True, cancel_check=cancel_check) as (
-            _,
-            workbook,
-        ):
+
+        def read(_app: Any, workbook: Any) -> None:
             sheet = _excel_call(lambda: workbook.Worksheets(layout.sheet_name))
             used = _excel_call(lambda: sheet.UsedRange)
             last_row = (
@@ -377,6 +377,8 @@ class ExcelComAdapter:
                 employees.append(RosterEmployee(employee_id, name, department, group, source_row))
                 if len(employees) > MAX_EMPLOYEES:
                     raise ValueError(f"名单员工数超过安全上限 {MAX_EMPLOYEES}")
+
+        _run_excel(roster_path, read, read_only=True, cancel_check=cancel_check)
         if not employees:
             raise ValueError("人员名单未读取到有效人员")
         if len(employees) > MAX_EMPLOYEES:
@@ -390,10 +392,7 @@ class ExcelComAdapter:
         prepared: PreparedAttendance,
         cancel_check: CancelCheck | None = None,
     ) -> None:
-        with _excel_workbook(staging_path, read_only=False, cancel_check=cancel_check) as (
-            app,
-            workbook,
-        ):
+        def write(app: Any, workbook: Any) -> None:
             _excel_call(lambda: setattr(app, "ScreenUpdating", False))
             if bool(_excel_call(lambda: workbook.ReadOnly)):
                 raise ValueError("Excel 以只读方式打开了结果副本")
@@ -414,6 +413,8 @@ class ExcelComAdapter:
             _raise_if_cancelled(cancel_check)
             _excel_call(lambda: app.CalculateFullRebuild())
             _excel_call(lambda: workbook.Save())
+
+        _run_excel(staging_path, write, read_only=False, cancel_check=cancel_check)
 
 
 def _prepare_group_sheets(
@@ -653,6 +654,28 @@ def _open_workbook(app: Any, path: Path, *, read_only: bool) -> Any:
             IgnoreReadOnlyRecommended=True,
         )
     )
+
+
+def _run_excel[T](
+    path: Path,
+    operation: Callable[[Any, Any], T],
+    *,
+    read_only: bool,
+    cancel_check: CancelCheck | None = None,
+) -> T:
+    """业务栈中的工作表、区域及会话引用必须先于 COM 线程反初始化释放。"""
+    with _excel_workbook(path, read_only=read_only, cancel_check=cancel_check) as handles:
+        try:
+            return operation(*handles)
+        except Exception as error:
+            # 闭包可通过异常堆栈把 COM 代理带到调用线程。退出会话前断开引用。
+            error.add_note(
+                "Excel 操作调用栈：\n" + "".join(traceback.format_tb(error.__traceback__))
+            )
+            error.__traceback__ = None
+            raise
+        finally:
+            del handles
 
 
 @contextlib.contextmanager

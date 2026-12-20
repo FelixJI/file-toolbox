@@ -6,6 +6,8 @@
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
@@ -40,19 +42,17 @@ def test_load_missing_file_returns_empty(svc):
     assert svc.templates == {}
 
 
-def test_load_bad_json_returns_empty(tmp_path):
+def test_invalid_json_is_reported(tmp_path):
     cfg = tmp_path / "templates.json"
     cfg.write_text("{not valid json", encoding="utf-8")
     svc = RenameTemplateService(config_path=cfg)
-    # 损坏 JSON 应回退为空字典而非抛出
-    assert svc.templates == {}
+    with pytest.raises(OSError, match="模板"):
+        svc.get_all_templates()
 
 
-def test_templates_lazy_loaded_once(svc, tmp_path):
-    # _templates 初始为 None,首次访问才加载
-    assert svc._templates is None
-    _ = svc.templates
-    assert svc._templates is not None
+def test_templates_loaded_on_demand(svc, tmp_path):
+    # 构造不建文件，后续访问以文件中最新内容为准。
+    assert not svc.config_path.exists()
     # add_template 写文件后,磁盘应包含刚添加的模板
     assert svc.add_template("t1", _ops()) is True
     on_disk = json.loads((tmp_path / "templates.json").read_text(encoding="utf-8"))
@@ -255,3 +255,100 @@ def test_import_template_data_without_operations_rejected(svc, tmp_path):
     )
     assert svc.import_template(str(bad2)) is None
     assert not svc.template_exists("t2")
+
+
+def test_saved_template_is_detached_from_unsaved_editor_changes(svc):
+    rules = [{"type": "add_prefix", "params": {"text": "初稿"}}]
+    assert svc.add_template("方案", rules)
+    rules[0]["params"]["text"] = "误改"
+    rules.append({"type": "add_suffix", "params": {"text": "尾"}})
+    saved = svc.get_all_templates()[0]
+    assert saved["operations"] == [{"type": "add_prefix", "params": {"text": "初稿"}}]
+    saved["operations"].clear()
+    assert svc.get_template("方案")["operations"][0]["params"]["text"] == "初稿"
+
+
+def test_two_editors_preserve_each_others_changes(svc):
+    other = RenameTemplateService(svc.config_path)
+    assert not other.template_exists("甲")
+    assert svc.add_template("甲", _ops("a"))
+    assert other.add_template("乙", _ops("b"))
+    assert not svc.add_template("乙", _ops("c"))
+    readers = [svc, other, RenameTemplateService(svc.config_path)]
+    for reader in readers:
+        assert reader.get_template("甲")["operations"] == _ops("a")
+        assert reader.get_template("乙")["operations"] == _ops("b")
+
+
+def test_invalid_store_is_never_replaced_when_saving(svc):
+    svc.config_path.write_text("{broken", encoding="utf-8")
+    with pytest.raises(OSError, match="模板"):
+        svc.add_template("新方案", _ops())
+    assert svc.config_path.read_text(encoding="utf-8") == "{broken"
+
+
+def test_failed_commit_leaves_disk_and_editor_consistent(svc, monkeypatch):
+    def denied(*args):
+        raise PermissionError("只读")
+
+    assert svc.add_template("原方案", _ops())
+    monkeypatch.setattr("os.replace", denied)
+    with pytest.raises(OSError, match="只读"):
+        svc.update_template("原方案", _ops("误改"))
+    assert svc.get_template("原方案")["operations"] == _ops()
+    assert RenameTemplateService(svc.config_path).get_template("原方案")["operations"] == _ops()
+    assert {p.name for p in svc.config_path.parent.iterdir()} <= {
+        "templates.json",
+        "templates.json.lock",
+    }
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        {"template_name": 1, "template_data": {"operations": _ops()}},
+        {"template_name": "x", "template_data": ["bad"]},
+        {"template_name": "x", "template_data": {"operations": [None]}},
+        {
+            "template_name": "x",
+            "template_data": {"operations": [{"type": "add_prefix", "params": []}]},
+        },
+    ],
+)
+def test_bad_import_structure_does_not_damage_saved_rules(svc, tmp_path, payload):
+    assert svc.add_template("保留", _ops())
+    incoming = tmp_path / "incoming.json"
+    incoming.write_text(json.dumps(payload), encoding="utf-8")
+    assert svc.import_template(str(incoming)) is None
+    assert [item["name"] for item in svc.get_all_templates()] == ["保留"]
+
+
+def test_simultaneous_additions_re_read_after_lock(svc, monkeypatch, store_lock_probe):
+    contended, progressed = store_lock_probe
+    other = RenameTemplateService(svc.config_path)
+    writing, release = Event(), Event()
+    save = svc._save
+
+    def paused_save(templates):
+        writing.set()
+        assert release.wait(5)
+        save(templates)
+
+    def add_second():
+        try:
+            return other.add_template("乙", _ops("乙"))
+        finally:
+            progressed.set()
+
+    monkeypatch.setattr(svc, "_save", paused_save)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(svc.add_template, "甲", _ops("甲"))
+        try:
+            assert writing.wait(5)
+            second = pool.submit(add_second)
+            assert progressed.wait(5) and contended.is_set()
+        finally:
+            release.set()
+        assert first.result() and second.result()
+    assert set(svc.templates) == {"甲", "乙"}

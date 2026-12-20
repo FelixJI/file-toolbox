@@ -30,9 +30,12 @@ class BaseOperationService(ABC):
         if not operations:
             return False, "至少需要一个操作"
 
+        allowed = self.get_operation_types()
         for idx, operation in enumerate(operations):
+            if not isinstance(operation, dict) or not isinstance(operation.get("params", {}), dict):
+                return False, f"操作 {idx + 1}: 规则和参数必须是对象"
             op_type = operation.get("type")
-            if op_type not in self.get_operation_types():
+            if not isinstance(op_type, str) or op_type not in allowed:
                 return False, f"操作 {idx + 1}: 无效的操作类型"
 
             valid, msg = self._validate_params(operation, idx)

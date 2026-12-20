@@ -14,8 +14,9 @@ Office 引用由 handler 在创建线程释放；service.close 仅清理本服�
 from __future__ import annotations
 
 from copy import deepcopy
+from os import stat_result
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QWidget
@@ -23,6 +24,10 @@ from PySide6.QtWidgets import QWidget
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.office_session import ComSession
 from file_toolbox.common.operation_errors import HistorySaveError
+from file_toolbox.core.batch_replace.types import OFFICE_FORMATS
+
+if TYPE_CHECKING:
+    from file_toolbox.core.batch_replace import ContentReplaceService
 
 
 class _ReplaceWorker(QThread, LoggableMixin):
@@ -53,7 +58,7 @@ class ReplacePreviewWorker(_ReplaceWorker):
     """预览(统计匹配,不改文件)后台线程。
 
     信号(跨线程安全投递回主线程):
-      preview_ok(object) — dict[Path, dict[str, Any]],与 service.preview_replace 同形
+      preview_ok(object) — dict[Path, ReplacePreview]，与 service.preview_replace 同形
       failed(str)        — 错误信息(中文友好)
     """
 
@@ -61,9 +66,9 @@ class ReplacePreviewWorker(_ReplaceWorker):
 
     def __init__(
         self,
-        svc: Any,
+        svc: ContentReplaceService,
         files: list[Path],
-        operations: list[dict[str, Any]],
+        operations: list[dict[str, object]],
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -98,22 +103,26 @@ class ReplaceExecuteWorker(_ReplaceWorker):
     """
 
     progress = Signal(int, int)
+    paths_upgraded = Signal(object)  # 仅包含本批次实际完成升级的旧路径和新路径
     execute_ok = Signal(int, int, list)
     warning = Signal(str)
 
     def __init__(
         self,
-        svc: Any,
+        svc: ContentReplaceService,
         files: list[Path],
-        operations: list[dict[str, Any]],
+        operations: list[dict[str, object]],
         keep_new_format: bool = False,
         parent: QWidget | None = None,
+        *,
+        preview_stats: dict[Path, stat_result] | None = None,
     ) -> None:
         super().__init__(parent)
         self._svc = svc
         self._files = list(files)
         self._operations = deepcopy(operations)
         self._keep_new_format = keep_new_format
+        self._preview_stats = dict(preview_stats or {})
         self._processed = 0
         self.cancellation_uncertain = False
         self.all_inputs_written = False
@@ -130,7 +139,7 @@ class ReplaceExecuteWorker(_ReplaceWorker):
             self._progress(written, total)  # 已保存的文件数是可证实的下界。
         if self._processed >= total:
             self.cancellation_observed = False
-        elif any(path.suffix.lower() not in (".txt", ".md") for path in self._files):
+        elif any(path.suffix.lower() in OFFICE_FORMATS for path in self._files):
             # Office 回调发生在文件开始前，且批次收尾的检查点会跳过满进度通知。
             # 返回值不含未修改文件数，不能证明有文件因取消而未完成。
             self.cancellation_observed = False
@@ -148,6 +157,8 @@ class ReplaceExecuteWorker(_ReplaceWorker):
                         self._files,
                         self._operations,
                         keep_new_format=self._keep_new_format,
+                        preview_stats=self._preview_stats,
+                        on_upgraded=self.paths_upgraded.emit,
                         progress_callback=self._progress,
                         cancel_check=self._cancel_check,
                     )

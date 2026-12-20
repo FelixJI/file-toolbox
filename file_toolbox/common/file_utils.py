@@ -1,8 +1,26 @@
 """文件工具函数(不依赖 Qt)。"""
 
+import os
+from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+
+def verify_file_version(
+    expected: os.stat_result | None,
+    current: os.stat_result,
+    message: str = "文件在预览后已变化，已跳过，请重新预览",
+) -> None:
+    """拒绝预览或暂存之后被替换、改写或增加硬链接的文件。"""
+    if expected is None:
+        return
+    if not os.path.samestat(expected, current) or (
+        expected.st_mtime_ns,
+        expected.st_size,
+        expected.st_nlink,
+    ) != (current.st_mtime_ns, current.st_size, current.st_nlink):
+        raise OSError(message)
 
 
 def format_file_size(size: int | float) -> str:
@@ -74,11 +92,21 @@ def expand_files(files: list[Path], directory: Path | None, recursive: bool) -> 
             result.extend(p for p in directory.rglob("*") if p.is_file())
         else:
             result.extend(p for p in directory.iterdir() if p.is_file())
+    return list(unique_paths(result))
+
+
+def unique_paths(
+    paths: Iterable[Path], cancel_check: Callable[[], bool] | None = None
+) -> Iterator[Path]:
+    """保留首次输入的路径和顺序。不可解析的文件留给逐文件检查报告。"""
     seen: set[Path] = set()
-    unique: list[Path] = []
-    for p in result:
-        rp = p.resolve()
-        if rp not in seen:
-            seen.add(rp)
-            unique.append(p)
-    return unique
+    for path in paths:
+        if cancel_check and cancel_check():
+            return
+        try:
+            key = path.resolve()
+        except OSError:
+            key = path.absolute()
+        if key not in seen:
+            seen.add(key)
+            yield path

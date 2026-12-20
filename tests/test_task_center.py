@@ -116,7 +116,7 @@ def test_cancelled_replace_preview_does_not_render_an_older_rule(workspace, monk
     page._do_refresh_preview()
     worker = page.worker
     assert entered.wait(5)
-    page._refresh_op_list()
+    page._refresh_operation_list()
     page.ui.list_operations.setCurrentRow(0)
     page._edit_operation()
     assert page.operations[0]["params"]["find"] == "other"
@@ -128,8 +128,7 @@ def test_cancelled_replace_preview_does_not_render_an_older_rule(workspace, monk
     finish(worker)
     wait_page(page)
     assert "未应用到当前预览" in latest(win, "replace").summary
-    model = page.ui.table_preview.model()
-    assert all(cell(page.ui.table_preview, i, 2) != "old" for i in range(model.rowCount()))
+    assert page.ui.table_preview.model().rowCount() == 0
 
 
 @pytest.mark.parametrize("clear", [False, True])
@@ -790,3 +789,60 @@ def test_task_list_spacing_and_two_digit_count_in_compact_rail(workspace, app, m
     assert button.text() == "任务中心" and not button.icon().isNull()
     win._navigation._toggle.click()
     assert button.text() == "" and not button.icon().isNull()
+
+
+def test_burst_progress_renders_latest_details_and_cannot_revive_finished_task(workspace, app):
+    from dataclasses import replace
+
+    from file_toolbox.gui.task_lifecycle import TaskSnapshot
+
+    make, _, _ = workspace
+    win = make()
+    win._navigation._tasks.click()
+    center = win._task_center
+    run = TaskSnapshot(8800, "replace", "替换", True, total=200)
+    win._on_session_task(run)
+    rendered = []
+    center.details.textChanged.connect(lambda: rendered.append(center.details.toPlainText()))
+    for i in range(1, 151):
+        win._on_session_task(replace(run, current=i, detail=f"进度 {i}"))
+    until(lambda: center.progress.value() == 150)
+    assert len(rendered) == 1
+    assert "进度 150" in rendered[-1]
+    win.navigate_to(None)
+    for i in range(151, 190):
+        win._on_session_task(replace(run, current=i, detail=f"进度 {i}"))
+    app.processEvents()
+    assert len(rendered) == 1
+    win._navigation._tasks.click()
+    assert center.progress.value() == 189
+    win._on_session_task(replace(run, current=190, detail="旧进度"))
+    win._on_session_task(
+        replace(run, current=200, finished=True, outcome=TaskOutcome.SUCCEEDED, summary="全部完成")
+    )
+    app.processEvents()
+    assert "全部完成" in center.details.toPlainText()
+    assert not center.btn_cancel.isVisible()
+    assert not center.btn_cancel.isEnabled() and center.progress.value() == 200
+    win._on_session_task(replace(run, current=195, detail="过期的进度"))
+    app.processEvents()
+    assert "全部完成" in center.details.toPlainText()
+    assert run.sequence not in win._active_session_tasks
+    win._on_session_task(
+        replace(run, sequence=8801, finished=True, outcome=TaskOutcome.SUCCEEDED, warning="有重名")
+    )
+    app.processEvents()
+    assert center.tasks.header().sectionSize(2) >= center.tasks.sizeHintForColumn(2)
+
+
+def test_empty_task_center_can_return_to_the_open_page(workspace):
+    make, _, _ = workspace
+    win = make()
+    win.navigate_to("rename")
+    page = win._rename_tab
+    win._navigation._tasks.click()
+    center = win._task_center
+    assert center._back.isVisible() and not center.tasks.isVisible()
+    assert not center.btn_cancel.isVisible()
+    center._back.click()
+    assert win._current_tool_id == "rename" and win._rename_tab is page

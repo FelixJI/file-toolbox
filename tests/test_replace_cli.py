@@ -235,3 +235,24 @@ def test_replace_no_backup_flag_skips_backup(tmp_path, monkeypatch):
     assert f.read_text(encoding="utf-8") == "bar"
     # --no-backup 不生成备份
     assert len(list(backup_dir.glob("*.txt"))) == 0
+
+
+def test_replace_preview_fails_clearly_on_invalid_group_and_keeps_source(tmp_path):
+    source = tmp_path / "内容.txt"
+    source.write_bytes(b"foo")
+    result = runner.invoke(
+        app, ["replace", str(source), "--op", r"regex_replace:pattern=(foo),replace=\2"]
+    )
+    assert result.exit_code == 1
+    assert "分组" in result.output and "0 处匹配" not in result.output
+    assert source.read_bytes() == b"foo"
+
+
+def test_preview_with_no_backup_shows_the_actual_write_policy(tmp_path):
+    source = tmp_path / "内容.txt"
+    source.write_bytes(b"foo")
+    result = runner.invoke(
+        app, ["replace", str(source), "--op", "simple_replace:find=foo,replace=bar", "--no-backup"]
+    )
+    assert result.exit_code == 0 and "不备份" in result.output
+    assert source.read_bytes() == b"foo"
