@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from file_toolbox.core.batch_rename import FileRenameService
 
 
@@ -164,6 +166,31 @@ def test_validate_add_number_digits_negative_invalid():
 
     ok, msg = _validate_add_number({"params": {"digits": -2}}, 1)
     assert ok is False
+
+
+def test_overwide_counter_is_rejected_before_padding_or_writing(tmp_path):
+    from file_toolbox.core.rename_execution import PlanState
+
+    source = tmp_path / "清单.txt"
+    source.write_text("原内容", encoding="utf-8")
+    operation = {"type": "add_number", "params": {"digits": 256}}
+    service = _svc()
+    ok, detail = service.validate_operations([operation])
+    assert not ok and "位数" in detail and "255" in detail
+    plan = service.plan_operations([source], [operation])[source]
+    assert plan.state == PlanState.INVALID and "位数" in plan.detail
+    assert source.read_text(encoding="utf-8") == "原内容"
+
+
+@pytest.mark.parametrize(
+    ("mode", "value", "hint"),
+    [("prefix", "-1", "数量"), ("suffix", "三", "数量"), ("middle", "2", "范围")],
+)
+def test_invalid_deletion_never_looks_like_a_successful_noop(mode, value, hint):
+    ok, detail = _svc().validate_operations(
+        [{"type": "delete_chars", "params": {"delete_type": mode, "value": value}}]
+    )
+    assert not ok and hint in detail
 
 
 def test_validate_add_number_custom_empty_template():

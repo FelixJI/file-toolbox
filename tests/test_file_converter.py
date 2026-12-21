@@ -1,16 +1,4 @@
-"""FileConverterService 公共方法的单元测试。
-
-`_convert_legacy_format` 标注 `# pragma: no cover`(真 COM 路径),但三个公共包装
-(convert_doc_to_docx / convert_xls_to_xlsx / auto_convert_if_needed)与
-cleanup_temp_files / close / __del__ 可测。
-
-策略:
-- 非 Windows 平台路径(直接返回失败)— 本机 win32 不走,需 mock sys.platform。
-- 包装方法构造 _LegacySpec 后委托 _convert_legacy_format;后者整体 pragma,
-  但包装方法自身行(Spec 构造 + return)会执行到委托点。
-- auto_convert_if_needed 按后缀路由(doc→doc_to_docx, xls→xls_to_xlsx, else 不转换)。
-- cleanup_temp_files 覆盖:正常删除 / 锁定重试 / 异常静默 / 解释器关闭早退。
-"""
+"""文件转换与清理契约。模拟 COM 接口，临时文件和输出提交使用实际文件系统。"""
 
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -312,15 +300,135 @@ def test_close_calls_cleanup(tmp_path):
     assert svc.temp_files == []
 
 
-def test_del_does_nothing():
-    """__del__ 是空实现,不应抛异常。"""
-    svc = FileConverterService()
-    # 直接调用 __del__ 验证不抛
-    svc.__del__()
+@pytest.fixture
+def conversion(monkeypatch, tmp_path):
+    from file_toolbox.core.batch_replace import file_converter
+
+    source = tmp_path / "source.doc"
+    source.write_bytes(b"original")
+    output = source.with_suffix(".docx")
+    app = MagicMock()
+    app.Documents.Count = 0
+    document = app.Documents.Open.return_value
+    monkeypatch.setattr(file_converter, "init_office_app", lambda _: app)
+    service = FileConverterService()
+    yield service, source, output, app, document
+    service.close(strict=True)
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_explicit_conversion_does_not_replace_a_concurrent_output(conversion, existing):
+    service, source, output, _, document = conversion
+    if existing:
+        output.write_bytes(b"earlier output")
+
+    def save(path, **_):
+        Path(path).write_bytes(b"converted")
+        output.write_bytes(b"external change")
+
+    document.SaveAs2.side_effect = save
+    success, result, error = service.convert_doc_to_docx(source, output)
+    assert not success and result == source and str(output) in error
+    assert output.read_bytes() == b"external change"
+    assert source.read_bytes() == b"original"
+    document.Close.assert_called_once_with(False)
+    service.close(strict=True)
+    assert set(source.parent.iterdir()) == {source, output}
+
+
+@pytest.mark.parametrize("save_fails", [False, True])
+def test_conversion_closes_once_and_keeps_all_error_causes(conversion, save_fails):
+    service, source, output, app, document = conversion
+    output.write_bytes(b"previous")
+
+    def save(path, **_):
+        Path(path).write_bytes(b"partial")
+        if save_fails:
+            raise OSError("save denied")
+
+    document.SaveAs2.side_effect = save
+    document.Close.side_effect = RuntimeError("close denied")
+    app.Quit.side_effect = RuntimeError("quit denied")
+    success, result, error = service.convert_doc_to_docx(source, output)
+    document.Close.assert_called_once_with(False)
+    assert not success and result == source
+    assert "close denied" in error and "quit denied" in error
+    assert ("save denied" in error) is save_fails
+    assert output.read_bytes() == b"previous" and source.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("same_path", [True, False], ids=["same-input", "directory"])
+def test_conversion_rejects_unsafe_destinations_before_opening_office(conversion, same_path):
+    service, source, _, app, _ = conversion
+    destination = source if same_path else source.parent
+    success, result, error = service.convert_doc_to_docx(source, destination)
+    assert not success and result == source and error
+    app.Documents.Open.assert_not_called()
+    assert source.read_bytes() == b"original"
+
+
+def test_successful_preview_owns_just_its_temporary_file(conversion):
+    service, source, sibling, _, document = conversion
+    sibling.write_bytes(b"existing")
+    document.SaveAs2.side_effect = lambda path, **_: Path(path).write_bytes(b"preview")
+    success, result, error = service.convert_doc_to_docx(source)
+    assert success and not error and result.read_bytes() == b"preview"
+    assert result != sibling and result != source
+    service.close(strict=True)
+    assert not result.exists()
+    assert sibling.read_bytes() == b"existing" and source.read_bytes() == b"original"
+
+
+def test_empty_office_output_never_replaces_completed_file(conversion):
+    service, source, output, _, _ = conversion
+    output.write_bytes(b"completed")
+    success, result, error = service.convert_doc_to_docx(source, output)
+    assert not success and result == source and "未生成" in error
+    assert output.read_bytes() == b"completed"
+
+
+def test_failed_com_session_release_cannot_publish_a_conversion(conversion, monkeypatch):
+    from file_toolbox.core.batch_replace import file_converter
+
+    service, source, output, _, document = conversion
+    output.write_bytes(b"previous")
+    document.SaveAs2.side_effect = lambda path, **_: Path(path).write_bytes(b"converted")
+    session = MagicMock()
+    session.__exit__.side_effect = RuntimeError("session release failed")
+    monkeypatch.setattr(file_converter, "ComSession", lambda: session)
+    success, result, error = service.convert_doc_to_docx(source, output)
+    assert not success and result == source and "session release failed" in error
+    document.Close.assert_called_once_with(False)
+    assert output.read_bytes() == b"previous"
+
+
+@pytest.mark.parametrize("missing", ["Windows", "pywin32"])
+def test_conversion_without_office_runtime_does_not_create_files(tmp_path, monkeypatch, missing):
+    import sys
+    from types import SimpleNamespace
+
+    from file_toolbox.core.batch_replace import file_converter
+
+    source = tmp_path / "report.doc"
+    source.write_bytes(b"old")
+    monkeypatch.setattr(
+        file_converter,
+        "sys",
+        SimpleNamespace(platform="linux" if missing == "Windows" else "win32"),
+    )
+    if missing == "pywin32":
+        monkeypatch.setitem(sys.modules, "pythoncom", None)
+    start = MagicMock()
+    monkeypatch.setattr(file_converter, "init_office_app", start)
+    service = FileConverterService()
+    ok, path, message = service.convert_doc_to_docx(source, source.with_suffix(".docx"))
+    assert not ok and path == source and missing in message
+    start.assert_not_called()
+    assert list(tmp_path.iterdir()) == [source]
 
 
 # ---------------------------------------------------------------------------
-# cleanup_temp_files:解释器关闭早退分支(#pragma 难触发的防御路径)
+# cleanup_temp_files:解释器关闭早退分支
 # cleanup_temp_files 内部 `import sys`(已缓存),故注入伪造 sys 到 sys.modules
 # 使内置 import 拿到我们的桩。
 # ---------------------------------------------------------------------------

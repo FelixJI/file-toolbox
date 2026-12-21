@@ -6,7 +6,6 @@
 from file_toolbox.gui.controllers.operation_params import (
     OperationParamCollector,
     PromptCancelled,
-    Prompter,
 )
 
 
@@ -23,6 +22,13 @@ class StubPrompter:
         self.text_calls: list = []
         self.int_calls: list = []
         self.item_calls: list = []
+
+    def get_replacement(self, *, regex, find, replacement, case_sensitive):
+        return (
+            self.get_text("替换", "查找", find),
+            self.get_text("替换", "替换为", replacement or ""),
+            case_sensitive,
+        )
 
     def get_text(self, title, label, text=""):
         self.text_calls.append((title, label, text))
@@ -105,11 +111,10 @@ def test_collect_replace_text_empty_find_returns_none():
     assert c.collect("replace_text") is None
 
 
-def test_collect_replace_text_cancel_replace_keeps_empty():
-    """find 有值但 replace 阶段取消 → replace 为空串(不返回 None)。"""
-    c = _collector(text=["旧"])  # 第二次 get_text 队列空 → PromptCancelled
-    result = c.collect("replace_text")
-    assert result == {"find": "旧", "replace": ""}
+def test_collect_replace_text_cancel_replacement_aborts_edit():
+    """取消编辑时应保留原有替换规则。"""
+    c = _collector(text=["旧"])
+    assert c.collect("replace_text", existing={"replace": "保留"}) is None
 
 
 def test_collect_replace_text_replace_empty_allowed():
@@ -134,11 +139,10 @@ def test_collect_regex_replace_preserves_ignore_case():
     assert result == {"pattern": r"\d+", "replace": "X", "ignore_case": True}
 
 
-def test_collect_regex_replace_cancel_replace_keeps_empty():
-    """pattern 有值但 replace 阶段取消 → replace 为空串(不返回 None)。"""
-    c = _collector(text=[r"\d+"])  # 第二次 get_text 队列空 → PromptCancelled
-    result = c.collect("regex_replace")
-    assert result == {"pattern": r"\d+", "replace": "", "ignore_case": False}
+def test_collect_regex_replace_cancel_replacement_aborts_edit():
+    """取消编辑时应保留原有替换规则。"""
+    c = _collector(text=["旧"])
+    assert c.collect("regex_replace", existing={"replace": "保留"}) is None
 
 
 def test_collect_regex_replace_replace_empty_allowed():
@@ -161,7 +165,7 @@ def test_collect_add_number_cancelled_returns_none():
 
 
 def test_collect_delete_chars():
-    c = _collector(items=["prefix"], text=["3"])
+    c = _collector(items=["开头的字符"], text=["3"])
     assert c.collect("delete_chars") == {"delete_type": "prefix", "value": "3"}
 
 
@@ -171,13 +175,7 @@ def test_collect_delete_chars_cancel_item_returns_none():
 
 
 def test_collect_delete_chars_cancel_value_returns_none():
-    """delete_chars:选了类型但 value 提示被取消 → **整体取消返回 None**(锁定当前行为)。
-
-    注:这与 _collect_replace_text 不同(replace 对 value 取消 try/except 保留空串)。
-    delete_chars 的 value get_text 未包 try,故取消直接抛 PromptCancelled → collect 返回 None。
-    锁定该不一致:未来若统一为「value 取消保留空串」,该测试应变红提醒有意更新。
-    """
-    c = _collector(items=["suffix"], text=None)  # value 取消(队列空)
+    c = _collector(items=["末尾的字符"], text=None)
     assert c.collect("delete_chars") is None
 
 
@@ -233,11 +231,10 @@ def test_collect_simple_replace_preserves_case_sensitive():
     assert result == {"find": "旧", "replace": "新", "case_sensitive": True}
 
 
-def test_collect_simple_replace_cancel_replace_keeps_empty():
-    """find 有值但 replace 阶段取消 → replace 为空串(不返回 None)。"""
-    c = _collector(text=["旧"])  # 第二次 get_text 队列空 → PromptCancelled
-    result = c.collect("simple_replace")
-    assert result == {"find": "旧", "replace": "", "case_sensitive": False}
+def test_collect_simple_replace_cancel_replacement_aborts_edit():
+    """取消编辑时应保留原有替换规则。"""
+    c = _collector(text=["旧"])
+    assert c.collect("simple_replace", existing={"replace": "保留"}) is None
 
 
 def test_collect_simple_replace_replace_empty_allowed():
@@ -254,23 +251,36 @@ def test_collect_unknown_type_returns_none():
     assert c.collect("nonexistent_op") is None
 
 
-# ---------- Prompter Protocol 声明体(`...` 方法体)----------
+def test_replacement_case_option_maps_to_regex_ignore_case():
+    class SensitivePrompt(StubPrompter):
+        def get_replacement(self, *, regex, find, replacement, case_sensitive):
+            assert regex and find == "原" and replacement == "新" and case_sensitive
+            return find, replacement, False
 
-# Protocol 方法体的 `...` 是 Ellipsis 表达式语句,本身可执行:用一个继承 Protocol
-# 的具体子类调用其继承得到的方法体即可让覆盖计入(StubPrompter 定义了自己的方法,
-# 不会命中 Protocol 体内的 `...`)。此处验证 Protocol 声明的方法体可被调用且返回 None。
+    original = {"pattern": "原", "replace": "新"}
+    params = OperationParamCollector(SensitivePrompt()).collect("regex_replace", original)
+    assert params == {**original, "ignore_case": True}
+    assert "ignore_case" not in original
 
 
-def test_prompter_protocol_body_methods_return_none():
-    """Prompter Protocol 的三个 `...` 方法体经具体子类调用,均返回 None。
+def test_edit_prefills_delete_mode_and_preserves_template_options():
+    collector = _collector(items=["末尾的字符"], text=["3"])
+    assert collector.collect("delete_chars", {"delete_type": "suffix", "value": "1"}) == {
+        "delete_type": "suffix",
+        "value": "3",
+    }
+    _, _, labels, current, _ = collector._p.item_calls[0]
+    assert labels[current] == "末尾的字符"
+    params = {"start": 1000, "digits": 4, "position": "start", "format": "dash"}
+    editor = _collector(ints=[1001, 5])
+    assert editor.collect("add_number", params) == {**params, "start": 1001, "digits": 5}
+    assert params["start"] == 1000
+    assert editor._p.int_calls[0][-1] >= 1000
 
-    覆盖 operation_params.py 第 21/27/33 行(Protocol 方法体的 `...` 表达式语句)。
-    """
 
-    class _ConcretePrompter(Prompter):
-        pass
-
-    p = _ConcretePrompter()
-    assert p.get_text("t", "l") is None
-    assert p.get_int("t", "l") is None
-    assert p.get_item("t", "l", []) is None
+def test_counter_editor_can_preserve_negative_start_and_wide_padding():
+    collector = _collector(ints=[-7, 16])
+    existing = {"start": -7, "digits": 16, "format": "underscore"}
+    assert collector.collect("add_number", existing) == existing
+    for _title, _label, value, minimum, maximum in collector._p.int_calls:
+        assert minimum <= value <= maximum

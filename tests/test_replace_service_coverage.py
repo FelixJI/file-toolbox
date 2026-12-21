@@ -5,7 +5,7 @@
 - execute_replace 分组(docx/xlsx 分类 + 锁定跳过)与 Word/Excel 处理块
 - _read_file_content 调用 word/excel handler
 - close()(Task142 后只清理本服务临时文件,不再做进程扫描/强杀):
-  普通关闭委托 converter.close;严格关闭传播清理失败;_from_del 路径不做任何清理
+  普通关闭委托 converter.close，严格关闭传播清理失败。回收实例时不操作 Office。
 
 策略:用 MagicMock 替换 svc 的 handler/converter,避免真实 COM 操作。
 文本路径用真文件。
@@ -231,7 +231,7 @@ def test_execute_replace_word_handler_callback_invoked(tmp_path, monkeypatch):
 
     captured = {}
 
-    def fake_batch_replace(files, ops, keep_new, cancel, callback):
+    def fake_batch_replace(files, ops, keep_new, cancel, callback, *, source_stats):
         callback(0)  # 模拟 handler 调用进度回调
         captured["called"] = True
         return {"success_count": 1, "total_replacements": 1, "errors": []}
@@ -320,7 +320,7 @@ def test_execute_replace_excel_handler_callback_invoked(tmp_path, monkeypatch):
     svc = _svc_with_mocks()
     monkeypatch.setattr(svc, "_create_backup", lambda p: Path("bak"))
 
-    def fake_batch_replace(files, ops, keep_new, cancel, callback):
+    def fake_batch_replace(files, ops, keep_new, cancel, callback, *, source_stats):
         callback(0)
         return {"success_count": 1, "total_replacements": 1, "errors": []}
 
@@ -387,8 +387,6 @@ def test_execute_replace_mixed_files_all_groups(tmp_path, monkeypatch):
         p.write_bytes(b"fake")
     svc = _svc_with_mocks()
     monkeypatch.setattr(svc, "_create_backup", lambda p: Path("bak"))
-    svc._text_handler.read_content.return_value = "old old"
-    svc._text_handler.count_matches.return_value = 2
     svc._text_handler.replace_file.return_value = 2
     svc._word_handler.batch_replace.return_value = {
         "success_count": 1,
@@ -422,15 +420,14 @@ def test_read_file_content_docx_calls_word_handler(tmp_path):
     svc._word_handler.read_content.assert_called_once_with(f)
 
 
-def test_read_file_content_xlsx_calls_excel_handler(tmp_path):
-    """_read_file_content:.xlsx → 调 _excel_handler.read_content(行 475)。"""
-    f = tmp_path / "a.xlsx"
-    f.write_bytes(b"fake")
+def test_excel_preview_does_not_join_cells_or_erase_embedded_characters(tmp_path):
+    path = tmp_path / "a.xlsx"
+    path.touch()
     svc = _svc_with_mocks()
-    svc._excel_handler.read_content.return_value = "excel text"
-    content = svc._read_file_content(f)
-    assert content == "excel text"
-    svc._excel_handler.read_content.assert_called_once_with(f)
+    svc.converter.is_conversion_needed.return_value = False
+    svc._excel_handler.read_cells.return_value = ["old", "o\u200bld", "o", "ld"]
+    assert svc.preview_replace([path], [SIMPLE])[path]["match_count"] == 1
+    svc._excel_handler.read_cells.assert_called_once_with(path)
 
 
 def test_read_file_content_doc_suffix_calls_word_handler(tmp_path):
@@ -444,10 +441,10 @@ def test_read_file_content_doc_suffix_calls_word_handler(tmp_path):
 
 def test_read_file_content_empty_content_returns_empty(tmp_path):
     """_read_file_content:handler 返回空串 → 直接返回空(content falsy 分支,行 480)。"""
-    f = tmp_path / "a.txt"
+    f = tmp_path / "a.docx"
     f.write_bytes(b"")
     svc = _svc_with_mocks()
-    svc._text_handler.read_content.return_value = ""
+    svc._word_handler.read_content.return_value = ""
     assert svc._read_file_content(f) == ""
 
 
@@ -478,20 +475,13 @@ def test_close_strict_propagates_cleanup_failure():
     svc.converter.close.assert_called_once_with(strict=True)
 
 
-def test_close_from_del_skips_cleanup():
-    """close(_from_del=True):finalizer 路径不做任何清理(临时文件留给显式 close)。"""
+def test_releasing_service_does_not_run_implicit_cleanup():
+    """清理由显式 close 负责，回收服务时不跨线程操作转换器或删除文件。"""
     svc = _svc_with_mocks()
-
-    svc.close(_from_del=True)
-
-    svc.converter.close.assert_not_called()
-
-
-def test_del_calls_close_without_cleanup():
-    """__del__ 调用 close(_from_del=True)(不抛异常、不清理)。"""
-    svc = _svc_with_mocks()
-    svc.__del__()  # close 被 suppress,不抛
-    svc.converter.close.assert_not_called()
+    converter = svc.converter
+    del svc
+    converter.close.assert_not_called()
+    converter.cleanup_temp_files.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -533,7 +523,8 @@ def test_office_backup_failure_never_dispatches_file(tmp_path, monkeypatch, suff
     handler = svc._word_handler if suffix in (".doc", ".docx") else svc._excel_handler
     upgrade = suffix in (".doc", ".xls")
 
-    def write(received, operations, keep_new, cancel, callback):
+    def write(received, operations, keep_new, cancel, callback, *, source_stats):
+        assert list(source_stats) == received
         assert keep_new is upgrade and operations == [SIMPLE]
         for index, path in enumerate(received):
             callback(index)
@@ -612,3 +603,24 @@ def test_cancel_during_office_backup_stops_before_dispatch(
     getattr(svc, handler_name).batch_replace.assert_not_called()
     assert all(path.read_bytes() == b"before" for path in files)
     assert (2, 2) not in progress
+
+
+@pytest.mark.parametrize("name", ["report.docx", "report.xls"])
+def test_office_revision_changed_since_preview_never_reaches_backup_or_office(tmp_path, name):
+    source = tmp_path / name
+    source.write_bytes(b"before")
+    svc = _svc_with_mocks()
+    svc.converter.is_conversion_needed.return_value = False
+    svc._word_handler.read_content.return_value = "old"
+    svc._excel_handler.read_cells.return_value = ["old"]
+    preview = svc.preview_replace([source], [SIMPLE])[source]
+    assert not preview["failed"] and preview["match_count"] == 1
+    source.write_bytes(b"edited after preview")
+    svc._create_backup = MagicMock()
+    success, count, errors = svc.execute_replace(
+        [source], [SIMPLE], preview_stats={source: preview["source_stat"]}
+    )
+    assert success == count == 0 and "预览" in errors[0] and str(source) in errors[0]
+    svc._create_backup.assert_not_called()
+    svc._word_handler.batch_replace.assert_not_called()
+    svc._excel_handler.batch_replace.assert_not_called()

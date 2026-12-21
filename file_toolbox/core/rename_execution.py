@@ -3,6 +3,7 @@
 import ctypes
 import errno
 import os
+import stat
 import sys
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -10,6 +11,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
+from file_toolbox.common.file_utils import verify_file_version
 from file_toolbox.common.history import JsonHistoryStore
 
 
@@ -25,6 +27,7 @@ class PlanEntry:
     target: Path
     state: PlanState
     detail: str = ""
+    source_stat: os.stat_result | None = field(default=None, repr=False, compare=False)
 
     @property
     def message(self) -> str:
@@ -65,6 +68,12 @@ def plan_mapping(
     for source, target in mapping.items():
         if cancel_check and cancel_check():
             break
+        # 一次读取同时供普通文件检查、预览信息展示和执行前复核。
+        try:
+            info = source.stat(follow_symlinks=False)
+        except (OSError, ValueError) as error:
+            result[source] = PlanEntry(target, PlanState.INVALID, f"无法读取文件（{error}）")
+            continue
         detail = ""
         if source == target:
             state = PlanState.NOOP
@@ -73,8 +82,7 @@ def plan_mapping(
             or not target.name
             or any(c in target.name for c in "\\/:\x00")
             or (os.name == "nt" and os.path.isreserved(target.name))
-            or source.is_symlink()
-            or not source.is_file()
+            or not stat.S_ISREG(info.st_mode)
         ):
             state, detail = PlanState.INVALID, "仅支持同目录内普通文件的有效文件名"
         elif counts[path_key(target)] > 1 or os.path.lexists(target):
@@ -82,7 +90,7 @@ def plan_mapping(
             detail = "批内重复目标" if counts[path_key(target)] > 1 else "目标已存在"
         else:
             state = PlanState.READY
-        result[source] = PlanEntry(target, state, detail)
+        result[source] = PlanEntry(target, state, detail, info)
     return result
 
 
@@ -116,18 +124,21 @@ def rename_no_replace(source: Path, target: Path) -> None:
         raise OSError(code, os.strerror(code), str(target))
 
 
-def file_id(path: Path) -> list[int]:
-    """OS 文件编号由执行方记录、撤销方消费;编号缺失或不符时拒绝恢复。"""
-    stat = path.stat(follow_symlinks=False)
-    if path.is_symlink() or not path.is_file() or not stat.st_ino:
+def file_id(path: Path, expected: os.stat_result | None = None) -> list[int]:
+    """现有撤销记录需要系统文件编号。执行时用同一次读取复核已确认的源文件。"""
+    info = path.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode) or not info.st_ino:
         raise ValueError(f"无法确认普通文件身份: {path}")
-    return [stat.st_dev, stat.st_ino]
+    verify_file_version(expected, info)
+    return [info.st_dev, info.st_ino]
 
 
 def execute(
     mapping: dict[Path, Path],
     store: JsonHistoryStore | None,
     cancel_check: Callable[[], bool] | None = None,
+    *,
+    preview_stats: dict[Path, os.stat_result] | None = None,
 ) -> RenameResult:
     result = RenameResult()
     identities: dict[str, list[int]] = {}
@@ -144,7 +155,8 @@ def execute(
                 result.errors.append(f"{source}: {entry.message}")
                 continue
             try:
-                identity = file_id(source)
+                expected = preview_stats.get(source) if preview_stats else entry.source_stat
+                identity = file_id(source, expected)
                 if cancel_check and cancel_check():
                     result.cancelled = True
                     break

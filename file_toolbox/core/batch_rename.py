@@ -4,13 +4,14 @@ import re
 from collections.abc import Callable
 from datetime import datetime
 from enum import Enum
+from os import stat_result
 from pathlib import Path
 from typing import Any
 
 from file_toolbox.common.base_operation import BaseOperationService
 from file_toolbox.common.file_utils import get_file_info
 from file_toolbox.common.history import JsonHistoryStore
-from file_toolbox.common.op_schema import ParamRule, validate_params
+from file_toolbox.common.op_schema import ParamRule, regex_replacement_error, validate_params
 from file_toolbox.core.rename_execution import (
     PlanEntry,
     PlanState,
@@ -19,6 +20,15 @@ from file_toolbox.core.rename_execution import (
     plan_mapping,
     undo_record,
 )
+
+# 文件名本身受文件系统长度限制，先限制补零宽度，避免在检查结果前分配巨大的字符串。
+MAX_NUMBER_DIGITS = 255
+
+
+def _checked_digits(digits: int) -> int:
+    if not 1 <= digits <= MAX_NUMBER_DIGITS:
+        raise ValueError(f"序号位数须在 1 到 {MAX_NUMBER_DIGITS} 之间")
+    return digits
 
 
 class OperationType(Enum):
@@ -34,7 +44,7 @@ class OperationType(Enum):
 
 
 def _validate_add_number(operation: dict[str, Any], index: int) -> tuple[bool, str]:
-    """add_number 的自定义校验:位数>=1、custom 格式含 {n} 占位符。"""
+    """校验起始序号、补零宽度和自定义模板。"""
     params: dict[str, Any] = operation.get("params", {})
     n = index + 1
     try:
@@ -45,36 +55,43 @@ def _validate_add_number(operation: dict[str, Any], index: int) -> tuple[bool, s
             if isinstance(value, str) and value.lower() in ("true", "false"):
                 value = value.lower() == "true"
             params[key] = int(value)
-        digits = params["digits"]
-        if digits < 1:
-            return False, f"操作 {n}: 序号位数必须大于0"
-
-        if params.get("format", "bracket") == "custom":
-            custom_template = params.get("custom_template", "")
-            if not custom_template:
-                return False, f"操作 {n}: 自定义格式模板不能为空"
-            if "{n}" not in custom_template:
-                return False, f"操作 {n}: 自定义格式必须包含 {{n}} 作为序号占位符"
     except (TypeError, ValueError):
         return False, f"操作 {n}: 序号参数必须是数字"
+    try:
+        _checked_digits(params["digits"])
+    except ValueError as error:
+        return False, f"操作 {n}: {error}"
+
+    if params.get("format", "bracket") == "custom":
+        custom_template = params.get("custom_template", "")
+        if not custom_template:
+            return False, f"操作 {n}: 自定义格式模板不能为空"
+        if "{n}" not in custom_template:
+            return False, f"操作 {n}: 自定义格式必须包含 {{n}} 作为序号占位符"
     return True, ""
 
 
 def _validate_delete_chars(operation: dict[str, Any], index: int) -> tuple[bool, str]:
     """数量模式保留旧布尔整数语义;文本模式保留字面内容。"""
     params = operation.get("params", {})
+    mode = params.get("delete_type", "prefix")
+    if mode == "text":
+        return validate_params(
+            operation, index, {OperationType.DELETE_CHARS.value: ParamRule(string_keys=("value",))}
+        )
+    if mode not in ("prefix", "suffix"):
+        return False, f"操作 {index + 1}: 删除范围须为 prefix、suffix 或 text"
     value = params["value"]
-    if params.get("delete_type", "prefix") in ("prefix", "suffix"):
-        if isinstance(value, (int, float)):
-            try:
-                params["value"] = str(int(value))
-            except (ValueError, OverflowError):
-                return False, f"操作 {index + 1}: 删除数量必须是有限数字"
-        elif isinstance(value, str) and value.lower() in ("true", "false"):
-            params["value"] = str(int(value.lower() == "true"))
-    return validate_params(
-        operation, index, {OperationType.DELETE_CHARS.value: ParamRule(string_keys=("value",))}
-    )
+    if isinstance(value, str) and value.lower() in ("true", "false"):
+        value = value.lower() == "true"
+    try:
+        count = int(value)
+    except (ValueError, TypeError, OverflowError):
+        return False, f"操作 {index + 1}: 删除数量必须是非负整数"
+    if count < 0:
+        return False, f"操作 {index + 1}: 删除数量不能为负数"
+    params["value"] = str(count)
+    return True, ""
 
 
 # 参数校验规则表(声明式,由 FileRenameService._validate_params 复用)。
@@ -131,6 +148,13 @@ class FileRenameService(BaseOperationService):
     def _validate_params(self, operation: dict[str, Any], index: int) -> tuple[bool, str]:
         """验证操作参数(委托给共享的声明式规则表)。"""
         return validate_params(operation, index, RENAME_PARAM_RULES)
+
+    def validate_operations(self, operations: list[dict[str, Any]]) -> tuple[bool, str]:
+        valid, message = super().validate_operations(operations)
+        if not valid:
+            return False, message
+        message = regex_replacement_error(operations)
+        return not message, message
 
     def apply_operations(
         self, files: list[Path], operations: list[dict[str, Any]]
@@ -290,7 +314,7 @@ class FileRenameService(BaseOperationService):
 
         # 计算序号
         number = start + index
-        number_str = str(number).zfill(digits)
+        number_str = str(number).zfill(_checked_digits(digits))
 
         # 格式化序号
         if format_type == "bracket":
@@ -370,10 +394,14 @@ class FileRenameService(BaseOperationService):
         return name
 
     def execute_rename_result(
-        self, rename_map: dict[Path, Path], cancel_check: Callable[[], bool] | None = None
+        self,
+        rename_map: dict[Path, Path],
+        cancel_check: Callable[[], bool] | None = None,
+        *,
+        preview_stats: dict[Path, stat_result] | None = None,
     ) -> RenameResult:
         """返回实际成功映射、逐项错误和独立的历史保存错误。"""
-        return execute(rename_map, self._history_store, cancel_check)
+        return execute(rename_map, self._history_store, cancel_check, preview_stats=preview_stats)
 
     def execute_rename(self, rename_map: dict[Path, Path]) -> tuple[int, list[str]]:
         """旧接口薄适配;计数只包含真实成功操作。"""

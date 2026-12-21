@@ -62,6 +62,7 @@ class ExcelConverter:
             engine = config.get("engine", "auto")
             excel = self._engine_manager.init_excel(engine)
             with office_document(excel, "Workbooks", file_path) as wb:
+                self._engine_manager.prepare_excel_pdf()
                 paper_size = config.get("paper_size", "auto")
                 orientation = config.get("orientation", "auto")
 

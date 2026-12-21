@@ -108,7 +108,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         self.ui = Ui_PDFGeneratorDialog()
         self.ui.setupUi(self)
         self._pdf_preview_pending = False
-        self._pdf_metadata_snapshot: list[Path] = []
+        self._pdf_metadata_rows: dict[Path, int] = {}
         self._pdf_display_files: list[Path] = []
         self._sort_outputs: dict[int, tuple[Path, PdfFileVersion | None]] = {}
         self._sort_selection_revision = 0
@@ -489,7 +489,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
                 [
                     path.name,
                     name if merge else f"{path.stem}.pdf",
-                    self._file_metadata.get(path, ScannedFile(path)).size,
+                    info.size if (info := self._file_metadata.get(path)) is not None else "",
                     "待转换",
                 ],
                 None,
@@ -549,7 +549,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
             True,
             self,
         )
-        self._pdf_metadata_snapshot = list(self.selected_files)
+        self._pdf_metadata_rows = {path: row for row, path in enumerate(self.selected_files)}
         worker.batch.connect(self._on_pdf_metadata)
         worker.failed.connect(self._on_import_error)
         worker.finished.connect(self._on_pdf_metadata_finished)
@@ -566,11 +566,15 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
             return
         self._file_metadata.update({i.path: i for i in batch})
         model = table_model(self.ui.table_files)
-        positions = {p: n for n, p in enumerate(self._pdf_metadata_snapshot)}
         changed = []
         for item in batch:
-            row = positions[item.path]
-            if row < len(model.rows):
+            row = self._pdf_metadata_rows.get(item.path)
+            if (
+                row is not None
+                and row < len(model.rows)
+                and row < len(self.selected_files)
+                and self.selected_files[row] == item.path
+            ):
                 model.rows[row][0][2] = item.size
                 changed.append(row)
         if changed:
@@ -584,6 +588,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         self._report_scan_result(self.sender(), worker)
         if not self._task.finish(self.sender()):
             return
+        self._pdf_metadata_rows.clear()
         self._import_busy(False)
         if cancelled:
             self._import_cancelled()

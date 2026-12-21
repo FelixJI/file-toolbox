@@ -26,6 +26,13 @@ if os.environ.get("QT_QPA_PLATFORM") is None:
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 
+@pytest.fixture(scope="module")
+def app():
+    """仅 GUI 测试按需创建，命令行环境不预加载 Qt。"""
+    widgets = pytest.importorskip("PySide6.QtWidgets")
+    return widgets.QApplication.instance() or widgets.QApplication([])
+
+
 @pytest.fixture(autouse=True)
 def _qt_widget_gc():
     """每个测试后清理残留 Qt 顶层 widget,防止跨测试累积导致原生库崩溃。

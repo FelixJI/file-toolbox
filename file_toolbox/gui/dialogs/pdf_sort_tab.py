@@ -145,7 +145,7 @@ class PdfSortTab(QWidget, FileImportMixin):
         self._handoff_batch = batch
         self._import_generation += 1
         self._file_metadata.clear()
-        self._import_errors.clear()
+        self._reset_import_errors()
         self._file_model.replace_paths([path])
         table_model(self.ui.table).replace_rows([])
         self.ui.lbl_status.setText("已填入 1 个 PDF，请先预览再排序。")

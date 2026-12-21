@@ -458,7 +458,6 @@ def legacy_upgrade(request, monkeypatch):
         document.Content.Text = "old"
         document.Content.End = 3
         document.Content.Find.Execute.return_value = True
-        document.StoryRanges.return_value = None
         suffixes = (".doc", ".docx")
         save_as = document.SaveAs2
     else:
@@ -468,8 +467,7 @@ def legacy_upgrade(request, monkeypatch):
         document = open_document.return_value
         sheet = MagicMock()
         sheet.UsedRange.Value = "old"
-        sheet.UsedRange.Find.return_value = MagicMock(Address="A1")
-        sheet.UsedRange.FindNext.return_value = None
+        sheet.UsedRange.HasFormula = False
         document.Worksheets = [sheet]
         suffixes = (".xls", ".xlsx")
         save_as = document.SaveAs
@@ -478,6 +476,59 @@ def legacy_upgrade(request, monkeypatch):
 
 
 UPGRADE_OPERATIONS = [{"type": "simple_replace", "params": {"find": "old", "replace": "new"}}]
+
+
+@pytest.mark.parametrize("after_save", [False, True], ids=["preflight", "saved"])
+def test_office_close_failure_is_reported_once_without_losing_saved_counts(
+    tmp_path, legacy_upgrade, after_save
+):
+    handler, document, _, (_, suffix), _ = legacy_upgrade
+    path = tmp_path / f"source{suffix}"
+    path.write_bytes(b"old")
+    failure = RuntimeError("close denied")
+    document.Close.side_effect = [None, failure] if after_save else failure
+
+    result = handler.batch_replace([path], UPGRADE_OPERATIONS)
+
+    assert document.Close.call_count == 1 + int(after_save)
+    assert document.Save.call_count == int(after_save)
+    assert result["success_count"] == result["total_replacements"] == int(after_save)
+    assert len(result["errors"]) == 1
+    assert str(path) in result["errors"][0] and "close denied" in result["errors"][0]
+
+
+@pytest.mark.parametrize("when", ["queue", "preflight"])
+def test_office_does_not_write_an_external_edit_after_backup(
+    tmp_path, monkeypatch, legacy_upgrade, when
+):
+    from file_toolbox.core.batch_replace.service import ContentReplaceService
+
+    _, document, _, (_, suffix), opened = legacy_upgrade
+    first, other = (tmp_path / f"{name}{suffix}" for name in ("first", "other"))
+    for path in (first, other):
+        path.write_bytes(b"old")
+    service = ContentReplaceService()
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    monkeypatch.setattr(service, "_backup_dir", backup_dir)
+
+    def external_edit(*args):
+        other.write_bytes(b"outside new edit")
+
+    if when == "queue":
+        document.Save.side_effect = external_edit
+    else:
+        document.Close.side_effect = lambda *_: external_edit() if opened.call_count == 3 else None
+
+    result = service.execute_replace([first, other], UPGRADE_OPERATIONS)
+
+    assert result[:2] == (1, 1)
+    assert len(result[2]) == 1
+    assert str(other) in result[2][0] and "重新预览" in result[2][0]
+    assert other.read_bytes() == b"outside new edit"
+    document.Save.assert_called_once_with()
+    assert opened.call_count == (2 if when == "queue" else 3)
+    assert [b.read_bytes() for b in backup_dir.iterdir()] == [b"old", b"old"]
 
 
 @pytest.mark.parametrize(
@@ -506,8 +557,10 @@ def test_excel_discards_document_when_header_write_fails(
     preview_sheet.UsedRange.Value = "old"
     preview.Worksheets = [preview_sheet]
     writable.Worksheets = [sheet]
-    sheet.UsedRange.Find.return_value = None
+    sheet.UsedRange.HasFormula = False
+    sheet.UsedRange.Value = "old"
     sheet.UsedRange.Rows.Count = sheet.UsedRange.Columns.Count = 1
+    sheet.UsedRange.Cells.return_value.HasFormula = False
     sheet.UsedRange.Cells.return_value.Value = "old"
     for part in ("Left", "Center", "Right"):
         for kind in ("Header", "Footer"):
@@ -554,6 +607,7 @@ def test_legacy_upgrade_preserves_existing_destination_and_continues(tmp_path, l
     assert source.read_bytes() == b"old report"
     assert result["success_count"] == result["total_replacements"] == 1
     assert len(result["errors"]) == 1 and target.name in result["errors"][0]
+    assert result["upgraded"] == {other: other.with_suffix(modern_suffix)}
     assert other.with_suffix(modern_suffix).read_bytes() == b"converted"
     assert not other.exists()
 
@@ -635,7 +689,8 @@ def test_legacy_upgrade_reports_retained_source_on_delete_failure(
     unlink = Path.unlink
 
     def delete(path, missing_ok=False):
-        if path == source:
+        # 源文件可能已被移到专属恢复目录，按实际要删除的旧格式原件注入故障。
+        if path.suffix == legacy_suffix and path.is_file() and path.read_bytes() == b"old report":
             raise PermissionError("delete denied")
         unlink(path, missing_ok=missing_ok)
 
@@ -689,3 +744,22 @@ def test_legacy_upgrade_reports_save_and_close_errors(tmp_path, legacy_upgrade):
     assert result["success_count"] == result["total_replacements"] == 0
     assert len(result["errors"]) == 1
     assert all(piece in result["errors"][0] for piece in ("save denied", "close denied"))
+
+
+def test_legacy_upgrade_preserves_external_change_to_source_during_save(tmp_path, legacy_upgrade):
+    handler, _, save_as, (legacy_suffix, _), _ = legacy_upgrade
+    source = tmp_path / f"report{legacy_suffix}"
+    source.write_bytes(b"old report")
+
+    def save(path, *, FileFormat):
+        Path(path).write_bytes(b"converted")
+        source.write_bytes(b"newer report from another writer")
+
+    save_as.side_effect = save
+    result = handler.batch_replace([source], UPGRADE_OPERATIONS, upgrade_format=True)
+
+    assert source.read_bytes() == b"newer report from another writer"
+    assert set(tmp_path.iterdir()) == {source}
+    assert result["success_count"] == result["total_replacements"] == 0
+    assert len(result["errors"]) == 1
+    assert str(source) in result["errors"][0] and "发生变化" in result["errors"][0]

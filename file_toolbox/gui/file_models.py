@@ -9,7 +9,7 @@ from PySide6.QtCore import (
     QPersistentModelIndex,
     Qt,
 )
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import QTableView
 
 _ROOT_INDEX = QModelIndex()
@@ -58,6 +58,13 @@ class FileTableModel(QAbstractTableModel):
         super().__init__(parent)
         self.headers = headers
         self.rows: list[tuple[list[str], QColor | None]] = []
+        self._source_paths: tuple[Path, ...] = ()
+        self._emphasized: frozenset[int] = frozenset()
+        self._bold = QFont()
+        self._bold.setBold(True)
+
+    def source_path(self, row: int) -> Path | None:
+        return self._source_paths[row] if 0 <= row < len(self._source_paths) else None
 
     def rowCount(self, parent: QModelIndex | QPersistentModelIndex = _ROOT_INDEX) -> int:
         return 0 if parent.isValid() else len(self.rows)
@@ -68,11 +75,21 @@ class FileTableModel(QAbstractTableModel):
     def data(
         self, index: QModelIndex | QPersistentModelIndex, role: int = Qt.ItemDataRole.DisplayRole
     ) -> object:
-        if not index.isValid() or not 0 <= index.row() < len(self.rows):
+        if (
+            not index.isValid()
+            or not 0 <= index.row() < len(self.rows)
+            or not 0 <= index.column() < len(self.headers)
+        ):
             return None
+        if role == Qt.ItemDataRole.ToolTipRole and index.column() == 0:
+            source = self.source_path(index.row())
+            if source is not None:
+                return str(source)
+        if role == Qt.ItemDataRole.FontRole and index.column() == len(self.headers) - 1:
+            return self._bold if index.row() in self._emphasized else None
         values, color = self.rows[index.row()]
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole):
-            return values[index.column()]
+            return values[index.column()] if index.column() < len(values) else None
         if role == Qt.ItemDataRole.BackgroundRole:
             return color
         return None
@@ -81,13 +98,23 @@ class FileTableModel(QAbstractTableModel):
         self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole
     ) -> object:
         if role == Qt.ItemDataRole.DisplayRole:
-            return (
-                self.headers[section] if orientation == Qt.Orientation.Horizontal else section + 1
-            )
+            if orientation == Qt.Orientation.Horizontal:
+                return self.headers[section] if 0 <= section < len(self.headers) else None
+            return section + 1 if 0 <= section < len(self.rows) else None
         return None
 
-    def replace_rows(self, rows: Sequence[tuple[list[str], QColor | None]]) -> None:
+    def replace_rows(
+        self,
+        rows: Sequence[tuple[list[str], QColor | None]],
+        *,
+        paths: Sequence[Path] | None = None,
+        emphasized: Sequence[int] = (),
+    ) -> None:
+        if paths is not None and len(paths) != len(rows):
+            raise ValueError("预览行与源文件数量不一致")
         self.beginResetModel()
+        self._source_paths = tuple(paths) if paths is not None else ()
+        self._emphasized = frozenset(emphasized)
         self.rows = list(rows)
         self.endResetModel()
 

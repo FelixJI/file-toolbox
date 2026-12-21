@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 from PySide6.QtWidgets import QApplication, QInputDialog
 
 from file_toolbox.gui.controllers.operation_params import PromptCancelled
-from file_toolbox.gui.controllers.qt_prompter import QInputDialogPrompter
+from file_toolbox.gui.dialogs.qt_prompter import QInputDialogPrompter
 
 
 @pytest.fixture(scope="module")

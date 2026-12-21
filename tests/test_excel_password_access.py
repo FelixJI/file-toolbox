@@ -68,10 +68,10 @@ def test_preview_reads_write_reserved_source_without_making_an_editable_copy(exc
 
 def test_batch_keeps_protection_and_continues_with_next_file(excel, monkeypatch):
     service, paths, opened, book = excel
-    monkeypatch.setattr(service._excel_handler, "_execute_operation", lambda *args: 1)
+    monkeypatch.setattr(service._excel_handler, "_execute_operation", lambda *args, **kwargs: 1)
     success, count, errors = service.execute_replace(paths, _OPERATIONS, keep_backup=False)
     assert (success, count) == (1, 1)
-    assert errors == [f"{p.name}: Excel 1004: 密码不正确" for p in paths[:2]]
+    assert errors == [f"{p}: Excel 1004: 密码不正确" for p in paths[:2]]
     assert opened == [
         ("encrypted", True),
         ("write-reserved", True),
@@ -91,6 +91,67 @@ def test_explicit_conversion_preserves_write_reservation_and_existing_output(exc
     assert opened == [("write-reserved", False)]
     book.SaveAs.assert_not_called()
     assert output.read_bytes() == b"original output"
+
+
+@pytest.mark.skipif(
+    os.environ.get("FILE_TOOLBOX_REAL_EXCEL") != "1",
+    reason="需要显式启用本机 Microsoft Excel 真机验证",
+)
+def test_real_excel_release_exits_without_disconnected_rpc(tmp_path):
+    import subprocess
+    import textwrap
+
+    from openpyxl import Workbook
+
+    source = tmp_path / "考勤.xlsx"
+    workbook = Workbook()
+    workbook.active["A2"] = "张三"
+    workbook.active["C2"] = "市场部"
+    workbook.active["G2"] = "正常"
+    workbook.save(source)
+    workbook.close()
+
+    # 原生 RPC 异常可被系统处理，单看 Python 返回码会漏报。
+    probe = textwrap.dedent("""
+        import sys
+        from concurrent.futures import ThreadPoolExecutor
+        from dataclasses import replace
+        import pywintypes
+        from pathlib import Path
+        from file_toolbox.common.office_session import (
+            ComSession, dispose_office_app, init_isolated_office_app,
+        )
+        from file_toolbox.core.attendance.excel import ExcelComAdapter
+        from file_toolbox.core.attendance.types import CellRef, SourceLayout
+
+        layout = SourceLayout("Sheet", CellRef(2, 1), CellRef(2, 3), CellRef(2, 7))
+        with ThreadPoolExecutor(1) as pool:
+            source = pool.submit(ExcelComAdapter().read_source, Path(sys.argv[1]), layout, 1)
+            assert source.result().department == "市场部"
+            missing = replace(layout, sheet_name="Missing")
+            try:
+                pool.submit(ExcelComAdapter().read_source, Path(sys.argv[1]), missing, 1).result()
+            except pywintypes.com_error as error:
+                assert any("Excel 操作调用栈" in note for note in error.__notes__)
+            else:
+                raise AssertionError("缺少工作表时应返回原始 COM 错误")
+        with ComSession():
+            app = init_isolated_office_app("Excel.Application")
+            try:
+                book = app.Workbooks.Add()
+                book.Close(False)
+                del book
+            finally:
+                dispose_office_app(app, "Excel.Application", raise_on_error=True)
+                del app
+    """)
+    result = subprocess.run(
+        [sys.executable, "-X", "faulthandler", "-c", probe, str(source)],
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert b"Windows fatal exception" not in result.stderr, result.stderr
 
 
 @pytest.mark.skipif(
@@ -138,3 +199,80 @@ def test_real_recommended_readonly_workbook_respects_requested_access(
         finally:
             dispose_office_app(app, "Excel.Application", raise_on_error=True)
             del app
+
+
+@pytest.mark.skipif(
+    os.environ.get("FILE_TOOLBOX_REAL_EXCEL") != "1",
+    reason="需要显式启用本机 Microsoft Excel 真机验证",
+)
+@pytest.mark.parametrize(
+    ("number", "find", "replacement", "expected", "count"),
+    [(2024, "2024", "2025", 2025, 1), (2020, "0", "1", 2121, 2)],
+)
+def test_real_excel_replaces_numeric_constant_alongside_formula(
+    tmp_path, monkeypatch, number, find, replacement, expected, count
+):
+    from openpyxl import Workbook, load_workbook
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "数字与公式.xlsx"
+    book = Workbook()
+    book.active["A1"] = number
+    book.active["B1"] = "=1+1"
+    book.save(path)
+    book.close()
+    rules = [{"type": "simple_replace", "params": {"find": find, "replace": replacement}}]
+    service = ContentReplaceService()
+    try:
+        preview = service.preview_replace([path], rules)[path]
+        result = service.execute_replace([path], rules, keep_backup=False)
+    finally:
+        service.close(strict=True)
+    assert preview["match_count"] == count
+    assert result == (1, count, [])
+    saved = load_workbook(path)
+    try:
+        assert saved.active["A1"].value == expected
+        assert saved.active["B1"].value == "=1+1"
+    finally:
+        saved.close()
+
+
+@pytest.mark.skipif(
+    os.environ.get("FILE_TOOLBOX_REAL_EXCEL") != "1",
+    reason="需要显式启用本机 Microsoft Excel 真机验证",
+)
+@pytest.mark.parametrize("regex", [False, True])
+def test_real_replace_preserves_displayed_text_formula(tmp_path, monkeypatch, regex):
+    from openpyxl import Workbook, load_workbook
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "公式和文本.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet["A1"] = '="甲"'
+    sheet["A2"] = "甲"
+    sheet["B2"] = 42
+    plain = book.create_sheet("普通文本")
+    plain["A1"] = "甲甲"
+    book.save(path)
+    book.close()
+    service = ContentReplaceService()
+    rule = (
+        {"type": "regex_replace", "params": {"pattern": "^甲$", "replace": "乙"}}
+        if regex
+        else {"type": "simple_replace", "params": {"find": "甲", "replace": "乙"}}
+    )
+    try:
+        success, count, errors = service.execute_replace([path], [rule])
+    finally:
+        service.close(strict=True)
+    assert not errors and success == 1 and count == (1 if regex else 3)
+    saved = load_workbook(path)
+    try:
+        assert saved.active["A1"].value == '="甲"'
+        assert saved.active["A2"].value == "乙"
+        assert saved.active["B2"].value == 42
+        assert saved["普通文本"]["A1"].value == ("甲甲" if regex else "乙乙")
+    finally:
+        saved.close()

@@ -13,12 +13,11 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from file_toolbox.common.atomic_json import write_json_atomic
 from file_toolbox.common.paths import get_data_dir
 from file_toolbox.common.store_lock import file_transaction_lock
 
@@ -44,15 +43,7 @@ def _save(data: dict[str, Any]) -> None:
     """原子写全部设置(调用者持锁):同目录唯一临时文件 → os.replace。"""
     p = _settings_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=p.parent, prefix=f".{p.name}.", suffix=".tmp")
-    tmp = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(data, ensure_ascii=False))
-        os.replace(tmp, p)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+    write_json_atomic(p, data)
 
 
 def get(key: str, default: Any = None) -> Any:

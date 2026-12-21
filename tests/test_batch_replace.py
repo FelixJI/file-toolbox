@@ -375,20 +375,17 @@ def test_preview_replace_locked_temp_file(tmp_path):
 
 
 def test_count_matches_via_service_txt(tmp_path):
-    """_count_matches 直接调用,走 _read_file_content 文本分支。"""
+    """纯文本服务预览返回顺序匹配计数。"""
     f = _write_text(tmp_path / "a.txt", "abc abc abc")
     svc = ContentReplaceService()
-    n = svc._count_matches(f, [{"type": "simple_replace", "params": {"find": "abc"}}])
-    assert n == 3
+    result = svc.preview_replace([f], [{"type": "simple_replace", "params": {"find": "abc"}}])
+    assert result[f]["match_count"] == 3 and not result[f]["failed"]
 
 
 def test_read_file_content_md(tmp_path):
-    """_read_file_content 对 .md 返回标准化文本。"""
+    """纯文本预览须使用与写入相同的原文，不得跨零宽字符凭空命中。"""
     f = _write_text(tmp_path / "a.md", "hello\u200bworld")
-    svc = ContentReplaceService()
-    content = svc._read_file_content(f)
-    # 零宽字符被 normalize 掉
-    assert content == "helloworld"
+    assert TextHandler().read_content(f) == "hello\u200bworld"
 
 
 @pytest.fixture
@@ -613,12 +610,12 @@ def test_read_file_content_handler_exception_propagates(tmp_path, monkeypatch):
 
     回归(Task142 错误呈现):旧双层吞异常(handler 返 "" + service 返 None)
     把读取/清理失败伪装成零匹配;现在传播给 preview_replace 的逐文件 except
-    呈现 ❌。mock _text_handler.read_content 抛异常。
+    呈现 ❌。mock _word_handler.read_content 抛异常。
     """
-    f = _write_text(tmp_path / "a.txt", "hello")
+    f = _write_text(tmp_path / "a.docx", "hello")
     svc = ContentReplaceService()
     monkeypatch.setattr(
-        svc._text_handler, "read_content", lambda p: (_ for _ in ()).throw(ValueError("boom"))
+        svc._word_handler, "read_content", lambda p: (_ for _ in ()).throw(ValueError("boom"))
     )
     with pytest.raises(ValueError, match="boom"):
         svc._read_file_content(f)

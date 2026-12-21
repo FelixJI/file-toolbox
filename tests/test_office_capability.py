@@ -805,7 +805,7 @@ def _kind_office(monkeypatch, available: set[str]) -> None:
         lambda self, kind, refresh=False, engines=None: KindAvailability(
             kind,
             ProbeState.AVAILABLE if kind in available else ProbeState.MISSING,
-            "office",
+            "office" if kind in available else None,
         ),
     )
 
@@ -873,9 +873,10 @@ def test_replace_hint_lists_pure_and_office_types(qt_app, monkeypatch, tmp_path)
     _kind_office(monkeypatch, set())
     dialog = ContentReplaceDialog()
     text = dialog.ui.label_file_filter.text()
-    assert "txt/md 纯文件处理" in text
-    assert "Word(doc/docx): 未检测到" in text
-    assert "Excel(xls/xlsx): 未检测到" in text
+    assert "TXT、MD 无需 Office" in text and "未检测到 Word/Excel" in text
+    details = dialog.ui.label_file_filter.toolTip()
+    assert "Word(doc/docx): 未检测到" in details
+    assert "Excel(xls/xlsx): 未检测到" in details
     dialog.close()
 
 
@@ -953,10 +954,11 @@ def test_replace_hint_refreshes_to_verified_after_real_worker_finish(
         assert worker.wait(5000), "worker 未自然结束(测试夹具失败,非产品缺陷)"
         deadline = time_module.monotonic() + 5
         text = tab.ui.label_file_filter.text()
-        while f"{requirement}: 已验证可用" not in text and time_module.monotonic() < deadline:
+        while "已验证可用" not in text and time_module.monotonic() < deadline:
             qt_app.processEvents()
             text = tab.ui.label_file_filter.text()
-        assert f"{requirement}: 已验证可用(MS Office)" in text
+        assert "已验证可用" in text and requirement.split("(")[0] in text
+        assert f"{requirement}: 已验证可用(MS Office)" in tab.ui.label_file_filter.toolTip()
     finally:
         # 槽内 _task.finish 会 deleteLater worker:processEvents 后 C++ 对象可能
         # 已释放,包装对象调用抛 RuntimeError——仅在其仍存活且运行时协作收尾

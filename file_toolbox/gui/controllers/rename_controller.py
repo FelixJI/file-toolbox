@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from file_toolbox.core.batch_rename import OperationType
+from file_toolbox.gui.controllers.operation_params import describe_replacement
 
 
 class RenameController:
@@ -30,10 +31,37 @@ class RenameController:
         OperationType.ADD_DATE.value: "添加日期",
     }
 
-    def op_label(self, op_type: Any) -> str:
+    def op_label(self, op_type: object) -> str:
         """操作类型 -> 中文标签。op_type 非 str 或未知时回退为其字符串形式。"""
         op_type_str = op_type if isinstance(op_type, str) else str(op_type)
         return self.OP_LABELS.get(op_type_str, op_type_str)
+
+    def format_op_label(self, op: dict[str, object]) -> str:
+        kind = op.get("type")
+        label = self.op_label(kind)
+        params = op.get("params")
+        if not isinstance(params, dict):
+            return label
+        match kind:
+            case "replace_text" | "regex_replace":
+                return describe_replacement(params, regex=kind == "regex_replace")
+            case "add_prefix" | "add_suffix":
+                return f"{label}  「{params.get('text', '')}」"
+            case "delete_chars":
+                value = params.get("value", "")
+                if params.get("delete_type") == "text":
+                    return f"删除文本  「{value}」"
+                position = "末尾" if params.get("delete_type") == "suffix" else "开头"
+                return f"删除{position} {value} 个字符"
+            case "add_date":
+                source = "修改日期" if params.get("source") == "file" else "当前日期"
+                position = "开头" if params.get("position") == "start" else "末尾"
+                return f"{position}添加{source}  {params.get('format', '%Y%m%d')}"
+            case "add_number":
+                position = "开头" if params.get("position") == "start" else "末尾"
+                return f"{position}添加序号  从 {params.get('start', 1)} 开始，补足 {params.get('digits', 3)} 位"
+            case _:
+                return label
 
     def format_history_line(self, record: dict[str, Any]) -> str:
         """历史记录 -> 一行展示文本(与 rename_tab._show_history 内联格式一致)。

@@ -155,7 +155,7 @@ def test_scan_error_is_diagnosable_and_close_rejects_late_batch(isolated, tmp_pa
         until(entered.is_set)
         release.set()
         wait_page(page)
-        assert page._import_errors and "controlled denied" in page._import_errors[-1]
+        assert page._import_error_count == 1 and "controlled denied" in page._last_import_error
         assert "controlled denied" in page.ui.lbl_status.text()
         entered.clear()
         release.clear()
@@ -296,14 +296,15 @@ def test_cancel_interrupts_rename_preflight_before_all_stats(tmp_path, monkeypat
         path.write_text("synthetic")
     cancelled = threading.Event()
     visited = []
-    original_file = Path.is_file
+    original_stat = Path.stat
 
-    def stop_after_first_stat(path):
-        visited.append(path)
-        cancelled.set()
-        return original_file(path)
+    def stop_after_first_stat(path, *args, **kwargs):
+        if path in files:
+            visited.append(path)
+            cancelled.set()
+        return original_stat(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "is_file", stop_after_first_stat)
+    monkeypatch.setattr(Path, "stat", stop_after_first_stat)
     result = FileRenameService().execute_rename_result(
         {path: path.with_name("done_" + path.name) for path in files}, cancelled.is_set
     )
@@ -524,7 +525,7 @@ def test_invoice_explicit_paths_keep_duplicates_without_file_checks(
     page._add_files()
     wait_page(page)
     assert page._files == [path, path]
-    assert not page._import_errors
+    assert page._import_error_count == 0
 
 
 def test_plan_same_parent_avoids_resolve_but_alias_still_resolves(tmp_path, monkeypatch):
@@ -548,7 +549,7 @@ def test_plan_same_parent_avoids_resolve_but_alias_still_resolves(tmp_path, monk
     assert calls == [source.parent, target_alias.parent]
 
 
-def test_rename_fallback_metadata_uses_one_stat_and_survives_refresh(
+def test_rename_reuses_one_stat_per_plan_and_refreshes_stale_metadata(
     isolated, tmp_path, monkeypatch
 ):
     source = tmp_path / "a.txt"
@@ -557,23 +558,13 @@ def test_rename_fallback_metadata_uses_one_stat_and_survives_refresh(
     page.selected_files = [source]
     page.operations = [{"type": "add_prefix", "params": {"text": "done_"}}]
     original_stat = Path.stat
-    original_plan = page._svc.plan_operations
     metadata_stats = []
-    in_plan = threading.Event()
-
-    def plan(*args, **kwargs):
-        in_plan.set()
-        try:
-            return original_plan(*args, **kwargs)
-        finally:
-            in_plan.clear()
 
     def record(path, *args, **kwargs):
-        if path == source and not in_plan.is_set():
+        if path == source:
             metadata_stats.append(QThread.currentThread())
         return original_stat(path, *args, **kwargs)
 
-    monkeypatch.setattr(page._svc, "plan_operations", plan)
     monkeypatch.setattr(Path, "stat", record)
     try:
         page._do_refresh_preview()
@@ -582,10 +573,12 @@ def test_rename_fallback_metadata_uses_one_stat_and_survives_refresh(
         assert metadata_stats[0] != QApplication.instance().thread()
         assert cell(page.ui.table_preview, 0, 2) == "9 B"
         assert page._file_metadata[source].size == "9 B"
+        source.write_bytes(b"externally updated")
         page._do_refresh_preview()
         wait_page(page)
-        assert len(metadata_stats) == 1
-        assert cell(page.ui.table_preview, 0, 2) == "9 B"
+        assert len(metadata_stats) == 2
+        assert all(thread != QApplication.instance().thread() for thread in metadata_stats)
+        assert cell(page.ui.table_preview, 0, 2) == "18 B"
     finally:
         page._task.cancel()
         wait_page(page)
@@ -711,4 +704,278 @@ def test_rename_uncached_invalid_timestamp_preserves_preview(
     worker.run()
     assert not errors and len(results) == 1
     assert results[0][0][0][2:4] == ["9 B", "未知"]
+    parent.close()
+
+
+def test_partial_directory_scan_preserves_pending_rows_and_reports_failure(
+    isolated, tmp_path, monkeypatch
+):
+    source = tmp_path / "可读.md"
+    source.write_text("ok")
+    page = MarkdownConvertTab()
+    history = []
+    page._task.observe_session("markdown_convert", history.append)
+    original = Path.iterdir
+
+    def interrupted(folder):
+        if folder == tmp_path:
+            yield source
+            raise PermissionError("目录已断开")
+        yield from original(folder)
+
+    monkeypatch.setattr(Path, "iterdir", interrupted)
+    page._queue_import([], page._is_source, tmp_path)
+    wait_page(page)
+    assert page._files == [source]
+    assert "目录已断开" in page.ui.lbl_status.text()
+    assert history[-1].status == "部分失败" and "1 个文件" in history[-1].summary
+    page.close()
+
+
+def test_recursive_scan_reports_denied_subdirectory_and_continues(isolated, tmp_path, monkeypatch):
+    import os
+
+    denied = tmp_path / "受限"
+    good = tmp_path / "其余"
+    denied.mkdir()
+    good.mkdir()
+    file = good / "可读.md"
+    file.write_text("ok")
+    (denied / "不可读.md").write_text("blocked")
+    original = os.scandir
+
+    def restricted(folder):
+        if str(folder) == str(denied):
+            raise PermissionError(13, "无访问权限", str(folder))
+        return original(folder)
+
+    page = MarkdownConvertTab()
+    monkeypatch.setattr(os, "scandir", restricted)
+    page._queue_import([], page._is_source, tmp_path, recursive=True)
+    wait_page(page)
+    assert page._files == [file]
+    assert "受限" in page.ui.lbl_status.text()
+    page.close()
+
+
+def test_unresolvable_previous_file_does_not_stop_append(isolated, tmp_path, monkeypatch):
+    old, source = tmp_path / "旧.md", tmp_path / "新.md"
+    page = MarkdownConvertTab()
+    page._file_model.replace_paths([old])
+    source.write_text("ok")
+    original = Path.resolve
+
+    def offline(path, *args, **kwargs):
+        if path == old:
+            raise OSError("原位置已离线")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", offline)
+    page._add_paths([source, source])
+    wait_page(page)
+    assert page._files == [old, source]
+    assert "原位置已离线" in page.ui.lbl_status.text()
+    page.close()
+
+
+def test_scan_error_burst_reports_one_summary_with_exact_count(isolated, tmp_path):
+    parent = QWidget()
+    missing = [tmp_path / f"丢失{i}.md" for i in range(200)]
+    worker = FileScanWorker(2, missing, None, False, lambda p: True, [], False, True, True, parent)
+    notifications = []
+    worker.failed.connect(lambda generation, message: notifications.append((generation, message)))
+    worker.run()
+    assert worker.error_count == 200 and worker.scanned_count == 0
+    assert len(notifications) == 1
+    assert notifications[0][0] == 2 and str(missing[-1]) in notifications[0][1]
+    parent.close()
+
+
+def test_cancel_before_first_batch_does_not_claim_discarded_files(isolated, tmp_path):
+    parent = QWidget()
+    files = [tmp_path / "已读取.txt", tmp_path / "取消.txt"]
+
+    def supported(path):
+        if path == files[-1]:
+            worker.cancel()
+        return True
+
+    worker = FileScanWorker(3, files, None, False, supported, [], False, False, False, parent)
+    rows = []
+    worker.batch.connect(lambda generation, batch: rows.extend(batch))
+    worker.run()
+    assert worker.cancellation_observed
+    assert worker.scanned_count == len(rows) == 0
+    parent.close()
+
+
+def test_pdf_metadata_batch_ignores_replaced_input_in_same_row(isolated, tmp_path):
+    page = PDFGeneratorDialog()
+    old, new = tmp_path / "原件.pdf", tmp_path / "新件.pdf"
+    old.write_text("old")
+    page.selected_files = [old]
+    page._do_refresh_preview()
+    assert page.worker.wait(5000)
+    # 扫描批次已排入 GUI 队列，此时用户切换为另一份输入。
+    page.selected_files = [new]
+    page._reset_preview_rows()
+    wait_page(page)
+    assert cell(page.ui.table_files, 0, 0) == new.name
+    assert not cell(page.ui.table_files, 0, 2)
+    page.close()
+
+
+def test_dropped_folder_failure_preserves_other_files_and_skips_nested_items(
+    isolated, tmp_path, monkeypatch
+):
+    parent = QWidget()
+    blocked = tmp_path / "无法打开"
+    folder = tmp_path / "材料"
+    for directory in (blocked, folder, folder / "子目录"):
+        directory.mkdir()
+    duplicate = folder / "已导入.txt"
+    keep = folder / "新文档.txt"
+    explicit = tmp_path / "单独拖入.txt"
+    for path in (duplicate, keep, explicit, folder / "子目录" / "深层.txt"):
+        path.write_text("内容", encoding="utf-8")
+    iterdir = Path.iterdir
+
+    def limited(path):
+        if path == blocked:
+            raise PermissionError("没有读取权限")
+        return iterdir(path)
+
+    monkeypatch.setattr(Path, "iterdir", limited)
+    worker = FileScanWorker(
+        7,
+        [blocked, folder, explicit, keep],
+        None,
+        False,
+        lambda _: True,
+        [duplicate],
+        True,
+        True,
+        True,
+        parent,
+    )
+    worker.expand_folders = True
+    rows, failures = [], []
+    worker.batch.connect(lambda generation, batch: rows.extend(batch))
+    worker.failed.connect(lambda generation, error: failures.append((generation, error)))
+    worker.run()
+    assert [row.path for row in rows] == [keep, explicit]
+    assert all(row.size and row.modified for row in rows)
+    assert failures == [(7, f"{blocked}: 没有读取权限")]
+    assert worker.scanned_count == 2 and worker.error_count == 1
+    parent.close()
+
+
+def test_recursive_import_reports_an_unreadable_branch_and_skips_invalid_aliases(
+    isolated, tmp_path, monkeypatch
+):
+    parent = QWidget()
+    root = tmp_path / "项目"
+    root.mkdir()
+    child = root / "资料"
+    child.mkdir()
+    keep = child / "有效.txt"
+    keep.touch()
+    invalid = root / "别名.txt"
+    original_resolve = Path.resolve
+
+    def walk(path, *, on_error):
+        yield path, ["未授权", child.name], [invalid.name, "忽略.csv"]
+        on_error(PermissionError("子目录不可读"))
+        yield child, [], [keep.name]
+
+    def resolve(path):
+        if path == invalid:
+            raise OSError("别名失效")
+        return original_resolve(path)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(Path, "walk", walk)
+    worker = FileScanWorker(
+        8,
+        [],
+        root,
+        True,
+        lambda p: p.suffix == ".txt",
+        [],
+        True,
+        True,
+        True,
+        parent,
+    )
+    rows, failures = [], []
+    worker.batch.connect(lambda generation, batch: rows.extend(item.path for item in batch))
+    worker.failed.connect(lambda generation, error: failures.append((generation, error)))
+    worker.run()
+    assert rows == [keep] and worker.error_count == 2
+    assert failures == [(8, "子目录不可读")]
+    parent.close()
+
+
+def test_cancel_during_large_import_keeps_exactly_the_rows_already_delivered(isolated):
+    parent = QWidget()
+    files = [Path(f"材料-{i}.txt") for i in range(180)]
+    worker = FileScanWorker(5, files, None, False, lambda _: True, [], False, False, False, parent)
+    received = []
+
+    def accept_first_batch(generation, items):
+        received.extend(item.path for item in items)
+        worker.cancel()
+
+    worker.batch.connect(accept_first_batch)
+    worker.run()
+    assert worker.cancellation_observed and 0 < len(received) < len(files)
+    assert received == files[: worker.scanned_count]
+    assert not worker.error_count
+    parent.close()
+
+
+def test_scan_preserves_prior_files_when_directory_iterator_ends_in_error(
+    isolated, tmp_path, monkeypatch
+):
+    parent = QWidget()
+    source = tmp_path / "已读.txt"
+    source.touch()
+
+    def interrupted(path):
+        yield source
+        raise OSError("设备已移除")
+
+    monkeypatch.setattr(Path, "iterdir", interrupted)
+    worker = FileScanWorker(4, [], tmp_path, False, lambda _: True, [], False, False, True, parent)
+    events = []
+    worker.batch.connect(lambda generation, items: events.append([item.path for item in items]))
+    worker.failed.connect(lambda generation, error: events.append(error))
+    worker.run()
+    assert events == [[source], "设备已移除"]
+    parent.close()
+
+
+def test_rename_workers_report_bad_rule_and_unavailable_target_without_writes(isolated, tmp_path):
+    parent = QWidget()
+    source = tmp_path / "文件.txt"
+    source.write_text("内容", encoding="utf-8")
+    invalid = [{"type": "delete_chars", "params": {"value": "-1"}}]
+    worker = RenamePreviewWorker(FileRenameService(), [source], invalid, {}, parent)
+    messages, plans = [], []
+    worker.failed.connect(messages.append)
+    worker.preview_ok.connect(lambda plan, rows: plans.append(plan))
+    worker.run()
+    assert not plans and len(messages) == 1 and "数量" in messages[0]
+    target = tmp_path / "现有.txt"
+    target.write_text("目标", encoding="utf-8")
+    execution = RenameExecuteWorker(FileRenameService(), {source: target}, parent)
+    results = []
+    execution.execute_ok.connect(results.append)
+    execution.failed.connect(messages.append)
+    execution.run()
+    assert len(messages) == 1 and len(results) == 1
+    assert (
+        source.read_text(encoding="utf-8") == "内容"
+        and target.read_text(encoding="utf-8") == "目标"
+    )
     parent.close()

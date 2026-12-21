@@ -72,3 +72,23 @@ def test_format_history_line_data_none_does_not_crash():
     """
     line = _c().format_history_line({"id": 1, "timestamp": "t", "data": None})
     assert line == "#1 t  0 个文件"
+
+
+def test_rule_summaries_distinguish_destructive_and_order_sensitive_options():
+    controller = _c()
+
+    def label(kind, **params):
+        return controller.format_op_label({"type": kind, "params": params})
+
+    assert "「001」" in label("delete_chars", delete_type="text", value="001")
+    assert "末尾 2 个" in label("delete_chars", delete_type="suffix", value="2")
+    assert "开头 2 个" in label("delete_chars", delete_type="prefix", value="2")
+    assert "开头" in label("add_number", position="start", start=-1)
+    assert "末尾" in label("add_date", source="file")
+    assert "修改日期" in label("add_date", source="file", position="start")
+    assert "删除匹配内容" in label("replace_text", find="0", replace="")
+    assert "忽略大小写" in label("regex_replace", pattern="ABC", replace="A", ignore_case=True)
+    assert "区分大小写" in label("replace_text", find="A", replace="a", case_sensitive=True)
+    assert "「2026」" in label("add_suffix", text="2026")
+    assert controller.format_op_label({"type": "future", "params": {}}) == "future"
+    assert controller.format_op_label({"type": "add_prefix", "params": None}) == "添加前缀"

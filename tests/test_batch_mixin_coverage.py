@@ -15,7 +15,7 @@ from gui_model_helpers import wait_page
 from PySide6.QtCore import QObject, QThread
 from PySide6.QtWidgets import QApplication, QFileDialog, QListView, QMessageBox, QTableWidget
 
-from file_toolbox.gui.batch_mixin import BatchDialogMixin, SignalManager
+from file_toolbox.gui.batch_mixin import BatchDialogMixin
 
 
 @pytest.fixture(scope="module")
@@ -24,7 +24,7 @@ def app():
 
 
 class _TestDialog(QObject, BatchDialogMixin):
-    """可实例化的测试用混入子类(QObject 满足 QTimer/SignalManager 的 parent 要求)。"""
+    """可实例化的测试用混入子类(QObject 满足 QTimer 的 parent 要求)。"""
 
     SUPPORTED_FORMATS = {".txt", ".md"}
     PREVIEW_DEBOUNCE_MS = 10
@@ -36,39 +36,39 @@ class _TestDialog(QObject, BatchDialogMixin):
 
 
 # ---------------------------------------------------------------------------
-# SignalManager
+# 预览调度和清理
 # ---------------------------------------------------------------------------
 
 
-def test_signal_manager_add_and_disconnect(app):
-    sm = SignalManager()
-    signal = MagicMock()
-    slot = MagicMock()
-    sm.add_connection(signal, slot, "desc")
-    signal.connect.assert_called_once_with(slot)
-    assert len(sm._connections) == 1
-    sm.disconnect_all()
-    signal.disconnect.assert_called_once_with(slot)
-    assert sm._connections == []
+def test_refresh_burst_only_previews_latest_input(app):
+    rendered = []
+
+    class Dialog(_TestDialog):
+        def _do_refresh_preview(self):
+            rendered.append(list(self.selected_files))
+
+    dlg = Dialog()
+    for index in range(10):
+        dlg.selected_files = [Path(f"{index}.txt")]
+        dlg._refresh_preview()
+    wait_page(dlg)
+    assert rendered == [[Path("9.txt")]]
 
 
-def test_signal_manager_add_connection_swallows_exception(app):
-    """signal.connect 抛异常 → 吞掉(行 32-33)。"""
-    sm = SignalManager()
-    signal = MagicMock()
-    signal.connect.side_effect = RuntimeError("connect fail")
-    sm.add_connection(signal, MagicMock(), "desc")  # 不应抛
-    assert sm._connections == []
+def test_cleanup_stops_pending_preview_and_can_be_repeated(app):
+    rendered = []
 
+    class Dialog(_TestDialog):
+        def _do_refresh_preview(self):
+            rendered.append(True)
 
-def test_signal_manager_disconnect_all_swallows_runtime_error(app):
-    """disconnect 抛 RuntimeError → suppress(行 37-38)。"""
-    sm = SignalManager()
-    signal = MagicMock()
-    signal.disconnect.side_effect = RuntimeError("not connected")
-    sm._connections = [(signal, MagicMock(), "")]
-    sm.disconnect_all()  # 不应抛
-    assert sm._connections == []
+    dlg = Dialog()
+    dlg._refresh_preview()
+    assert dlg._preview_timer.isActive()
+    dlg._cleanup_batch_dialog()
+    dlg._cleanup_batch_dialog()
+    assert not dlg._preview_timer.isActive()
+    assert not rendered
 
 
 # ---------------------------------------------------------------------------
@@ -363,7 +363,7 @@ def test_clear_files_no_widgets(app):
 
 
 # ---------------------------------------------------------------------------
-# _refresh_preview / _do_refresh_preview / _stop_worker / _set_ui_enabled / 辅助
+# _refresh_preview / _do_refresh_preview / _stop_worker
 # ---------------------------------------------------------------------------
 
 
@@ -439,40 +439,11 @@ def test_stop_worker_never_terminates_or_waits_on_timeout(app):
     worker.wait.return_value = False  # 若实现错误地等待,这里模拟超时
     dlg._business_generation = dlg._import_generation
     dlg.worker = worker
-    dlg._stop_worker(timeout_ms=10)
+    dlg._cleanup_batch_dialog()
     worker.quit.assert_not_called()
     worker.wait.assert_not_called()
     worker.terminate.assert_not_called()
     assert dlg.worker is worker
-
-
-def test_set_ui_enabled_default_noop(app):
-    dlg = _TestDialog()
-    dlg._set_ui_enabled(False)  # 默认空实现
-
-
-def test_format_size(app):
-    dlg = _TestDialog()
-    assert dlg._format_size(1024) == "1.00 KB"
-
-
-def test_get_file_info_returns_dict(app, tmp_path):
-    dlg = _TestDialog()
-    f = tmp_path / "a.txt"
-    f.write_text("x")
-    info = dlg._get_file_info(f)
-    assert info["exists"] is True
-
-
-def test_update_status_default_noop(app):
-    dlg = _TestDialog()
-    dlg._update_status()  # 默认空实现
-
-
-def test_cleanup_batch_dialog(app):
-    """_cleanup_batch_dialog 停 timer/worker/断信号(行 217-222)。"""
-    dlg = _TestDialog()
-    dlg._cleanup_batch_dialog()  # 不应抛
 
 
 def test_init_batch_dialog_provides_fallback_logger(app):

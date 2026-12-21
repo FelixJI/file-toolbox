@@ -6,6 +6,7 @@ import sys
 
 import pytest
 
+from file_toolbox.core.batch_replace import staged_write
 from file_toolbox.core.batch_replace.handlers import biff_print_layout as biff
 from file_toolbox.core.batch_replace.handlers import legacy_print_save
 
@@ -136,7 +137,7 @@ def test_publish_keeps_destination_name_and_original_named_stream(tmp_path):
     staged.write_bytes(b"new")
     metadata = Path(str(target) + ":source-info")
     metadata.write_bytes(b"keep")
-    legacy_print_save._publish(target, staged, target, target.stat())
+    staged_write.publish(target, staged, target, target.stat())
     assert target.read_bytes() == b"new"
     assert metadata.read_bytes() == b"keep"
     assert not staged.exists()
@@ -202,9 +203,9 @@ def test_partial_native_replace_restores_original_or_retains_recovery(
             target.write_bytes(b"concurrent file")
         raise OSError("1177")
 
-    monkeypatch.setattr(legacy_print_save, "_replace_file", partial_replace)
+    monkeypatch.setattr(staged_write, "_replace_file", partial_replace)
     with pytest.raises(OSError, match="1177"):
-        legacy_print_save._publish(target, staged, target, target.stat())
+        staged_write.publish(target, staged, target, target.stat())
     if occupied:
         assert target.read_bytes() == b"concurrent file"
         assert recovery[0].read_bytes() == b"old"
@@ -259,9 +260,9 @@ def test_cleanup_warning_after_publication_keeps_committed_result(tmp_path, monk
             raise PermissionError("busy")
         unlink(path, **kwargs)
 
-    monkeypatch.setattr(legacy_print_save, "_replace_file", replace)
+    monkeypatch.setattr(staged_write, "_replace_file", replace)
     monkeypatch.setattr(Path, "unlink", deny_backup)
-    legacy_print_save._publish(source, staged, source, source.stat())
+    staged_write.publish(source, staged, source, source.stat())
     assert source.read_bytes() == b"edited"
     backup = next(tmp_path.glob(".ft-original-*/original.xls"))
     assert backup.read_bytes() == b"original"
@@ -278,8 +279,8 @@ def test_upgrading_keeps_file_created_at_source_during_publication(tmp_path, mon
         edited.rename(held)
         old.write_bytes(b"new source from another writer")
 
-    monkeypatch.setattr(legacy_print_save, "_replace_file", replace)
-    legacy_print_save._publish(old, staged, target, old.stat())
+    monkeypatch.setattr(staged_write, "_replace_file", replace)
+    staged_write.publish(old, staged, target, old.stat())
     assert old.read_bytes() == b"new source from another writer"
     assert target.read_bytes() == b"upgraded"
     assert set(tmp_path.iterdir()) == {old, target}

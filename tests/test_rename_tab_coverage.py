@@ -45,7 +45,7 @@ def dlg(app, tmp_path, monkeypatch):
 
 
 def test_init_status(dlg):
-    assert dlg.ui.label_status.text() == "已选择 0 个文件"
+    assert dlg.ui.label_status.text() == "已添加 0 个文件"
     assert dlg.operations == []
 
 
@@ -55,13 +55,13 @@ def test_op_labels_complete(dlg):
 
 
 # ---------------------------------------------------------------------------
-# 操作增删改(mock _prompt_operation_params)
+# 操作增删改(mock _prompt_params)
 # ---------------------------------------------------------------------------
 
 
 def test_add_operation_appends(dlg, monkeypatch):
     """_add_operation:prompt 返回参数 → 加入 operations + 刷新(行 93-99)。"""
-    monkeypatch.setattr(dlg, "_prompt_operation_params", lambda t, e=None: {"text": "P_"})
+    monkeypatch.setattr(dlg, "_prompt_params", lambda t, e=None: {"text": "P_"})
     dlg._add_operation("add_prefix")
     assert len(dlg.operations) == 1
     assert dlg.operations[0] == {"type": "add_prefix", "params": {"text": "P_"}}
@@ -70,13 +70,13 @@ def test_add_operation_appends(dlg, monkeypatch):
 
 def test_add_operation_cancelled_noop(dlg, monkeypatch):
     """prompt 返回 None → 不加(行 95-96)。"""
-    monkeypatch.setattr(dlg, "_prompt_operation_params", lambda t, e=None: None)
+    monkeypatch.setattr(dlg, "_prompt_params", lambda t, e=None: None)
     dlg._add_operation("add_prefix")
     assert dlg.operations == []
 
 
 def test_remove_operation(dlg, monkeypatch):
-    monkeypatch.setattr(dlg, "_prompt_operation_params", lambda t, e=None: {"text": "P_"})
+    monkeypatch.setattr(dlg, "_prompt_params", lambda t, e=None: {"text": "P_"})
     dlg._add_operation("add_prefix")
     dlg._add_operation("add_suffix")
     dlg.ui.list_operations.setCurrentRow(0)
@@ -93,7 +93,7 @@ def test_remove_operation_no_selection(dlg):
 
 
 def test_edit_operation(dlg, monkeypatch):
-    monkeypatch.setattr(dlg, "_prompt_operation_params", lambda t, e=None: {"text": "NEW_"})
+    monkeypatch.setattr(dlg, "_prompt_params", lambda t, e=None: {"text": "NEW_"})
     dlg.operations = [{"type": "add_prefix", "params": {"text": "OLD_"}}]
     dlg._refresh_operation_list()  # 填充列表使 currentRow 可选
     dlg.ui.list_operations.setCurrentRow(0)
@@ -108,7 +108,7 @@ def test_edit_operation_no_selection(dlg):
 
 
 def test_edit_operation_cancelled(dlg, monkeypatch):
-    monkeypatch.setattr(dlg, "_prompt_operation_params", lambda t, e=None: None)
+    monkeypatch.setattr(dlg, "_prompt_params", lambda t, e=None: None)
     dlg.operations = [{"type": "add_prefix", "params": {"text": "X"}}]
     dlg.ui.list_operations.setCurrentRow(0)
     dlg._edit_operation()
@@ -122,7 +122,7 @@ def test_edit_operation_cancelled_with_valid_row(dlg, monkeypatch):
     setCurrentRow(0) 实际为 -1,命中行 103-104 的早退。本用例先填充列表使行有效,
     专门覆盖行 107-108 的取消分支。
     """
-    monkeypatch.setattr(dlg, "_prompt_operation_params", lambda t, e=None: None)
+    monkeypatch.setattr(dlg, "_prompt_params", lambda t, e=None: None)
     dlg.operations = [{"type": "add_prefix", "params": {"text": "X"}}]
     dlg._refresh_operation_list()  # 先填充,使 setCurrentRow(0) 选中有效行
     dlg.ui.list_operations.setCurrentRow(0)
@@ -130,7 +130,7 @@ def test_edit_operation_cancelled_with_valid_row(dlg, monkeypatch):
     prompted_types: list = []
     monkeypatch.setattr(
         dlg,
-        "_prompt_operation_params",
+        "_prompt_params",
         lambda t, e=None: prompted_types.append(t) or None,
     )
     dlg._edit_operation()
@@ -139,24 +139,24 @@ def test_edit_operation_cancelled_with_valid_row(dlg, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# _prompt_operation_params(行 135-136):委托给 OperationParamCollector
+# _prompt_params(行 135-136):委托给 OperationParamCollector
 # ---------------------------------------------------------------------------
 
 
-def test_prompt_operation_params_delegates_to_collector(dlg, monkeypatch):
-    """_prompt_operation_params:构造 collector 并委托 collect(行 135-136)。
+def test_prompt_params_delegates_to_collector(dlg, monkeypatch):
+    """_prompt_params:构造 collector 并委托 collect(行 135-136)。
 
     monkeypatch QInputDialog.getText 使 prompter 返回确定值,验证返回结构。
     """
     monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("PREFIX_", True))
-    result = dlg._prompt_operation_params("add_prefix")
+    result = dlg._prompt_params("add_prefix")
     assert result == {"text": "PREFIX_"}
 
 
-def test_prompt_operation_params_passes_existing(dlg, monkeypatch):
+def test_prompt_params_passes_existing(dlg, monkeypatch):
     """编辑预填:existing 透传给 collector(行 135-136 的 existing 参数链路)。"""
     monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("EDITED", True))
-    result = dlg._prompt_operation_params("add_prefix", existing={"text": "old"})
+    result = dlg._prompt_params("add_prefix", existing={"text": "old"})
     assert result == {"text": "EDITED"}
 
 
@@ -286,7 +286,7 @@ def test_execute_failure_keeps_old_paths(dlg, monkeypatch, tmp_path):
     monkeypatch.setattr(
         dlg._svc,
         "execute_rename_result",
-        lambda m, cancel_check=None: RenameResult(errors=["权限不足: a.txt"]),
+        lambda m, cancel_check=None, **kwargs: RenameResult(errors=["权限不足: a.txt"]),
     )
     dlg._do_refresh_preview()
     wait_page(dlg)
@@ -470,8 +470,10 @@ def test_load_template_success(dlg, monkeypatch):
 
 
 def test_save_template_overwrite_existing(dlg, monkeypatch):
-    """同名模板 → 覆盖确认 Yes → update(行 231-236)。"""
-    dlg._template_svc.add_template("dup", [{"type": "add_prefix", "params": {"text": "X"}}])
+    """覆盖操作时保留已有模板说明。"""
+    dlg._template_svc.add_template(
+        "dup", [{"type": "add_prefix", "params": {"text": "X"}}], "归档说明"
+    )
     dlg.operations = [{"type": "add_suffix", "params": {"text": "S_"}}]
     monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("dup", True))
     monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
@@ -481,6 +483,7 @@ def test_save_template_overwrite_existing(dlg, monkeypatch):
     templates = dlg._template_svc.get_all_templates()
     dup = [t for t in templates if t["name"] == "dup"][0]
     assert dup["operations"][0]["type"] == "add_suffix"
+    assert dup["description"] == "归档说明"
 
 
 def test_save_template_overwrite_declined(dlg, monkeypatch):

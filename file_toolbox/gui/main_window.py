@@ -231,7 +231,7 @@ class MainWindow(QMainWindow):
         self._navigation.settings_requested.connect(self._open_settings_from_sidebar)
         layout.addWidget(self._navigation)
 
-        workspace = QWidget()
+        self._workspace = workspace = QWidget()
         workspace.setStyleSheet("""
             QGroupBox {
                 background: palette(base); border: 2px solid palette(midlight);
@@ -279,7 +279,7 @@ class MainWindow(QMainWindow):
         titles.addWidget(self._page_description)
         header_row.addLayout(titles, stretch=1)
         self.btn_history = QToolButton()
-        self.btn_history.setText("历史")
+        self.btn_history.setText("历史记录")
         self.btn_history.setMinimumSize(66, 32)
         self.btn_history.setToolTip("查看当前工具的操作历史")
         self.btn_history.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -304,6 +304,18 @@ class MainWindow(QMainWindow):
         body.addWidget(self._stack, stretch=1)
         layout.addWidget(workspace, stretch=1)
         self.setCentralWidget(central)
+
+    def changeEvent(self, event: QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() != QEvent.Type.PaletteChange or self.centralWidget() is None:
+            return
+        # Qt 样式表会缓存 palette(...) 的解析结果。只刷新两棵控件树，不重建已打开的工具。
+        for root in (self._navigation, self._workspace):
+            root.setStyleSheet(root.styleSheet())
+        self._navigation.refresh_icons()
+        self._home.refresh_icons()
+        if self._task_center is not None:
+            self._task_center.refresh_palette()
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
@@ -398,6 +410,8 @@ class MainWindow(QMainWindow):
 
     def _on_session_task(self, snapshot: TaskSnapshot) -> None:
         previous = self._session_tasks.get(snapshot.sequence)
+        if previous is not None and previous.finished:
+            return  # 后到的进度不能让已经完成的任务重新进入活动列表。
         self._session_tasks[snapshot.sequence] = snapshot
         if snapshot.finished:
             self._active_session_tasks.pop(snapshot.sequence, None)
@@ -424,6 +438,7 @@ class MainWindow(QMainWindow):
 
             center = self._task_center = TaskCenter(self._spec_by_id)
             center.tool_requested.connect(self.navigate_to)
+            center.back_requested.connect(self._exit_search)
             center.history_requested.connect(self._open_history_for_tool)
             center.cancel_requested.connect(self._cancel_session_task)
             for snapshot in self._session_tasks.values():
@@ -535,7 +550,7 @@ class MainWindow(QMainWindow):
             self._escape_home.setEnabled(True)
             self._navigation.select_tool(None)
             self._page_title.setText("首页")
-            self._page_description.setText("从收藏、最近使用或全部工具中打开工具。")
+            self._page_description.setText("搜索后按回车打开首个结果，点击星标收藏常用工具。")
             self._page_description.show()
             self._sync_history_button()
             self._clear_tab_error()
@@ -726,6 +741,8 @@ class MainWindow(QMainWindow):
         return spec.history_key if spec is not None else None
 
     def _sync_history_button(self) -> None:
+        spec = self._spec_by_id.get(self._current_tool_id or "")
+        self.btn_history.setVisible(spec is not None and spec.history_key is not None)
         self.btn_history.setEnabled(self._history_key() is not None)
         if self._current_tool_id == "pdf":
             description = self._spec_by_id["pdf"].description

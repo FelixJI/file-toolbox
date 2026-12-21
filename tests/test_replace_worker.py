@@ -186,3 +186,59 @@ def test_execute_worker_start_delivers_across_threads(app):
 
     assert captured.get("ok") == (2, 5, ["e1"])
     assert failed == []
+
+
+@pytest.mark.parametrize(
+    ("names", "written", "cancelled", "uncertain"),
+    [
+        (["甲.txt", "乙.txt"], 1, True, False),
+        (["甲.docx", "乙.xlsx"], 1, False, True),
+        (["甲.docx", "乙.xlsx"], 2, False, False),
+    ],
+)
+def test_cancel_after_commit_reports_the_known_lower_bound(
+    app, names, written, cancelled, uncertain
+):
+    class Service:
+        def execute_replace(self, files, operations, **kwargs):
+            worker.cancel()
+            assert kwargs["cancel_check"]()
+            return written, written * 3, []
+
+    files = [Path(name) for name in names]
+    worker = ReplaceExecuteWorker(Service(), files, [])
+    progress, results = [], []
+    worker.progress.connect(lambda current, total: progress.append((current, total)))
+    worker.execute_ok.connect(
+        lambda success, count, errors: results.append((success, count, errors))
+    )
+    worker.run()
+    assert progress == [(written, len(files))]
+    assert results == [(written, written * 3, [])]
+    assert worker.cancellation_observed is cancelled
+    assert worker.cancellation_uncertain is uncertain
+    assert worker.all_inputs_written == (written == len(files))
+
+
+def test_history_and_com_cleanup_failures_preserve_one_success_and_two_warnings(app, monkeypatch):
+    from contextlib import contextmanager
+
+    from file_toolbox.common.operation_errors import HistorySaveError
+    from file_toolbox.gui.workers import replace_worker
+
+    @contextmanager
+    def session():
+        yield
+        raise RuntimeError("断开连接")
+
+    monkeypatch.setattr(replace_worker, "ComSession", session)
+    service = _FakeExecuteService(HistorySaveError((1, 3, []), OSError("记录只读")))
+    worker = ReplaceExecuteWorker(service, [Path("甲.txt")], [])
+    events = []
+    worker.execute_ok.connect(lambda *result: events.append(result))
+    worker.warning.connect(events.append)
+    worker.cleanup_warning.connect(events.append)
+    worker.failed.connect(lambda message: events.append(("失败", message)))
+    worker.run()
+    assert len(events) == 3 and events[0] == (1, 3, [])
+    assert "记录只读" in events[1] and "断开连接" in events[2]

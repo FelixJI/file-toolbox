@@ -290,6 +290,8 @@ def dispose_office_app(
     """
     if app is None:
         return
+    # 先回收文档代理的循环引用，避免 Quit 后等待 GC 时 Word 已退出。
+    gc.collect()
     quit_error: Exception | None = None
     try:
         collection_name = _owned_collection(prog_id)
@@ -313,9 +315,14 @@ def dispose_office_app(
                     "请在该应用中保存并关闭文档"
                 )
             retry_com_call(lambda: app.Quit())
+            # pywin32 动态代理先保存 IDispatch，后保存 ITypeInfo/ITypeComp。
+            # 默认析构顺序可能先断开 Office，余下类型接口再释放会触发 RPC 异常。
+            # Quit 成功后只清本地类型缓存，主接口仍由调用方按原生命周期释放。
+            state = getattr(app, "__dict__", None)
+            if isinstance(state, dict) and "_oleobj_" in state and "_lazydata_" in state:
+                state["_lazydata_"] = None
     except Exception as error:
         quit_error = error
-    gc.collect()
     if gc_pause > 0:
         time.sleep(gc_pause)
     if quit_error is not None and raise_on_error:

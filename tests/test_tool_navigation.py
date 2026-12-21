@@ -205,13 +205,14 @@ def test_narrow_workspace_primary_controls_are_reachable(window, app, size):
     assert nav._tree.isHidden()
     assert nav._toggle.y() < 16
     assert nav.height() - nav._about.geometry().bottom() <= 16
-    assert window.btn_history.isVisible()
+    assert not window.btn_history.isVisible()
 
     QTest.mouseClick(nav._toggle, Qt.MouseButton.LeftButton)
     assert nav._tree.isVisible()
     _mouse_item(nav._tree, nav._items["rename"])
     app.processEvents()
     assert nav._tree.isHidden() and window._current_tool_id == "rename"
+    assert window.btn_history.isVisible() and window.btn_history.isEnabled()
 
     primary = {
         "rename": "btn_execute",
@@ -342,3 +343,54 @@ def test_resize_threshold_respects_manual_choice_within_same_width_range(window,
     window.resize(950, 630)
     app.processEvents()
     assert nav._tree.isHidden()
+
+
+def test_live_palette_change_refreshes_cached_pages_icons_and_inactive_task_selection(window, app):
+    from PySide6.QtGui import QColor, QPalette
+
+    _show(window, app, 1100, 760)
+    home = window._home
+    home.search.setText("改名")
+    card = home.catalog.cards["rename"]
+    window._open_task_center()
+    tasks = window._task_center.tasks
+    assert window.navigate_to("replace")
+    page = window._replace_tab
+    saved = app.palette()
+    palette = QPalette(saved)
+    for role, value in (
+        (QPalette.ColorRole.WindowText, "#f5ede0"),
+        (QPalette.ColorRole.Text, "#f5ede0"),
+        (QPalette.ColorRole.Window, "#132432"),
+        (QPalette.ColorRole.Base, "#112438"),
+        (QPalette.ColorRole.Highlight, "#f7b74a"),
+        (QPalette.ColorRole.HighlightedText, "#251b14"),
+    ):
+        palette.setColor(role, QColor(value))
+
+    def darkest_opaque_pixel(icon):
+        image = icon.pixmap(16, 16).toImage()
+        return min(
+            color.lightness()
+            for x in range(image.width())
+            for y in range(image.height())
+            if (color := image.pixelColor(x, y)).alpha() > 220
+        )
+
+    try:
+        app.setPalette(palette)
+        app.processEvents()
+        assert page is window._replace_tab and page.isVisible()
+        assert home.search.text() == "改名"
+        assert window._page_title.palette().windowText().color() == palette.windowText().color()
+        assert page.ui.groupBox_files.palette().window().color() == palette.base().color()
+        assert darkest_opaque_pixel(window._navigation._home.icon()) > 200
+        assert darkest_opaque_pixel(card.open_button.icon()) > 200
+        assert (
+            tasks.palette().color(QPalette.ColorGroup.Inactive, QPalette.ColorRole.Highlight)
+            == palette.highlight().color()
+        )
+    finally:
+        app.setPalette(saved)
+        app.processEvents()
+    assert window._page_title.palette().windowText().color() == saved.windowText().color()

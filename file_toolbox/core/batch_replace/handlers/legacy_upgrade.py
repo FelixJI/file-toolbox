@@ -3,13 +3,16 @@
 import os
 from collections.abc import Callable
 from pathlib import Path
-from tempfile import mkstemp
 
-from file_toolbox.core.rename_execution import rename_no_replace
+from file_toolbox.core.batch_replace.staged_write import publish, staged_file
+from file_toolbox.core.batch_replace.types import LEGACY_UPGRADES
 
 
-def legacy_upgrade_target(source: Path, suffix: str) -> Path:
+def legacy_upgrade_target(source: Path) -> Path | None:
     """在打开旧文档之前检查同名的新格式文件。"""
+    suffix = LEGACY_UPGRADES.get(source.suffix.lower())
+    if not suffix:
+        return None
     target = source.with_suffix(suffix)
     if target.exists(follow_symlinks=False):
         raise FileExistsError(f"目标文件已存在: {target}")
@@ -22,13 +25,11 @@ def upgrade_legacy_file(
     save: Callable[[str], None],
     close: Callable[[], None],
     check_cancel: Callable[[], None],
+    original: os.stat_result,
 ) -> None:
     """在 Office 关闭暂存文档后以目标原名发布，然后清理旧格式。"""
     # 保持与最终文件相同的父目录，保留 Office 相对链接的解析基准。
-    fd, name = mkstemp(prefix=".ft-", suffix=target.suffix, dir=target.parent)
-    staged = Path(name)
-    try:
-        os.close(fd)
+    with staged_file(target.parent, target.suffix) as staged:
         try:
             save(str(staged.absolute()))
         except Exception as error:
@@ -43,17 +44,6 @@ def upgrade_legacy_file(
         if not staged.is_file() or staged.stat().st_size == 0:
             raise OSError(f"Office 未生成有效的转换文件: {target}")
         try:
-            rename_no_replace(staged, target)
+            publish(source, staged, target, original)
         except FileExistsError as error:
             raise FileExistsError(f"目标文件已存在: {target}") from error
-    except Exception as error:
-        try:
-            staged.unlink(missing_ok=True)
-        except OSError as cleanup_error:
-            raise OSError(f"{error}；暂存文件清理失败: {staged} ({cleanup_error})") from error
-        raise
-
-    try:
-        source.unlink()
-    except OSError as error:
-        raise OSError(f"已生成 {target}，无法删除旧格式文件 {source}: {error}") from error
