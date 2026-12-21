@@ -236,6 +236,8 @@ def test_gui_accepted_cancel_keeps_retry_disabled_until_result(win, monkeypatch)
     request = win._download_request
     assert request is not None
     win._on_download_cancel()
+    win._on_update_progress(request, 100)
+    assert "正在取消" in win._update_tab._status_lbl.text()
     assert win._download_request is request and win._update_banner.isHidden()
     win._start_download()
     assert win._download_request is request
@@ -300,6 +302,8 @@ def test_apply_exception_does_not_allow_duplicate_request_or_claim_original_unch
     win._download_request = request
     win._on_update_applied(request, results[0])
     assert "无法确认" in warnings[0] and "原程序未受影响" not in warnings[0]
+    win._on_update_progress(request, 100)
+    assert "结果不确定" in win._update_tab._status_lbl.text()
     assert win._download_request is request and win._update_banner.isHidden()
 
 

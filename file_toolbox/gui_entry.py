@@ -167,4 +167,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":  # pragma: no cover
+    from multiprocessing import freeze_support
+
+    freeze_support()
     main()
