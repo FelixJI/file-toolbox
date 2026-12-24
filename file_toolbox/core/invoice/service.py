@@ -1,6 +1,7 @@
 """InvoiceService:编排 解析 -> 去重 -> 导出。"""
 
 import logging
+import os
 from collections.abc import Callable
 from pathlib import Path
 
@@ -16,6 +17,34 @@ from file_toolbox.core.invoice.parsers.base import UnsupportedFormatError, parse
 from file_toolbox.core.invoice.types import FailedFile, Invoice, ParseResult
 
 _logger = logging.getLogger(__name__)
+
+
+def plan_exports(output_path: Path, fmt: str, json_path: Path | None = None) -> tuple[Path, ...]:
+    """选择本批可用的文件名。预览不占位，写入时仍必须排他提交。"""
+    targets: tuple[Path, ...]
+    if fmt == "excel":
+        targets = (output_path,)
+    elif fmt == "json":
+        targets = (json_path or output_path.with_suffix(".json"),)
+    elif fmt == "both":
+        report = json_path or output_path.with_suffix(".json")
+        if output_path.resolve() == report.resolve() or (
+            output_path.exists() and report.exists() and output_path.samefile(report)
+        ):
+            raise ValueError(f"Excel 和 JSON 输出指向同一文件: {output_path}, {report}")
+        targets = (output_path, report)
+    else:
+        raise ValueError(f"不支持的导出格式: {fmt}")
+
+    # 对目录占位按导出次序在对应格式报错，保留已写出的结果。
+    candidates: tuple[Path, ...] = targets
+    index = 0
+    while any(os.path.lexists(p) for p in candidates):
+        if any(p.is_dir() for p in candidates):
+            break
+        index += 1
+        candidates = tuple(p.with_stem(f"{p.stem}_{index}") for p in targets)
+    return candidates
 
 
 class InvoiceService:
@@ -90,19 +119,26 @@ class InvoiceService:
         written: list[Path] = []
         target = output_path
         try:
-            if fmt == "both":
-                json_path = json_path or output_path.with_suffix(".json")
-                if output_path.resolve() == json_path.resolve() or (
-                    output_path.exists() and json_path.exists() and output_path.samefile(json_path)
-                ):
-                    raise ValueError(f"Excel 和 JSON 输出指向同一文件: {output_path}, {json_path}")
+            if not result.invoices:
+                raise ValueError("没有可导出的发票，请检查解析失败的文件")
+            targets = plan_exports(output_path, fmt, json_path)
             if fmt in ("excel", "both"):
+                target = targets[0]
                 written.append(export_excel(result.invoices, target))
             if fmt in ("json", "both"):
-                target = json_path or output_path.with_suffix(".json")
-                written.append(export_json(result.invoices, target, dedupe_strategy, result.failed))
+                target = targets[-1]
+                paired = fmt == "both" and target == targets[0].with_suffix(".json")
+                if paired:
+                    # Excel 提交时可能遭遇占名并重新编号，JSON 必须跟随实际路径。
+                    target = written[0].with_suffix(target.suffix)
+                written.append(
+                    export_json(
+                        result.invoices, target, dedupe_strategy, result.failed, paired=paired
+                    )
+                )
         except Exception as error:
-            raise OperationResultError(written, f"导出失败:{target}: {error}") from error
+            recovery = "\n\nExcel 已保留。修正路径后，可单独导出 JSON。" if written else ""
+            raise OperationResultError(written, f"导出失败：{target}\n{error}{recovery}") from error
         if self._history_store is not None:
             with preserve_history_result(written):
                 self._history_store.add_record(

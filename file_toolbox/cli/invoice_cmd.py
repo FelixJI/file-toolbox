@@ -8,7 +8,7 @@ from file_toolbox.cli.resources import run_reported
 from file_toolbox.common.file_utils import expand_files
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.core.invoice.dedupe import KEEP_ALL
-from file_toolbox.core.invoice.service import InvoiceService
+from file_toolbox.core.invoice.service import InvoiceService, plan_exports
 
 _DEFAULT_OUTPUT = "发票结果.xlsx"
 
@@ -70,13 +70,27 @@ def invoice(
         f"重复 {len(result.duplicates)}, 失败 {len(result.failed)}"
     )
 
-    if not yes:
-        typer.echo("(预览模式,加 --yes 导出)")
+    if not result.invoices:
+        typer.secho("没有可导出的发票，请检查解析失败的文件。未生成汇总。", fg=typer.colors.YELLOW)
+        if yes:
+            raise typer.Exit(1)
         return
-
-    # 导出
-    if fmt in ("excel", "both") and output.suffix.lower() == ".json":
-        output = output.with_suffix(".xlsx")
+    try:
+        if fmt in ("excel", "both") and output.suffix.lower() != ".xlsx":
+            output = output.with_suffix(".xlsx")
+        if not yes:
+            for path in plan_exports(output, fmt):
+                if path.is_dir():
+                    typer.secho(f"无法导出，目标为目录: {path}", fg=typer.colors.YELLOW)
+                    break
+                typer.echo(f"  预计导出到 {path}")
+            typer.echo(
+                "(预览模式，加 --yes 导出。重名自动编号，不覆盖已有文件，以实际导出路径为准)"
+            )
+            return
+    except (ValueError, OSError) as error:
+        typer.secho(f"导出失败: {error}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1) from error
 
     written, export_failed = run_reported(
         lambda: svc.export(

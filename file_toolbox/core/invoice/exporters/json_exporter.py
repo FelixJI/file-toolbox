@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from file_toolbox.core.invoice.types import FailedFile, Invoice
+from file_toolbox.core.output_file import write_new_output
 
 
 def _invoice_to_dict(inv: Invoice) -> dict[str, Any]:
@@ -59,6 +60,8 @@ def export_json(
     output_path: Path,
     dedupe_strategy: str = "keep_all",
     failed: list[FailedFile] | None = None,
+    *,
+    paired: bool = False,
 ) -> Path:
     """导出格式化 JSON。返回输出路径。"""
     output_path = Path(output_path)
@@ -68,6 +71,7 @@ def export_json(
         "invoices": [_invoice_to_dict(inv) for inv in invoices],
         "failed": [{"file": f.file, "reason": f.reason} for f in (failed or [])],
     }
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    return output_path
+    if output_path.is_dir():
+        raise IsADirectoryError("同名文件夹已存在，请换一个导出位置。")
+    data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    return write_new_output(output_path, lambda stream: stream.write(data), auto_number=not paired)

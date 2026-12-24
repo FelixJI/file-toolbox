@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QFileDialog, QMessageBox, QPushButton, QWidget
 
 from file_toolbox.common import settings
 from file_toolbox.common.history import JsonHistoryStore
+from file_toolbox.common.operation_errors import OperationResultError
 from file_toolbox.core.invoice.service import InvoiceService
 from file_toolbox.core.invoice.types import ParseResult
 from file_toolbox.gui.batch_mixin import FileImportMixin
@@ -273,25 +274,32 @@ class InvoiceTab(QWidget, FileImportMixin):
         if not result or not result.invoices or batch is None:
             QMessageBox.warning(self, "提示", "无数据可导出")
             return
-        outdir_path = self._resolve_outdir()
-        outdir_path.mkdir(parents=True, exist_ok=True)
-        base = outdir_path / "发票结果"
-        xlsx_path = base.with_suffix(".xlsx")
-        json_path = base.with_suffix(".json")
         try:
+            outdir_path = self._resolve_outdir()
             written = self._svc.export(
                 result,
-                xlsx_path,
+                outdir_path / "发票结果.xlsx",
                 fmt=self._format(),
-                json_path=json_path,
                 dedupe_strategy=batch.dedupe_strategy,
                 file_count=batch.file_count,
                 invoice_count=len(result.invoices),
             )
-        except Exception as e:  # noqa: BLE001
-            _logger.exception("发票导出失败 output_dir=%s format=%s", outdir_path, self._format())
-            QMessageBox.critical(self, "导出失败", str(e))
+        except OperationResultError as error:
+            if error.result:
+                paths = "\n".join(str(p) for p in error.result)
+                QMessageBox.warning(self, "导出提醒", f"已导出：\n{paths}\n\n{error}")
+            else:
+                QMessageBox.critical(self, "导出失败", str(error))
             return
-        # 历史记录已下沉 InvoiceService.export(注入了 history_store)
-        settings.set(_LAST_OUTDIR_KEY, str(outdir_path))
-        QMessageBox.information(self, "完成", "已导出:\n" + "\n".join(str(w) for w in written))
+        except Exception as error:
+            _logger.exception("发票导出失败 format=%s", self._format())
+            QMessageBox.critical(self, "导出失败", str(error))
+            return
+        summary = "已导出：\n" + "\n".join(str(w) for w in written)
+        try:
+            settings.set(_LAST_OUTDIR_KEY, str(outdir_path))
+        except Exception as error:
+            _logger.warning("发票导出目录偏好保存失败: %s", error)
+            QMessageBox.warning(self, "导出提醒", f"{summary}\n\n无法记住导出目录：{error}")
+            return
+        QMessageBox.information(self, "完成", summary)

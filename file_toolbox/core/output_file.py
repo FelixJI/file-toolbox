@@ -28,6 +28,13 @@ def write_numbered_output(output: Path, write: Callable[[IO[bytes]], object]) ->
     暂存文件与目标同目录,避免跨文件系统移动。序列化器只接收已打开的流,
     不会重开候选路径。提交复用平台排他 rename,不支持时明确失败。
     """
+    return write_new_output(output, write, auto_number=True)
+
+
+def write_new_output(
+    output: Path, write: Callable[[IO[bytes]], object], *, auto_number: bool = False
+) -> Path:
+    """排他提交新文件。已确定配对名称时，冲突须报告，不能单独更名。"""
     output.parent.mkdir(parents=True, exist_ok=True)
     staging: Path | None = None
     try:
@@ -36,7 +43,10 @@ def write_numbered_output(output: Path, write: Callable[[IO[bytes]], object]) ->
         ) as stream:
             staging = Path(stream.name)
             write(stream.file)
-        return commit_numbered_output(staging, output)
+        if auto_number:
+            return commit_numbered_output(staging, output)
+        rename_no_replace(staging, output)
+        return output
     except Exception as error:
         try:
             if staging is not None:
