@@ -148,10 +148,11 @@ class ResolvedSpellings:
     def __init__(self) -> None:
         self._groups: dict[str, list[str]] = {}
 
-    def key(self, resolved: str) -> str:
+    def key(self, resolved: str, *, register: bool = True) -> str:
         if sys.platform != "darwin":
             return resolved
-        group = self._groups.setdefault(_mac_name(resolved), [])
+        name = _mac_name(resolved)
+        group = self._groups.get(name, [])
         for known in group:
             if known == resolved:
                 return known
@@ -160,7 +161,9 @@ class ResolvedSpellings:
                     return known
             except OSError:
                 continue  # 已下线或无法核实的文件保持各自的路径，留给逐项检查。
-        group.append(resolved)
+        if register:
+            group.append(resolved)
+            self._groups[name] = group
         return resolved
 
 
@@ -191,8 +194,8 @@ class InputPaths:
         self._resolved: dict[str, Path] = {}
         self._candidates: dict[str, list[tuple[Path, bool]]] = {}
 
-    def contains(self, key: str) -> bool:
-        return key in self._resolved
+    def first(self, key: str) -> Path | None:
+        return self._resolved.get(self._aliases.key(key, register=False))
 
     def remember(self, path: Path, key: str | None) -> Path | None:
         """登记实际接受的路径，返回它之前的首次输入。允许同批中路径重新可读。"""
@@ -255,7 +258,45 @@ def unique_inputs(
 ) -> Iterator[tuple[Path, str | None]]:
     """同时返回首次选择时的解析结果，便于写入方只复核之后恢复的路径。"""
     seen = InputPaths()
-    for path, key in _input_keys(paths, seen, cancel_check, on_duplicate):
+    pending: list[tuple[Path, str | None, Path | None]] = []
+    tentative = InputPaths() if on_duplicate or cancel_check else None
+    unresolved: set[str] = set()
+
+    for path in paths:
+        if cancel_check and cancel_check():
+            yield from _already_scanned(pending)
+            return
+        key = _try_resolve(path)
+        if key is not None and not pending:
+            first = seen.remember(path, key)
+            if first is None:
+                yield path, key
+                continue
+        else:
+            # 缺件后也可能再次选入已经交付的文件。先核实有无更早的已知来源。
+            first = seen.first(key) if key is not None else None
+            if first is None and tentative is not None:
+                first = tentative.remember(path, key)
+            if first is None or str(first) in unresolved:
+                if key is None:
+                    unresolved.add(str(path))
+                pending.append((path, key, first))
+                continue
+        if on_duplicate is not None:
+            on_duplicate(path, first)
+
+    # 末项复核也可能补回前面的文件。全部复核结束后才按原顺序交付这一段。
+    for index, (path, key, first) in enumerate(pending):
+        if key is None:
+            if cancel_check and cancel_check():
+                yield from _already_scanned(pending)
+                return
+            pending[index] = path, _try_resolve(path), first
+
+    for index, (path, key, _) in enumerate(pending):
+        if cancel_check and cancel_check():
+            yield from _already_scanned(pending[index:])
+            return
         first = seen.remember(path, key)
         if first is None:
             yield path, key
@@ -263,45 +304,17 @@ def unique_inputs(
             on_duplicate(path, first)
 
 
+def _already_scanned(
+    pending: Iterable[tuple[Path, str | None, Path | None]],
+) -> Iterator[tuple[Path, str | None]]:
+    """取消只返回已登记的首次输入，不再探测磁盘或网络目录。"""
+    for path, key, first in pending:
+        if first is None:
+            yield path, key
+
+
 def _try_resolve(path: Path) -> str | None:
     try:
         return resolved_input(path)
     except OSError:
         return None
-
-
-def _input_keys(
-    paths: Iterable[Path],
-    seen: InputPaths,
-    cancel_check: Callable[[], bool] | None,
-    on_duplicate: Callable[[Path, Path], None] | None,
-) -> Iterator[tuple[Path, str | None]]:
-    """遇到缺件才暂存余下的选择。清单结束时仅复核缺件，再按原顺序确定首次输入。"""
-    pending: list[tuple[Path, str | None]] = []
-    # 已确认的重复项仍及时通知调用方。涉及缺件的提示须等真实首次路径确定。
-    reported = InputPaths() if on_duplicate is not None else None
-    unresolved: set[str] = set()
-    cancelled = False
-    for path in paths:
-        if cancel_check and cancel_check():
-            cancelled = True
-            break
-        key = _try_resolve(path)
-        if key is not None and (not pending or seen.contains(key)):
-            yield path, key
-            continue
-        if reported is not None and on_duplicate is not None:
-            first = reported.remember(path, key)
-            if first is not None and str(first) not in unresolved:
-                on_duplicate(path, first)
-                continue
-            if key is None:
-                unresolved.add(str(path))
-        pending.append((path, key))
-
-    for path, key in pending:
-        if key is None and not cancelled:
-            cancelled = bool(cancel_check and cancel_check())
-            if not cancelled:
-                key = _try_resolve(path)
-        yield path, key

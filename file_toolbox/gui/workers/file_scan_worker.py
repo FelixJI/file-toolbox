@@ -168,7 +168,7 @@ class FileScanWorker(QThread):
                     ):
                         continue
                     item: ScannedFile | None = ScannedFile(path, error=self.last_error)
-                elif seen.contains(key):
+                elif seen.first(key) is not None:
                     continue
                 else:
                     item = self._read_file(path)

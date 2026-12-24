@@ -55,10 +55,26 @@ def test_import_unresolved_paths_remain_visible_and_cancel_stops_resolution(tmp_
         visited.append(str(path))
         raise OSError("离线")
 
+    os_realpath = os.path.realpath
+    late_reads = []
+    cancelled = False
+
+    def cancel():
+        nonlocal cancelled
+        cancelled = len(visited) == 3
+        return cancelled
+
+    def checked(path, **kwargs):
+        if cancelled:
+            late_reads.append(str(path))
+        return os_realpath(path, **kwargs)
+
     monkeypatch.setattr(Path, "resolve", unavailable)
-    kept = unique_paths([first, first, second, tmp_path / "未访问.txt"], lambda: len(visited) == 3)
+    monkeypatch.setattr(os.path, "realpath", checked)
+    kept = unique_paths([first, first, second, tmp_path / "未访问.txt"], cancel)
     assert list(map(str, kept)) == [str(first), str(second)]
     assert visited == list(map(str, (first, first, second)))
+    assert not late_reads
 
 
 def test_import_labels_bad_workbooks_with_their_own_folder(tmp_path):
@@ -208,7 +224,14 @@ def test_macos_aliases_point_to_first_file_without_changing_content_twice(
 
     # 仅模拟来源判定平台，实际写回和备份仍使用测试机的排他提交。
     monkeypatch.setattr(file_utils, "sys", SimpleNamespace(platform="darwin"), raising=False)
-    monkeypatch.setattr(Path, "resolve", lambda path, **kw: path.absolute())
+    missing = Path("缺件.txt")
+
+    def as_spelt(path, **kwargs):
+        if path.name == missing.name:
+            raise FileNotFoundError(path)
+        return path.absolute()
+
+    monkeypatch.setattr(Path, "resolve", as_spelt)
     monkeypatch.setattr(Path, "stat", mapped_stat)
     duplicates = []
     kept = unique_paths(
@@ -217,6 +240,14 @@ def test_macos_aliases_point_to_first_file_without_changing_content_twice(
     )
     assert list(map(str, kept)) == [str(first)]
     assert duplicates == [str(first), str(first)]
+    duplicates.clear()
+    kept = unique_paths(
+        [first, missing, second, second.absolute()],
+        on_duplicate=lambda path, original: duplicates.append(str(original)),
+    )
+    assert list(map(str, kept)) == [str(first), str(missing)]
+    assert duplicates == [str(first), str(first)]
+
     svc = ContentReplaceService()
     rules = [{"type": "simple_replace", "params": {"find": "old", "replace": "old-new"}}]
     assert svc.execute_replace([first, second], rules) == (1, 1, [])
@@ -359,9 +390,9 @@ def test_recovered_aliases_share_one_write_progress_and_history(
         assert office_inputs == [str(first)]
 
 
-@pytest.mark.parametrize("restored", [True, False])
+@pytest.mark.parametrize("deliver_at", [3, 6, None])
 def test_expand_finishes_pending_sources_before_reporting_first_path(
-    tmp_path, monkeypatch, restored
+    tmp_path, monkeypatch, deliver_at
 ):
     from file_toolbox.common import file_utils
 
@@ -378,7 +409,7 @@ def test_expand_finishes_pending_sources_before_reporting_first_path(
 
     def deliver(path):
         visited.append(str(path))
-        if restored and len(visited) == 3:
+        if deliver_at and sum(name != str(other) for name in visited) == deliver_at:
             source.write_bytes(b"740")
         return resolve(path)
 
@@ -389,7 +420,7 @@ def test_expand_finishes_pending_sources_before_reporting_first_path(
         False,
         on_duplicate=lambda p, first: events.append((str(p), str(first))),
     )
-    if restored:
+    if deliver_at:
         assert list(map(str, result)) == [str(source), str(other)]
         assert events == [(str(alias), str(source))] * 2
     else:
