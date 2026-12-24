@@ -504,6 +504,7 @@ def test_original_disk_name_is_not_a_collision_for_an_unchanged_short_name(tmp_p
 
     monkeypatch.setattr(type(source), "stat", read_entry)
     monkeypatch.setattr(batch_rename, "source_spelling", lambda p: source if p == alias else p)
+    monkeypatch.setattr(rename_execution, "source_spelling", batch_rename.source_spelling)
     service = FileRenameService()
     for replacement, state in [
         ("March", PlanState.NOOP),
@@ -516,4 +517,35 @@ def test_original_disk_name_is_not_a_collision_for_an_unchanged_short_name(tmp_p
         assert plan[alias].target.name == f"VAT-{replacement}.TxT"
         assert plan[alias].state == state
         assert plan[alias].disk_source.name == source.name
+        if state != PlanState.READY:
+            count, errors = service.execute_rename({alias: plan[alias].target})
+            assert count == 0
+            if state == PlanState.NOOP:
+                assert errors == []
+            else:
+                assert len(errors) == 1 and "目标已存在" in errors[0]
     assert sorted(p.name for p in tmp_path.iterdir()) == ["VAT-April.TxT", "VAT-March.TxT"]
+    assert source.read_bytes() == occupied.read_bytes() == b"original"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 默认卷允许的两个独立 Unicode 原名")
+def test_undo_distinguishes_same_folder_unicode_names_after_numbering(tmp_path):
+    from file_toolbox.common.path_map import PathMap
+
+    originals = {"İ.txt": b"alpha", "i\u0307.txt": b"beta"}
+    sources = [tmp_path / name for name in originals]
+    for source in sources:
+        source.write_bytes(originals[source.name])
+    store = JsonHistoryStore(tmp_path / "history")
+    service = FileRenameService(store)
+    plan = service.plan_operations(sources, [{"type": "add_number", "params": {}}])
+    mapping = PathMap((p, item.target) for p, item in plan.items())
+    assert service.execute_rename(mapping) == (2, [])
+    assert {p.name: p.read_bytes() for p in tmp_path.glob("*.txt")} == {
+        "İ[001].txt": b"alpha",
+        "i\u0307[002].txt": b"beta",
+    }
+    (record,) = store.get_records("rename")
+    undone = service.undo_record(record["id"])
+    assert undone.count == 2 and not undone.messages
+    assert {p.name: p.read_bytes() for p in tmp_path.glob("*.txt")} == originals

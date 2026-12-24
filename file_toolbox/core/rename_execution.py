@@ -149,6 +149,16 @@ def plan_mapping(
             state, detail = PlanState.CONFLICT, conflicts[str(target)]
         elif os.path.lexists(target):
             state, detail = PlanState.CONFLICT, "目标已存在"
+            # 直接执行时只有映射，未携带规则预览核实的原名。只为已占用的候选补查。
+            if disk_sources is None:
+                try:
+                    actual = source_spelling(source)
+                except (OSError, ValueError):
+                    pass  # 无法确认时仍拒绝已占用的目标。
+                else:
+                    if actual.name == target.name:
+                        original = actual
+                        state, detail = PlanState.NOOP, ""
         else:
             state = PlanState.READY
         result[source] = PlanEntry(target, state, detail, info, disk_source=original)
