@@ -11,6 +11,7 @@ from file_toolbox.common.operation_errors import (
     OperationResultError,
     preserve_history_result,
 )
+from file_toolbox.common.path_map import PathMap
 from file_toolbox.core.invoice.dedupe import (
     DEDUPE,
     KEEP_ALL,
@@ -72,12 +73,12 @@ def plan_exports(output_path: Path, fmt: str, json_path: Path | None = None) -> 
     return _available(excel, report)
 
 
-def _source_labels(files: list[Path]) -> dict[Path, str]:
+def _source_labels(files: list[Path]) -> PathMap[str]:
     """来源标签默认只取文件名;不同目录的同名文件用最少的尾部目录区分,不输出绝对路径。"""
     by_name: dict[str, list[Path]] = {}
-    for fp in dict.fromkeys(Path(f) for f in files):
+    for fp in {str(f): Path(f) for f in files}.values():
         by_name.setdefault(fp.name, []).append(fp)
-    labels: dict[Path, str] = {}
+    labels = PathMap[str]()
     for paths in by_name.values():
         if len(paths) < 2:
             labels[paths[0]] = paths[0].name
