@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QTimer
 
 HEARTBEAT_INTERVAL_S = 1.0
 CHECK_INTERVAL_S = 2.0
@@ -129,6 +129,8 @@ class FreezeWatchdog:
         self._stopped.set()
         self._timer.stop()
         self._timer.deleteLater()
+        # 单实例早退可能根本没进入事件循环。只投递自己的删除，不启动其他排队任务。
+        QCoreApplication.sendPostedEvents(self._timer, QEvent.Type.DeferredDelete)
 
 
 def _watch_loop(monitor: _StallMonitor, stopped: threading.Event) -> None:

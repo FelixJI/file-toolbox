@@ -111,29 +111,40 @@ def _watchers():
     return {t for t in threading.enumerate() if t.name == "freeze-watchdog"}
 
 
+def _timers(app):
+    return {timer for timer in app.findChildren(QTimer) if timer.parent() is app}
+
+
 def _active_timers(app):
-    return {
-        timer for timer in app.findChildren(QTimer) if timer.parent() is app and timer.isActive()
-    }
+    return {timer for timer in _timers(app) if timer.isActive()}
 
 
 def test_watchdog_start_feeds_heartbeat_via_timer(app, tmp_path: Path):
     wd = FreezeWatchdog(tmp_path / "watch.log", threshold_s=3600.0, heartbeat_interval_s=0.01)
     initial = _watchers()
-    timers = _active_timers(app)
+    timers = _timers(app)
     wd.start(app)
     try:
         (worker,) = _watchers() - initial
+        (heartbeat,) = _active_timers(app) - timers
+        destroyed = []
+        heartbeat.destroyed.connect(lambda: destroyed.append("heartbeat"))
         before = wd.monitor._last_beat
         for _ in range(30):
             app.processEvents()
             time.sleep(0.005)
         assert wd.monitor._last_beat > before
+        other = QObject(app)
+        other.destroyed.connect(lambda: destroyed.append("other"))
+        other.deleteLater()
     finally:
         wd.stop()
     worker.join(timeout=1)
     assert not worker.is_alive()
-    assert not _active_timers(app) - timers
+    assert destroyed == ["heartbeat"]
+    assert not _timers(app) - timers
+    QCoreApplication.sendPostedEvents(other, QEvent.Type.DeferredDelete)
+    assert destroyed == ["heartbeat", "other"]
     at_stop = wd.monitor._last_beat
     time.sleep(0.025)
     app.processEvents()
@@ -148,7 +159,7 @@ def test_gui_session_releases_watchdog(app, tmp_path, monkeypatch, mode):
     from file_toolbox.gui.single_instance import SingleInstanceGuard
 
     initial = _watchers()
-    timers = _active_timers(app)
+    timers = _timers(app)
     started = []
 
     def active():
@@ -184,9 +195,9 @@ def test_gui_session_releases_watchdog(app, tmp_path, monkeypatch, mode):
             with pytest.raises(SystemExit) as exc:
                 main_window.run_gui(selftest_driver=driver if mode == "selftest" else None)
             assert exc.value.code == 17
-        assert not _active_timers(app) - timers
         started.pop().join(timeout=1)
         assert not _watchers() - initial
+        assert not _timers(app) - timers
 
 
 def test_watchdog_parent_destroyed_before_stop(app, tmp_path):
