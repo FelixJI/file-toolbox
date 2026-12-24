@@ -266,7 +266,7 @@ def test_redirect_quotes_target_only_when_needed(targets, source, expected):
     [
         ("=明细!!A1", ["无法识别的跨工作表引用 明细!!A1"]),  # 两个 ! 又不是区间
         ("='Sheet 1:Sheet 2'!A1", ["三维引用"]),  # 带引号的三维引用
-        ('=SUM(A1#)&"x!y"', []),  # 无法解析但 ! 只在文字里:原样保留
+        ('=SUM(A1#)&"x!y"', []),  # ! 只在文字里:原样保留
         ('=SUM(A1#)&"a""b!c"', []),  # 文字里的转义引号也不算引用
         ("=" + "1+" * 40 + "不存在!A1", ["..."]),  # 长公式只显示前 80 字符
     ],
@@ -626,7 +626,7 @@ def test_text_before_and_between_references_is_preserved_in_workbook(make_xlsx, 
         ("=SUM(title!$1:Title!$8)", "=SUM('Title~2'!$1:'Title~2'!$8)"),
         ('="#REF!"', '="#REF!"'),
         ('="INDIRECT(A1)"', '="INDIRECT(A1)"'),
-        ("=INDIRECT(A1#)", "INDIRECT 的参数(无法解析)"),
+        ("=INDIRECT(A1#)", "INDIRECT 的参数(引用了单元格 A1)"),
         ("=SUM(@INDIRECT(A1))", "INDIRECT 的参数(引用了单元格 A1)"),
         (
             "=SUM(明细!$B$2,明细!B:B,明细!2:2,明细!A1:B2)",
@@ -1010,3 +1010,52 @@ def test_implicit_intersection_does_not_fall_back_to_the_at_named_sheet(tmp_path
     source = make_xlsx("西区.xlsx", {"汇总": [["=@明细!B2:B10"]], "@明细": _detail(980)})
     result = ExcelMergeService().merge([source], tmp_path / "归档.xlsx", FORMULAS)
     assert not result.output and "明细" in result.failed[0].error
+
+
+def test_spill_references_keep_the_operator_and_ignore_unused_names(tmp_path):
+    path = tmp_path / "月报.xlsx"
+    with closing(Workbook()) as source:
+        sheet = source.active
+        sheet.title = "汇总"
+        sheet.append([7])
+        sheet.append(
+            [
+                "=SUM(A1#)",
+                "=SUM(A1#)+明细!B2",
+                "=SUM('单#'!$B$2#)+@明细!B2#",
+                '=IFERROR(SUM(明细!B2#),"@明细!B2#")',
+                "=SUM(_xlfn.ANCHORARRAY(明细!B2))",
+                "=IFERROR(明细!B2#, #N/A)",
+            ]
+        )
+        source.create_sheet("明细")["B2"] = 120
+        source.create_sheet("单#")["B2"] = 980
+        source.defined_names.add(DefinedName("Amount", attr_text="'明细'!$B$2"))
+        source.save(path)
+    service = ExcelMergeService()
+    plans, failed = service.plan_sheets([path], FORMULAS)
+    assert not failed and len(plans) == 3
+    result = service.merge([path], tmp_path / "归档.xlsx", FORMULAS)
+    assert result.success
+    with closing(load_workbook(result.output)) as merged:
+        assert [cell.value for cell in merged.worksheets[0][2]] == [
+            "=SUM(A1#)",
+            "=SUM(A1#)+'月报-明细'!B2",
+            "=SUM('月报-单#'!$B$2#)+@'月报-明细'!B2#",
+            "=IFERROR(SUM('月报-明细'!B2#),\"@明细!B2#\")",
+            "=SUM(_xlfn.ANCHORARRAY('月报-明细'!B2))",
+            "=IFERROR('月报-明细'!B2#, #N/A)",
+        ]
+
+
+@pytest.mark.parametrize(
+    ("formula", "reason"),
+    [
+        ("=SUM(明细!B2#)+#REF!", "引用已失效"),
+        ("=SUM(A1#)+Amount", "定义名称"),
+        ("=SUM(缺失!B2#)", "不存在的工作表「缺失」"),
+    ],
+)
+def test_spill_does_not_hide_invalid_references(formula, reason):
+    with pytest.raises(FormulaRedirectError, match=reason):
+        FormulaRedirector({"明细": "月报-明细"}).redirect(formula, "汇总!A2", frozenset({"amount"}))

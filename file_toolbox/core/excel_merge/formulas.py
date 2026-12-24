@@ -38,8 +38,10 @@ _REFERENCE_CALL = re.compile(r"(?:indirect|sheet|hyperlink)\s*\(", re.IGNORECASE
 # 引号内的换行属于文字或工作表名，不能转换为空格。
 _QUOTED = r""""(?:[^"]|"")*"|'(?:[^']|'')*'"""
 _LITERALS = re.compile(_QUOTED)
-# 仅在表达式起点拆出裸 @。引号内的文字、'@明细' 和名称中间的 @ 均保留。
-_TOKEN_SEPARATOR = re.compile(_QUOTED + r"|[\t\r\n]|(?<=[=+\-*/^&(<>,;:{\s])@")
+# 仅拆出表达式开头的 @ 和引用末尾的 #。跳过文字、表名和 #REF! 等错误值。
+_TOKEN_SEPARATOR = re.compile(
+    _QUOTED + r"|[\t\r\n]|(?<=[=+\-*/^&(<>,;:{\s])@" + r"|(?<=[\w)\]])#(?=$|[\s+\-*/^&=<>%,;:)}])"
+)
 _THREE_D = (
     "三维引用 {ref} 在合并后可能指向其他来源的工作表,无法安全重定向;"
     f"请改为对各工作表的直接引用{_VALUES}"
@@ -89,8 +91,8 @@ def _marks(ref: str) -> list[tuple[int, str]]:
 
 
 def _token_source(formula: str) -> str:
-    """仅供分词。换行或隐式交集运算符按同宽空白分隔，写回时使用原文。"""
-    if not any(char in formula for char in "\n\r\t@"):
+    """仅供分词。换行、隐式交集和溢出运算符按同宽空白分隔，写回时使用原文。"""
+    if not any(char in formula for char in "\n\r\t@#"):
         return formula
     return _TOKEN_SEPARATOR.sub(lambda m: " " if len(m[0]) == 1 else m[0], formula)
 
