@@ -28,6 +28,7 @@ class InvalidRow:
 
     row: int
     error: str
+    values: tuple[str, str, str] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
