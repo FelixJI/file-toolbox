@@ -95,9 +95,14 @@ def get_backup_dir() -> Path:
     return d
 
 
+def history_path() -> Path:
+    """当前数据根下的历史目录。仅计算路径，不改变输入文件的可用性。"""
+    return _data_dir() / "history"
+
+
 def get_history_dir() -> Path:
     """获取(并创建)历史目录。"""
-    d = _data_dir() / "history"
+    d = history_path()
     d.mkdir(parents=True, exist_ok=True)
     return d
 

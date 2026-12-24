@@ -103,6 +103,26 @@ def path_spelling(name: str) -> str:
     return name
 
 
+def check_later_sources(
+    files: list[Path], cancel_check: Callable[[], bool] | None
+) -> dict[str, str] | None:
+    """在首件写入前记下尚不可用的后续来源。取消时不再读目录。
+
+    首件本身由读取器在写入前检查。后面的路径可能因为这一批新建了父目录、
+    甚至生成了同名成品而变得可读，那不是本次选中的原件。
+    """
+    errors: dict[str, str] = {}
+    for index in range(1, len(files)):
+        if cancel_check and cancel_check():
+            return None
+        path = files[index]
+        try:
+            path.stat()
+        except (OSError, ValueError) as exc:
+            errors[str(path)] = f"批次开始时无法读取源文件 {path}（{exc}），请核对后再试"
+    return errors
+
+
 def expand_files(
     files: list[Path],
     directory: Path | None,

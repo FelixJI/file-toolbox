@@ -222,6 +222,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         *,
         preview_stats: Mapping[Path, stat_result | None] | None = None,
         on_upgraded: Callable[[Mapping[Path, Path]], None] | None = None,
+        on_prepared: Callable[[list[Path]], None] | None = None,
     ) -> tuple[int, int, list[str]]:
         """只处理每个输入一次，返回成功文件数、替换次数和逐项错误。"""
         with self._operation():
@@ -235,6 +236,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
                     keep_backup,
                     preview_stats=preview_stats,
                     on_upgraded=on_upgraded,
+                    on_prepared=on_prepared,
                 )
             finally:
                 self.converter.cleanup_temp_files()
@@ -250,6 +252,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         *,
         preview_stats: Mapping[Path, stat_result | None] | None = None,
         on_upgraded: Callable[[Mapping[Path, Path]], None] | None = None,
+        on_prepared: Callable[[list[Path]], None] | None = None,
     ) -> tuple[int, int, list[str]]:
         if not files:
             return 0, 0, ["文件列表为空"]
@@ -329,6 +332,8 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
                 text_files.append(file_path)
 
         total_files = len(files)
+        if on_prepared is not None:
+            on_prepared(list(files))
         for done in range(1, len(errors) + 1):
             progress(done)
 

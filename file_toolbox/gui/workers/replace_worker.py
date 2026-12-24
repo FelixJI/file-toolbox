@@ -129,6 +129,10 @@ class ReplaceExecuteWorker(_ReplaceWorker):
         self.cancellation_uncertain = False
         self.all_inputs_written = False
 
+    def _on_prepared(self, sources: list[Path]) -> None:
+        # 补回的别名可能在预览和确认之间合并。保存后即使取消，也用这次实际清单。
+        self._files = sources
+
     def _progress(self, current: int, total: int) -> None:
         self._processed = max(self._processed, current)
         self.progress.emit(current, total)
@@ -161,6 +165,7 @@ class ReplaceExecuteWorker(_ReplaceWorker):
                         keep_new_format=self._keep_new_format,
                         preview_stats=self._preview_stats,
                         on_upgraded=self.paths_upgraded.emit,
+                        on_prepared=self._on_prepared,
                         progress_callback=self._progress,
                         cancel_check=self._cancel_check,
                     )

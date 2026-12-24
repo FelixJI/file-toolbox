@@ -17,6 +17,7 @@ from typing import IO, TYPE_CHECKING
 # 注意:pypdf(冷导入数十 ms)不在模块顶层导入——构造 PDF 排序页/worker 时
 # 只需轻量组装;读写 PDF 的能力在 _plan_one/_write_sorted 首次调用时按需导入
 # (Issue #124 首切响应预算)。
+from file_toolbox.common.file_utils import check_later_sources
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.operation_errors import preserve_history_result
@@ -151,14 +152,20 @@ class PdfSortService(LoggableMixin):
         failed: list[FailedFile] = []
         cancelled = False
         total = len(files)
-
+        unavailable = check_later_sources(files, cancel_check)
         for idx, path in enumerate(files, start=1):
-            if cancel_check is not None and cancel_check():
+            # 多件的首次取消检查已在复核后续来源时执行。
+            if unavailable is None or (
+                (idx > 1 or total == 1) and cancel_check is not None and cancel_check()
+            ):
                 cancelled = True
                 self.logger.info("PDF 排序被取消,已处理 %d/%d 个文件", idx - 1, total)
                 break
             if progress_callback is not None:
                 progress_callback(idx, total, f"排序 {path.name}")
+            if issue := unavailable.get(str(path)):
+                failed.append(FailedFile(path.name, issue))
+                continue
             try:
                 expected = _expected_version(expected_versions, path)
                 approved = approved_plans.get(path) if approved_plans is not None else None
