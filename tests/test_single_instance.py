@@ -6,10 +6,12 @@
 重复 ``listen`` 也返回 True,"listen 失败 = 已有实例"在 Windows 不成立。
 """
 
-import threading
+import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -66,19 +68,35 @@ class TestGuardAcquire:
         activated: list[int] = []
         primary.activateRequested.connect(lambda: activated.append(1))
 
-        # 真实场景中 secondary 是另一个进程;同进程内必须并行跑:
-        # secondary 的 _notify_primary 会阻塞等待回执,而主实例要靠本线程
-        # 泵事件才能读到消息并回执,串行执行会互锁。
-        secondary = SingleInstanceGuard(name)
-        result: list[bool] = []
-        thread = threading.Thread(target=lambda: result.append(secondary.acquire()))
-        thread.start()
+        # 桌面重复启动来自另一个进程。同进程里阻塞等待回执会耽误主线程派发 Qt 事件。
+        secondary = """
+import logging
+import sys
+from PySide6.QtCore import QCoreApplication
+from file_toolbox.gui.single_instance import SingleInstanceGuard
+
+logging.basicConfig(level=logging.INFO)
+app = QCoreApplication([])
+guard = SingleInstanceGuard(sys.argv[1])
+print(guard.acquire())
+"""
         try:
-            assert _wait_until(app, lambda: activated == [1])
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                peer = pool.submit(
+                    subprocess.run,
+                    [sys.executable, "-X", "utf8", "-c", secondary, name],
+                    capture_output=True,
+                    encoding="utf-8",
+                    timeout=10,
+                )
+                activated_in_time = _wait_until(app, lambda: activated == [1])
+                result = peer.result()
+            assert result.returncode == 0, result.stderr
+            assert result.stdout.strip() == "False"
+            assert activated_in_time and activated == [1]
+            assert "已确认" in result.stderr, result.stderr
         finally:
-            thread.join(10)
             primary.release()
-        assert result == [False]
 
     def test_takeover_after_primary_released(self, app):
         """主实例退出(释放服务)后,新启动的进程应能接管为主实例。"""
@@ -123,8 +141,6 @@ def test_activate_window_unminimizes_and_shows(app):
 
 def test_run_gui_secondary_exits_without_window(monkeypatch, tmp_path):
     """secondary 路径:激活请求发出后直接返回,不构造窗口、不进事件循环。"""
-
-    import sys
 
     from file_toolbox.gui import main_window as mw_mod
 
