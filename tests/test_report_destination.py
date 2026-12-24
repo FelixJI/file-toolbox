@@ -183,3 +183,76 @@ def test_previous_relative_folder_must_be_chosen_again(delivery, tmp_path, monke
     assert settings.get(tool + "/last_output_dir") == str(target)
     assert len(page._history.get_records(tool)) == 1
     assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize("reason", ["legacy", "locked"])
+def test_uncertain_saved_location_requires_manual_destination(
+    delivery, tmp_path, monkeypatch, reason
+):
+    import sys
+
+    tool, page, run, source, messages = delivery
+    key = tool + "/last_output_dir"
+    saved = tmp_path / "财务"
+    saved.mkdir()
+    existing = saved / "旧件.txt"
+    existing.write_bytes(b"sent")
+    old = str(saved)
+    if reason == "legacy":
+        old += "." if os.name == "nt" else "\0"
+    settings.set(key, old)
+    failed = []
+    read = settings.get
+
+    def locked(name, default=None):
+        if name == key:
+            raise TimeoutError("等待偏好锁超时")
+        return read(name, default)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "excepthook", lambda _t, value, _tb: failed.append(value))
+        if reason == "locked":
+            patch.setattr(settings, "get", locked)
+        page.ui.btn_check_dir.click()
+        run.click()
+        wait_page(page)
+        assert not failed
+        assert len(messages) == 2 and all("浏览" in message for message in messages)
+        assert not page._history.get_records(tool)
+        assert list(source.parent.iterdir()) == [source]
+        assert read(key) == old
+        target = tmp_path / "本次交接"
+        target.mkdir()
+        monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a: str(target))
+        page.ui.btn_browse.click()
+        run.click()
+        wait_page(page)
+    assert len(list(target.iterdir())) == (2 if tool == "invoice" else 1)
+    assert not failed and read(key) == str(target)
+    assert list(saved.iterdir()) == [existing] and existing.read_bytes() == b"sent"
+
+
+def test_many_pdfs_can_be_sent_to_current_folder_named_like_a_pdf(
+    app, tmp_path, monkeypatch, make_text_pdf
+):
+    target = tmp_path / "归档.pdf"
+    target.mkdir()
+    monkeypatch.chdir(target)
+    sources = [make_text_pdf(f"{index}.pdf", ["Date: 12", "Date: 3"]) for index in range(2)]
+    original = [path.read_bytes() for path in sources]
+    page = PdfSortTab()
+    messages = []
+    for name in ("information", "warning", "critical"):
+        monkeypatch.setattr(QMessageBox, name, lambda _, title, message: messages.append(message))
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *a: (list(map(str, sources)), ""))
+    page.ui.btn_add_files.click()
+    wait_page(page)
+    page.ui.edit_pattern.setText(r"Date:\s*(\d+)")
+    page.ui.edit_outdir.setText(".")
+    page.ui.btn_sort.click()
+    wait_page(page)
+    assert sorted(p.name for p in target.glob("*.pdf")) == ["0_排序.pdf", "1_排序.pdf"], messages
+    assert [path.read_bytes() for path in sources] == original
+    record = page._history.get_records("pdf_sort")[0]
+    assert {Path(p) for p in record["data"]["outputs"]} == set(target.glob("*.pdf"))
+    assert settings.get("pdf_sort/last_output_dir") == str(target)
