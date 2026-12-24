@@ -17,10 +17,9 @@ def sanitize_sheet_name(name: str) -> str:
     清洗后为空(如源标题全为非法字符)时回退为 "Sheet"。
     """
     cleaned = "".join("_" if ch in SHEET_NAME_FORBIDDEN else ch for ch in name)
-    cleaned = cleaned.strip()
-    if not cleaned:
-        cleaned = "Sheet"
-    return cleaned[:SHEET_NAME_MAX_LEN]
+    # 截断也可能让原本合法的内嵌单引号变成末字符。
+    cleaned = cleaned.strip()[:SHEET_NAME_MAX_LEN].strip("' ")
+    return cleaned or "Sheet"
 
 
 def compose_sheet_base(stem: str, sheet: str, naming: str) -> str:

@@ -4,20 +4,25 @@
 避免 CLI 入口与 GUI 启动链为 `--help`/首屏付出 openpyxl 导入成本(与 invoice
 导出同策略)。复制内容:单元格值(或公式)、数字格式、字体/填充/边框/保护/对齐、
 合并单元格、列宽与行高;图表、图片、透视表与宏(xlsm 的 VBA)不复制。
+
+formulas 模式下,同一文件内的直接跨工作表引用改到合并后实际分配的工作表名
+(见 formulas.py);无法安全重定向的源文件在复制任何工作表之前就失败并撤回名称。
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from copy import copy, deepcopy
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.operation_errors import OperationResultError, preserve_history_result
 from file_toolbox.core.excel_merge.constants import (
+    MODE_FORMULAS,
     MODE_VALUES,
     SUPPORTED_SUFFIXES,
 )
@@ -37,6 +42,20 @@ if TYPE_CHECKING:
 
 ProgressCallback = Callable[[int, int, str], None]
 CancelCheck = Callable[[], bool]
+
+
+def _source_labels(files: list[Path]) -> dict[Path, str]:
+    """跨目录同名时展示输入路径，用户可据此只补做失败的那一份。"""
+    counts = Counter(path.name.casefold() for path in files)
+    return {path: str(path) if counts[path.name.casefold()] > 1 else path.name for path in files}
+
+
+class _SheetEntry(NamedTuple):
+    """源工作簿中一个工作表的去向;ws 为 None 表示不进入输出的隐藏工作表。"""
+
+    ws: Worksheet | None
+    title: str
+    target: str
 
 
 class ExcelMergeService(LoggableMixin):
@@ -74,30 +93,34 @@ class ExcelMergeService(LoggableMixin):
         plans: list[SheetPlan] = []
         failed: list[FailedSource] = []
         namer = SheetNamer()
+        labels = _source_labels(files)
         total = len(files)
         for idx, path in enumerate(files, start=1):
             if progress_callback is not None:
-                progress_callback(idx, total, f"读取 {path.name}")
+                progress_callback(idx, total, f"读取 {labels[path]}")
             next_namer = deepcopy(namer)
             source_plans: list[SheetPlan] = []
             stage = "无法读取"
             try:
-                with self._closing_workbook(self._load_workbook(path, MODE_VALUES)) as src:
+                with self._closing_workbook(self._load_workbook(path, options.mode)) as src:
                     stage = "无法枚举工作表"
-                    for ws in src.worksheets:
-                        if ws.sheet_state != "visible" and not options.include_hidden:
-                            source_plans.append(
-                                SheetPlan(path.name, ws.title, "", False, "隐藏工作表")
-                            )
-                            continue
-                        target = next_namer.assign(
-                            compose_sheet_base(path.stem, ws.title, options.naming)
+                    entries = self._plan_source(src, path, options, next_namer)
+                    stage = "无法重定向公式"
+                    rewrites = self._formula_rewrites(src, entries, options)
+                    source_plans = [
+                        SheetPlan(
+                            labels[path],
+                            entry.title,
+                            entry.target,
+                            entry.ws is not None,
+                            self._plan_note(entry, rewrites),
                         )
-                        source_plans.append(SheetPlan(path.name, ws.title, target, True))
+                        for entry in entries
+                    ]
             except MemoryError:
                 raise
             except Exception as error:
-                failed.append(FailedSource(path.name, f"{stage}: {error}"))
+                failed.append(FailedSource(labels[path], f"{stage}: {error}"))
                 self.logger.warning("源文件预览失败,跳过: %s (%s)", path, error)
                 continue
             plans.extend(source_plans)
@@ -157,6 +180,7 @@ class ExcelMergeService(LoggableMixin):
         merged: list[MergedSheet] = []
         failed: list[FailedSource] = []
         cancelled = False
+        labels = _source_labels(files)
         total = len(files)
 
         for idx, path in enumerate(files, start=1):
@@ -165,22 +189,25 @@ class ExcelMergeService(LoggableMixin):
                 self.logger.info("Excel 合并被取消,已处理 %d/%d 个文件", idx - 1, total)
                 break
             if progress_callback is not None:
-                progress_callback(idx, total, f"合并 {path.name}")
+                progress_callback(idx, total, f"合并 {labels[path]}")
             next_namer = deepcopy(namer)
             source_sheets: list[MergedSheet] = []
             previous_count = len(dest.worksheets)
             stage = "无法读取"
             try:
                 with self._closing_workbook(self._load_workbook(path, options.mode)) as src:
+                    stage = "无法枚举工作表"
+                    entries = self._plan_source(src, path, options, next_namer)
+                    # 先核对全部公式再复制:失败源不留下部分工作表,也不占用名称
+                    stage = "无法重定向公式"
+                    rewrites = self._formula_rewrites(src, entries, options)
                     stage = "无法复制工作表"
-                    for ws in src.worksheets:
-                        if ws.sheet_state != "visible" and not options.include_hidden:
+                    for entry in entries:
+                        if entry.ws is None:
                             continue
-                        target = next_namer.assign(
-                            compose_sheet_base(path.stem, ws.title, options.naming)
-                        )
-                        self._copy_worksheet(ws, dest, target)
-                        source_sheets.append(MergedSheet(path.name, ws.title, target))
+                        dst = self._copy_worksheet(entry.ws, dest, entry.target)
+                        self._apply_formula_rewrites(dst, rewrites.get(entry.title, {}))
+                        source_sheets.append(MergedSheet(labels[path], entry.title, entry.target))
             except MemoryError:
                 raise
             except Exception as error:
@@ -191,7 +218,7 @@ class ExcelMergeService(LoggableMixin):
                 except Exception as cleanup_error:
                     self.logger.exception("撤回失败源工作表失败,终止合并: %s", path)
                     raise error from cleanup_error
-                failed.append(FailedSource(path.name, f"{stage}: {error}"))
+                failed.append(FailedSource(labels[path], f"{stage}: {error}"))
                 continue
             merged.extend(source_sheets)
             namer = next_namer
@@ -222,6 +249,78 @@ class ExcelMergeService(LoggableMixin):
         return MergeResult(output=output_path, sheets=merged, failed=failed)
 
     # ==================== 内部实现 ====================
+
+    def _plan_source(
+        self, src: Workbook, path: Path, options: MergeOptions, namer: SheetNamer
+    ) -> list[_SheetEntry]:
+        """按输出顺序登记源工作簿中每个工作表的去向并分配输出名;隐藏表默认排除。"""
+        entries: list[_SheetEntry] = []
+        for ws in src.worksheets:
+            if ws.sheet_state != "visible" and not options.include_hidden:
+                entries.append(_SheetEntry(None, ws.title, ""))
+                continue
+            target = namer.assign(compose_sheet_base(path.stem, ws.title, options.naming))
+            entries.append(_SheetEntry(ws, ws.title, target))
+        return entries
+
+    @staticmethod
+    def _plan_note(
+        entry: _SheetEntry, rewrites: Mapping[str, Mapping[tuple[int, int], object]]
+    ) -> str:
+        """计划行的备注:被排除的隐藏表说明原因;有跨表公式要改写时说明数量。"""
+        if entry.ws is None:
+            return "隐藏工作表"
+        changes = rewrites.get(entry.title)
+        return f"重定向 {len(changes)} 处跨表公式" if changes else ""
+
+    def _formula_rewrites(
+        self, src: Workbook, entries: list[_SheetEntry], options: MergeOptions
+    ) -> dict[str, dict[tuple[int, int], object]]:
+        """formulas 模式:核对每个保留工作表的公式,返回 工作表 -> (坐标 -> 新值)。
+
+        只读源工作表;values 模式不扫描。无法安全重定向的引用抛 FormulaRedirectError。
+        """
+        if options.mode != MODE_FORMULAS:
+            return {}
+        from file_toolbox.core.excel_merge.formulas import FormulaRedirector
+
+        redirector = FormulaRedirector(
+            {entry.title: entry.target for entry in entries if entry.ws is not None},
+            [entry.title for entry in entries if entry.ws is None],
+            tables=[
+                name
+                for ws in src.worksheets
+                for table in ws.tables.values()
+                for name in (table.name, table.displayName)
+                if name
+            ],
+        )
+        rewrites: dict[str, dict[tuple[int, int], object]] = {}
+        workbook_names = frozenset(name.casefold() for name in src.defined_names)
+        for entry in entries:
+            if entry.ws is None:
+                continue
+            names = workbook_names.union(name.casefold() for name in entry.ws.defined_names)
+            changes: dict[tuple[int, int], object] = {}
+            for cell in entry.ws._cells.values():
+                if cell.data_type != "f":
+                    continue
+                new_value = redirector.redirect_value(
+                    cell.value, f"{entry.title}!{cell.coordinate}", names
+                )
+                if new_value != cell.value:
+                    changes[(cell.row, cell.column)] = new_value
+            if changes:
+                rewrites[entry.title] = changes
+        return rewrites
+
+    @staticmethod
+    def _apply_formula_rewrites(dst: Worksheet, changes: Mapping[tuple[int, int], object]) -> None:
+        """把核对后的公式写回输出工作表(源工作表不动),并沿用公式类型。"""
+        for (row, column), value in changes.items():
+            cell = dst.cell(row=row, column=column)
+            cell.value = value
+            cell.data_type = "f"
 
     @contextmanager
     def _closing_workbook(self, workbook: Workbook) -> Iterator[Workbook]:

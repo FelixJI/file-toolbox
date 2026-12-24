@@ -69,6 +69,14 @@ def test_combo_labels_and_mapping_aligned(tab):
     assert [tab.ui.cmb_mode.itemText(i) for i in range(tab.ui.cmb_mode.count())] == MODE_LABELS
 
 
+def test_mode_label_and_tooltip_match_formula_redirect_behavior(tab):
+    """公式模式文案不再说"原文":说明跨表引用随表名重定向,tooltip 给出会失败的情形。"""
+    assert MODE_LABELS[1] == "公式(跨表引用随表名重定向)"
+    tooltip = tab.ui.cmb_mode.toolTip()
+    assert "同一文件内的直接跨工作表引用改到合并后的工作表名" in tooltip
+    assert "INDIRECT" in tooltip and "注明位置" in tooltip
+
+
 # ==================== controller(无 Qt) ====================
 
 
@@ -306,6 +314,37 @@ def test_merge_flow_success(tab, app, monkeypatch, make_xlsx, tmp_path):
     from file_toolbox.common import settings
 
     assert settings.get("excel_merge/last_output_dir") == str(tmp_path / "out")
+
+
+def test_merge_flow_formulas_mode_redirects_and_reports_failure(
+    tab, app, monkeypatch, make_xlsx, tmp_path
+):
+    """公式模式真实流程:好文件的跨表引用改到新表名,坏文件在表格里给出位置与原因。"""
+    monkeypatch.chdir(tmp_path)
+    good = make_xlsx("good.xlsx", {"汇总": [["=明细!A1"]], "明细": [[1]]})
+    bad = make_xlsx("bad.xlsx", {"汇总": [["=隐藏!A1"]]}, extra_sheets={"隐藏": "hidden"})
+    monkeypatch.setattr(QMessageBox, "information", lambda *_a, **_k: None)
+    tab._add_paths([bad, good])
+    wait_page(tab)
+    tab.ui.cmb_mode.setCurrentIndex(1)
+    tab.ui.edit_outdir.setText(str(tmp_path / "out"))
+
+    tab._merge()
+    _wait_worker_done(tab, app)
+
+    from openpyxl import load_workbook
+
+    wb = load_workbook(tmp_path / "out" / "合并结果.xlsx")
+    try:
+        assert wb.sheetnames == ["good-汇总", "good-明细"]
+        assert wb["good-汇总"]["A1"].value == "='good-明细'!A1"
+    finally:
+        wb.close()
+    assert tab.ui.table.model().rowCount() == 3
+    assert cell(tab.ui.table, 2, 0) == "bad.xlsx"
+    status = cell(tab.ui.table, 2, 3)
+    assert "无法重定向公式" in status and "汇总!A1" in status and "--include-hidden" in status
+    assert "已合并 2 个工作表,1 个文件失败" in tab.ui.lbl_status.text()
 
 
 def test_merge_flow_all_failed_warns(tab, app, monkeypatch, tmp_path):

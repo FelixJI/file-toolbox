@@ -8,7 +8,7 @@ SUPPORTED_NAMING = (NAMING_PREFIX, NAMING_KEEP)
 
 # 内容模式
 MODE_VALUES = "values"  # 取公式的缓存计算结果(默认;从未被 Excel 计算过的公式为空)
-MODE_FORMULAS = "formulas"  # 保留公式文本(引用的工作表改名后公式可能失效)
+MODE_FORMULAS = "formulas"  # 保留公式文本;同一文件内的直接跨表引用改到合并后的工作表名
 
 SUPPORTED_MODES = (MODE_VALUES, MODE_FORMULAS)
 

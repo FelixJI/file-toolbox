@@ -30,7 +30,7 @@ HEADERS = ["文件", "工作表", "合并后名称", "状态"]
 
 # 选项下拉框文案(索引 -> 常量值的映射见 controllers/excel_merge_controller.py)
 NAMING_LABELS = ["文件名-工作表名", "保留原名(冲突自动加序号)"]
-MODE_LABELS = ["值(公式取计算结果)", "公式原文"]
+MODE_LABELS = ["值(公式取计算结果)", "公式(跨表引用随表名重定向)"]
 
 
 class Ui_ExcelMergeDialog:
@@ -84,6 +84,11 @@ class Ui_ExcelMergeDialog:
         self.cmb_mode.setObjectName("cmb_mode")
         self.cmb_mode.addItems(MODE_LABELS)
         self.cmb_mode.setCurrentIndex(0)
+        self.cmb_mode.setToolTip(
+            "选「值」会取上次保存的计算结果，未缓存的公式将留空。\n"
+            "选「公式」会把同一文件内的直接跨工作表引用改到合并后的工作表名。\n"
+            "含未选的隐藏表引用、失效引用或无法确认去向的 INDIRECT 等公式时，跳过该文件并注明位置。"
+        )
         opt_row.addWidget(self.cmb_mode)
 
         self.chk_hidden = QCheckBox("包含隐藏工作表", ExcelMergeDialog)
