@@ -260,9 +260,9 @@ def test_failed_preview_keeps_older_version_when_first_row_rejoins_late(tmp_path
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("confirmed", [True, False])
+@pytest.mark.parametrize("when", ["confirmed", "lookup", "selected"])
 def test_independent_archives_keep_their_selection_after_outer_directory_changes(
-    tmp_path, monkeypatch, reverse, confirmed
+    tmp_path, monkeypatch, reverse, when
 ):
     monkeypatch.chdir(tmp_path)
     a, b = Path("四月"), Path("五月")
@@ -285,11 +285,25 @@ def test_independent_archives_keep_their_selection_after_outer_directory_changes
         entry.rename("原入口")
         next_month.rename(entry)
 
-    if confirmed:
+    if when == "confirmed":
         preview = service.preview_replace(files, _RULES)
         assert [str(p) for p in preview] == list(map(str, files))
         versions = PathMap((p, row["source_stat"]) for p, row in preview.items())
         switch()
+    elif when == "selected":
+        stat = Path.stat
+        seen = 0
+
+        def arrive(path, *args, **kwargs):
+            nonlocal seen
+            info = stat(path, *args, **kwargs)
+            if path.name == report.name:
+                seen += 1
+                if seen == 2:
+                    switch()
+            return info
+
+        monkeypatch.setattr(Path, "stat", arrive)
     else:
         resolve = file_utils.resolved_input
 
@@ -301,6 +315,7 @@ def test_independent_archives_keep_their_selection_after_outer_directory_changes
         monkeypatch.setattr(file_utils, "resolved_input", redirect)
 
     result = service.execute_replace(files, _RULES, preview_stats=versions)
+    assert not next_month.exists()
     assert result[:2] == (1, 2)
     assert len(result[2]) == 1 and str(selected) in result[2][0] and "变化" in result[2][0]
     assert history.add_record.call_args.args[1]["files"] == list(map(str, files))
@@ -369,3 +384,213 @@ def test_two_fixed_entries_never_accept_replacement_between_selections(
     assert len(result[2]) == 1 and str(files[0]) in result[2][0] and "变化" in result[2][0]
     assert history.add_record.call_args.args[1]["files"] == [str(files[0])]
     assert steps == [(1, 1)] and not list(service._backup_dir.iterdir())
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 目录改大小写")
+@pytest.mark.parametrize("recreate", [True, False])
+def test_fixed_entry_rejects_replacement_across_folder_case_change(tmp_path, monkeypatch, recreate):
+    monkeypatch.chdir(tmp_path)
+    source = Path("Reports/月报.txt")
+    source.parent.mkdir()
+    source.write_bytes(b"old A")
+    alias = Path("入口") / source.name
+    _directory_link(alias.parent, source.parent.absolute())
+    stat = Path.stat
+    moved = False
+
+    def arrive(path, *args, **kwargs):
+        nonlocal moved
+        info = stat(path, *args, **kwargs)
+        if path.name == source.name and not moved:
+            moved = True
+            source.rename("原件.txt")
+            if recreate:
+                source.parent.rename("已存档")
+                Path("REPORTS").mkdir()
+            else:
+                source.parent.rename("REPORTS")
+            source.write_bytes(b"old C")
+        return info
+
+    history = Mock()
+    service = ContentReplaceService(history)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", arrive)
+        result = service.execute_replace([alias, source], _RULES)
+    assert moved and source.parent.resolve().name == "REPORTS"
+    assert source.read_bytes() == b"old C" and Path("原件.txt").read_bytes() == b"old A"
+    assert result[:2] == (0, 0)
+    assert len(result[2]) == 1 and str(alias) in result[2][0] and "变化" in result[2][0]
+    assert history.add_record.call_args.args[1]["files"] == [str(alias)]
+    assert not list(service._backup_dir.iterdir())
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_replacement_through_file_link_protects_only_its_original(tmp_path, monkeypatch, fixed):
+    import stat
+
+    monkeypatch.chdir(tmp_path)
+    source, other, alias = (tmp_path / f"{name}.txt" for name in ("甲", "乙", "入口"))
+    source.write_bytes(b"old A")
+    other.write_bytes(b"old B old")
+    alias.write_bytes(b"link")
+    target = source
+    moved = False
+    inspect, resolve = Path.stat, Path.resolve
+
+    # 无需 Windows 创建文件链接权限，只模拟入口的 lstat、stat 与解析，真实读回其余文件。
+    def linked(path, *args, **kwargs):
+        nonlocal moved, target
+        if path == alias:
+            if not kwargs.get("follow_symlinks", True):
+                return os.stat_result((stat.S_IFLNK | 0o777, *inspect(alias)[1:]))
+            path = target
+        info = inspect(path, *args, **kwargs)
+        if path == source and not moved:
+            moved = True
+            if fixed:
+                source.rename("原件.txt")
+                source.write_bytes(b"old C")
+            else:
+                target = other
+        return info
+
+    history = Mock()
+    service = ContentReplaceService(history)
+    files = [alias, source if fixed else other]
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", linked)
+        patch.setattr(
+            Path, "resolve", lambda p, *a, **kw: target if p == alias else resolve(p, *a, **kw)
+        )
+        result = service.execute_replace(files, _RULES)
+    assert moved and alias.read_bytes() == b"link"
+    assert result[:2] == ((0, 0) if fixed else (1, 2))
+    assert len(result[2]) == 1 and str(alias) in result[2][0] and "变化" in result[2][0]
+    if fixed:
+        assert Path("原件.txt").read_bytes() == b"old A"
+    assert source.read_bytes() == (b"old C" if fixed else b"old A")
+    assert other.read_bytes() == (b"old B old" if fixed else b"old-new B old-new")
+    assert history.add_record.call_args.args[1]["files"] == list(
+        map(str, files[:1] if fixed else files)
+    )
+    assert [p.read_bytes() for p in service._backup_dir.iterdir()] == (
+        [] if fixed else [b"old B old"]
+    )
+
+
+@pytest.mark.parametrize("independent", [False, True])
+def test_second_parent_spelling_after_switch_does_not_grant_a_new_choice(
+    tmp_path, monkeypatch, independent
+):
+    monkeypatch.chdir(tmp_path)
+    left, right = Path("四月/档案.txt"), Path("五月/档案.txt")
+    for source in (left, right):
+        source.parent.mkdir()
+    left.write_bytes(b"old A")
+    right.write_bytes(b"old B old")
+    archive = Path("归档")
+    archive.mkdir()
+    outer = Path("交接")
+    _directory_link(outer, archive.absolute())
+    folder, next_month = archive / "本月", Path("下月")
+    _directory_link(folder, left.parent.absolute())
+    _directory_link(next_month, right.parent.absolute())
+    first = folder / left.name
+    files = [first, outer / folder.name / left.name]
+    if independent:
+        files.append(right)
+    resolve = Path.resolve
+
+    def switch(path, *args, **kwargs):
+        actual = resolve(path, *args, **kwargs)
+        if path == folder and next_month.exists():
+            folder.rename("旧入口")
+            next_month.rename(folder)
+        return actual
+
+    history = Mock()
+    service = ContentReplaceService(history)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "resolve", switch)
+        result = service.execute_replace(files, _RULES)
+    assert not next_month.exists()
+    assert left.read_bytes() == b"old A"
+    assert right.read_bytes() == (b"old-new B old-new" if independent else b"old B old")
+    assert result[:2] == ((1, 2) if independent else (0, 0))
+    assert len(result[2]) == 1 and str(first) in result[2][0] and "变化" in result[2][0]
+    kept = [first, right] if independent else [first]
+    assert history.add_record.call_args.args[1]["files"] == list(map(str, kept))
+    assert [p.read_bytes() for p in service._backup_dir.iterdir()] == (
+        [b"old B old"] if independent else []
+    )
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize(
+    "mode", ["replaced", "redirected", "confirmed", "independent", "late", "late_confirmed"]
+)
+def test_unavailable_entry_cannot_override_confirmed_change(tmp_path, monkeypatch, reverse, mode):
+    monkeypatch.chdir(tmp_path)
+    a, b = Path("四月/日报.txt"), Path("五月/日报.txt")
+    for path in (a, b):
+        path.parent.mkdir()
+    a.write_bytes(b"old A")
+    b.write_bytes(b"old B old")
+    selected, offline = Path("本月") / a.name, Path("补件") / a.name
+    _directory_link(selected.parent, a.parent.absolute())
+    files = [offline, selected] if reverse else [selected, offline]
+    if mode in {"confirmed", "late_confirmed"}:
+        files.append(b)
+    history = Mock()
+    service = ContentReplaceService(history)
+    preview = service.preview_replace(files, _RULES)
+    assert list(preview) == files
+    assert preview[selected]["match_count"] == 1
+    assert preview[offline]["failed"] and "source_stat" not in preview[offline]
+    if mode in {"confirmed", "late_confirmed"}:
+        assert preview[b]["match_count"] == 2
+    versions = PathMap((p, row.get("source_stat")) for p, row in preview.items())
+
+    if mode in {"replaced", "independent"}:
+        a.rename("原件.txt")
+        a.write_bytes(b"old C")
+    else:
+
+        def switch():
+            selected.parent.rename("先前")
+            _directory_link(selected.parent, b.parent.absolute())
+
+        if mode.startswith("late"):
+            resolve = file_utils.resolved_input
+
+            def redirect(path):
+                key = resolve(path)
+                if path == selected and not Path("先前").exists():
+                    switch()
+                return key
+
+            monkeypatch.setattr(file_utils, "resolved_input", redirect)
+        else:
+            switch()
+    folder = a.parent if mode == "replaced" else b.parent
+    _directory_link(offline.parent, folder.absolute())
+    steps = []
+    result = service.execute_replace(
+        files, _RULES, preview_stats=versions, progress_callback=lambda *n: steps.append(n)
+    )
+    allowed = mode in {"confirmed", "late_confirmed", "independent"}
+    kept = files[:2] if allowed else files[:1]
+    assert result[:2] == ((1, 2) if allowed else (0, 0))
+    assert len(result[2]) == 1 and "变化" in result[2][0]
+    assert str(selected if allowed else kept[0]) in result[2][0]
+    if mode in {"replaced", "independent"}:
+        assert a.read_bytes() == b"old C" and Path("原件.txt").read_bytes() == b"old A"
+    else:
+        assert a.read_bytes() == b"old A"
+    assert b.read_bytes() == (b"old-new B old-new" if allowed else b"old B old")
+    assert history.add_record.call_args.args[1]["files"] == list(map(str, kept))
+    assert steps == [(n + 1, len(kept)) for n in range(len(kept))]
+    assert [p.read_bytes() for p in service._backup_dir.iterdir()] == (
+        [b"old B old"] if allowed else []
+    )

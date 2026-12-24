@@ -24,38 +24,46 @@ class _Source:
     bound_at: int = 0
     directory: stat_result | None = None
     origin: str | None = None
+    target: Path | None = None
     key: str | None = None
-    changed: bool = False
+    replacement: stat_result | None = None
     error: str = ""
+
+    @property
+    def changed(self) -> bool:
+        return self.replacement is not None
 
     def same_origin(self, other: "_Source", cancelled: Callable[[], bool]) -> bool:
         """仅在当前目标相同的行之间核对原目录项，末端的两个独立链接不能混淆。"""
-        if self.origin and other.origin:
+        if self.bound_at != 1 or other.bound_at != 1:
+            return False
+        first = Path(self.origin) / self.path.name if self.origin else self.path
+        second = Path(other.origin) / other.path.name if other.origin else other.path
+        if str(first.absolute()) == str(second.absolute()):
+            return True
+        if self.target or other.target:
+            first, second = self.target or first, other.target or second
+            if str(first.absolute()) == str(second.absolute()):
+                return True
+        elif self.origin and other.origin:
             if self.origin != other.origin:
                 return False
-        elif self.bound_at == other.bound_at == 1:
+        elif str(self.path.parent.absolute()) != str(other.path.parent.absolute()):
             # 父目录暂时不能解析不代表有两个来源。用解析文件前登记的目录复核。
-            if str(self.path.parent) != str(other.path.parent):
-                if self.directory is None or other.directory is None:
-                    raise OSError("无法核对原目录")
-                if not samestat(self.directory, other.directory):
-                    return False
-        else:
-            return False
-        if self.path.name == other.path.name:
-            return True
+            if self.directory is None or other.directory is None:
+                raise OSError("无法核对原目录")
+            if not samestat(self.directory, other.directory):
+                return False
+            if self.path.name == other.path.name:
+                return True
         # 同目录内的大小写别名和短文件名也可通向同一条目。不要跟随末端链接。
         if cancelled():
             raise InterruptedError("已取消核对入口")
-        first = (Path(self.origin) / self.path.name if self.origin else self.path).stat(
-            follow_symlinks=False
-        )
+        left = first.stat(follow_symlinks=False)
         if cancelled():
             raise InterruptedError("已取消核对入口")
-        second = (Path(other.origin) / other.path.name if other.origin else other.path).stat(
-            follow_symlinks=False
-        )
-        return first.st_nlink == 1 and samestat(first, second)
+        right = second.stat(follow_symlinks=False)
+        return left.st_nlink == 1 and samestat(left, right)
 
     def separately_selected(self, other: "_Source") -> bool:
         # 确认过的不同原件，或改指前已分属两个目录的独立选择，不能因末段联接重合而消失。
@@ -88,6 +96,12 @@ class _Source:
         return self.error
 
 
+def _is_link(info: stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def _nearest_link(path: Path, cancelled: Callable[[], bool]) -> stat_result | None:
     """只在入口改指时核对实际经过的链接。外层目录也可能有另一种拼写。"""
     absolute = path.absolute()
@@ -97,9 +111,7 @@ def _nearest_link(path: Path, cancelled: Callable[[], bool]) -> stat_result | No
         if cancelled():
             raise InterruptedError("已取消核对入口")
         info = part.stat(follow_symlinks=False)
-        if stat.S_ISLNK(info.st_mode) or (
-            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-        ):
+        if _is_link(info):
             return info
     return None
 
@@ -112,9 +124,13 @@ def _originals(sources: list[_Source], cancelled: Callable[[], bool]) -> dict[_S
 
     # 只对有改指的批次找同一原件。已核实的稳定路径优先，多硬链接仍按目录项分开。
     peers: dict[tuple[int, int], _Source] = {}
+    earliest: dict[str, int] = {}
     for row in sources:
+        if not row.key or row.changed:
+            continue
+        earliest[row.key] = min(earliest.get(row.key, row.bound_at), row.bound_at)
         info = row.selected
-        if info and row.key and not row.changed and info.st_nlink == 1 and info.st_ino:
+        if info and info.st_nlink == 1 and info.st_ino:
             peers.setdefault((info.st_dev, info.st_ino), row)
 
     owners: dict[_Source, _Source] = {}
@@ -125,12 +141,19 @@ def _originals(sources: list[_Source], cancelled: Callable[[], bool]) -> dict[_S
         if info and info.st_nlink == 1 and info.st_ino:
             owner = peers.setdefault((info.st_dev, info.st_ino), row)
         owners[row] = owner
-        if row.key:
+        key = row.key
+        # 入口可能恰好在解析结束和再次读取之间改指。按实际读到的新件查找本批其他入口。
+        new = row.replacement
+        if new and new.st_nlink == 1 and new.st_ino:
+            peer = peers.get((new.st_dev, new.st_ino))
+            if peer and not peer.changed:
+                key = peer.key
+        if key:
             try:
                 link = _nearest_link(row.path, cancelled)
             except OSError:
                 link = None
-            redirected.setdefault(row.key, []).append((link, row))
+            redirected.setdefault(key, []).append((link, row))
 
     # 例如 R/J/x、D/J/x 都经过同一 J（D 指向 R）。登记第二项时 J 已改指，
     # 不能用第二个拼写把新件选进来。直接选中的新件没有走 J，应独立保留。
@@ -140,8 +163,11 @@ def _originals(sources: list[_Source], cancelled: Callable[[], bool]) -> dict[_S
         try:
             via = _nearest_link(row.path, cancelled)
             for link, prior in redirected[row.key]:
+                # 后来才恢复的重复入口不能替换已确认的原件。若新目标在同轮已有独立
+                # 选定的版本，则保留该选择，仍按清单中的首次位置处理。
                 if (
-                    link is not None
+                    earliest[row.key] <= prior.bound_at
+                    and link is not None
                     and not row.same_origin(prior, cancelled)
                     and (via is None or not samestat(link, via) or row.separately_selected(prior))
                 ):
@@ -172,9 +198,35 @@ class SourceSelection:
         return bool(self._cancel_check and self._cancel_check())
 
     def _capture(self, files: list[Path]) -> list[_Source]:
-        # 先按接收顺序登记，不能因为更早的缺件待复核就推迟本件的版本确认。
-        across = len({str(path.parent.absolute()) for path in files}) > 1
+        # 先固定整批父目录。登记第一件后目录改指，不能让它的另一种拼写选中后来件。
+        # 跨目录才需此步；同目录的相对与绝对路径仍按接收顺序立即登记版本。
         parents = PathMap[str | None]()
+        if len({str(path.parent.absolute()) for path in files}) > 1:
+            spellings = ResolvedSpellings(self._cancel_check)
+            for path in files:
+                folder = path.parent
+                if folder in parents or self._groups.get(path):
+                    continue
+                if self._cancelled():
+                    return []
+                try:
+                    name = path_spelling(str(folder.resolve(strict=True)))
+                    parents[folder] = spellings.key(name)
+                except OSError:
+                    parents[folder] = None
+
+        # 先完成所有目录解析，再比较目录，最后读取文件版本。过早比较会拆开同一个改指
+        # 入口的两个拼写，过晚比较又会吞掉改指前独立选中的文件。
+        directories = PathMap[stat_result]()
+        if len(parents) > 1:
+            for folder in parents:
+                if self._cancelled():
+                    return []
+                try:
+                    directories[folder] = folder.stat()
+                except OSError:
+                    continue
+
         for path in files:
             if path in self._rows:
                 continue
@@ -183,39 +235,33 @@ class SourceSelection:
                 continue
             if self._cancelled():
                 return []
-            # 跨目录提交时先记下实际父目录，从第一次选定的位置取得原件版本。
-            # 两个入口先后看到不同文件，不能在换件后才推断它们是否本就通往同一目录。
-            if across and path.parent not in parents:
-                try:
-                    parents[path.parent] = path_spelling(str(path.parent.resolve(strict=True)))
-                except OSError:
-                    parents[path.parent] = None
-                if self._cancelled():
-                    return []
             origin = parents.get(path.parent)
             source = Path(origin) / path.name if origin else path
+            target = None
+            info = None
             try:
-                info = source.stat()
+                entry = source.stat(follow_symlinks=False)
+                if _is_link(entry):
+                    # 首次跟随文件链接时同时登记目标。不让固定链接和原路径分别选中两版。
+                    if self._cancelled():
+                        return []
+                    target = source.resolve(strict=True)
+                    if self._cancelled():
+                        return []
+                    info = target.stat()
+                else:
+                    info = entry
             except OSError:
-                info = None
-            self._rows[path] = _Source(path, info, bound_at=1, origin=origin)
-        sources = list(self._rows.values())
-        # 直接执行没有预览记录。解析可能跨越目录切换，先按每个实际输入目录保留一次观察。
-        folders = PathMap[list[_Source]]()
-        for row in sources:
-            if row.bound_at == 1 and row.selected:
-                folders.setdefault(row.path.parent, []).append(row)
-        if len(folders) > 1:
-            for folder, rows in folders.items():
-                if self._cancelled():
-                    return []
-                try:
-                    directory = folder.stat()
-                except OSError:
-                    continue
-                for row in rows:
-                    row.directory = directory
-        return sources
+                pass  # 暂时离线，留给后面的恢复检查。
+            self._rows[path] = _Source(
+                path,
+                info,
+                bound_at=1,
+                origin=origin,
+                target=target,
+                directory=directories.get(path.parent),
+            )
+        return list(self._rows.values())
 
     def _resolve(self, row: _Source, phase: int, late_lookup: Callable[[Path], str] | None) -> None:
         try:
@@ -239,7 +285,7 @@ class SourceSelection:
                 row.selected = current
                 row.bound_at = phase
             elif not samestat(row.selected, current):
-                row.changed = True
+                row.replacement = current
                 row.error = "选定后文件已变化，请重新预览"
         except OSError as exc:
             row.error = f"无法核对源文件: {exc}"
