@@ -2,6 +2,7 @@
 
 import sys
 from contextlib import closing
+from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
@@ -154,3 +155,38 @@ def test_independent_directories_do_not_share_progress_even_with_similar_spellin
         )
         assert str(actual) == expected
     assert [p.read_bytes() for p in paths] == [b"\x00", b"\x01"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 盘符的普通路径与扩展路径")
+def test_preview_reserves_the_same_output_for_extended_parent(tmp_path):
+    plain = tmp_path / "日报.xlsx"
+    extended = Path("\\\\?\\" + str(plain))
+    for first, second in ((plain, extended), (extended, plain)):
+        preview = output_file.OutputPreview()
+        assert preview.reserve(first) == first
+        assert preview.reserve(second) == second.with_name("日报_1.xlsx")
+        assigned = output_file.OutputPreview({first})
+        assert assigned.reserve(second) == second.with_name("日报_1.xlsx")
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 盘符的普通路径与扩展路径")
+def test_pdf_extended_input_keeps_both_pages_and_reports_first_source(
+    tmp_path, make_text_pdf, monkeypatch
+):
+    from typer.testing import CliRunner
+
+    from file_toolbox.cli.main import app
+
+    monkeypatch.chdir(tmp_path)
+    source = make_text_pdf("原件.pdf", ["retained"])
+    args = ["pdf", str(source), "\\\\?\\" + str(source)]
+    preview = CliRunner().invoke(app, args)
+    assert preview.exit_code == 0, preview.output
+    assert "第 2 项与第 1 项重复" in preview.output
+    assert "原件_1.pdf" in preview.output and "原件_2.pdf" in preview.output
+    assert not (tmp_path / "原件_1.pdf").exists()
+    done = CliRunner().invoke(app, [*args, "--yes"])
+    assert done.exit_code == 0, done.output
+    for name in ("原件.pdf", "原件_1.pdf", "原件_2.pdf"):
+        assert "retained" in PdfReader(tmp_path / name).pages[0].extract_text()

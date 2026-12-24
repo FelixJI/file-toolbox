@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import IO
 
+from file_toolbox.common.file_utils import path_spelling
 from file_toolbox.core.rename_execution import rename_no_replace
 
 
@@ -46,13 +47,13 @@ class OutputPreview:
     @staticmethod
     def _key(path: Path) -> tuple[str, str]:
         # 父目录按实际解析的拼写区分。尚未创建的文件名按当前平台预估冲突。
-        return str(path.parent), os.path.normcase(path.name)
+        return path_spelling(str(path.parent.resolve())), os.path.normcase(path.name)
 
     def reserve(self, output: Path, *, numbered_suffix: str | None = None) -> Path:
         def available(candidate: Path) -> bool:
             if os.path.lexists(candidate):
                 return False
-            path = self._key(candidate.resolve())
+            path = self._key(candidate)
             if path in self._reserved:
                 return False
             self._reserved.add(path)
