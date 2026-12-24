@@ -238,3 +238,32 @@ def test_stop_does_not_wait_for_busy_watcher(app, tmp_path, monkeypatch):
         worker.join(timeout=1)
     assert not worker.is_alive()
     assert checks == [True]
+
+
+def test_stop_during_stall_check_does_not_start_late_dump(app, tmp_path, monkeypatch):
+    from file_toolbox.gui import freeze_watchdog
+
+    sampling, resume = threading.Event(), threading.Event()
+    wd = FreezeWatchdog(tmp_path / "watch.log", threshold_s=10.0)
+    dumps = []
+
+    def delayed_clock():
+        # 模拟等待已超时，监视线程采样期间会话结束，恢复时已经跨过冻结阈值。
+        sampling.set()
+        resume.wait(3)
+        return wd.monitor._last_beat + 11.0
+
+    monkeypatch.setattr(freeze_watchdog, "CHECK_INTERVAL_S", 0.005)
+    monkeypatch.setattr(wd.monitor, "_clock", delayed_clock)
+    monkeypatch.setattr(wd.monitor, "_dump", dumps.append)
+    initial = _watchers()
+    wd.start(app)
+    (worker,) = _watchers() - initial
+    try:
+        assert sampling.wait(1)
+        wd.stop()
+    finally:
+        resume.set()
+        worker.join(timeout=1)
+    assert not worker.is_alive()
+    assert dumps == []

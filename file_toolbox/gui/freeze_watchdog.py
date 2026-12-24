@@ -40,6 +40,7 @@ class _StallMonitor:
         self._threshold_s = threshold_s
         self._clock = clock
         self._dumper = dumper
+        self.stopped = threading.Event()
         self._lock = threading.Lock()
         self._last_beat = clock()
         # 非 None 表示处于已转储的冻结周期中,值为其起始(最后一次心跳)时刻。
@@ -56,12 +57,18 @@ class _StallMonitor:
                 self._stall_started = None
             self._last_beat = now
 
+    def watch(self) -> None:
+        while not self.stopped.wait(CHECK_INTERVAL_S):
+            self.check()
+
     def check(self) -> None:
         """监视线程周期检查;停滞超阈值时每个冻结周期转储一次。"""
         with self._lock:
             if self._stall_started is not None:
                 return
-            if self._clock() - self._last_beat <= self._threshold_s:
+            # 超时唤醒和采样之间可能已退出。采样后才决定是否开始本轮转储。
+            elapsed = self._clock() - self._last_beat
+            if elapsed <= self._threshold_s or self.stopped.is_set():
                 return
             self._stall_started = self._last_beat
             threshold = self._threshold_s
@@ -104,7 +111,6 @@ class FreezeWatchdog:
         self._heartbeat_interval_s = heartbeat_interval_s
 
         self._timer: QTimer | None = None
-        self._stopped = threading.Event()
 
     def start(self, parent: QObject) -> None:
         """在 GUI 线程为本次会话启动心跳；parent 通常为 QApplication。"""
@@ -113,26 +119,20 @@ class FreezeWatchdog:
         self._timer = timer = QTimer(parent)
         timer.setInterval(int(self._heartbeat_interval_s * 1000))
         timer.timeout.connect(self.monitor.beat)
-        timer.destroyed.connect(self._stopped.set)
+        timer.destroyed.connect(self.monitor.stopped.set)
         timer.start()
         threading.Thread(
-            target=_watch_loop,
-            args=(self.monitor, self._stopped),
+            target=self.monitor.watch,
             name="freeze-watchdog",
             daemon=True,
         ).start()
 
     def stop(self) -> None:
         """在 GUI 线程结束本次会话。已开始的转储可自行完成，关闭不等待日志 I/O。"""
-        if self._timer is None or self._stopped.is_set():
+        if self._timer is None or self.monitor.stopped.is_set():
             return
-        self._stopped.set()
+        self.monitor.stopped.set()
         self._timer.stop()
         self._timer.deleteLater()
         # 单实例早退可能根本没进入事件循环。只投递自己的删除，不启动其他排队任务。
         QCoreApplication.sendPostedEvents(self._timer, QEvent.Type.DeferredDelete)
-
-
-def _watch_loop(monitor: _StallMonitor, stopped: threading.Event) -> None:
-    while not stopped.wait(CHECK_INTERVAL_S):
-        monitor.check()
