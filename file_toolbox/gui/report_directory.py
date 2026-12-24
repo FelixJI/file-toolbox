@@ -1,6 +1,7 @@
 """发票、工作簿合并和 PDF 排序共用的目录选择顺序。"""
 
 import os
+import stat
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -49,6 +50,28 @@ def show_directory_hint(edit: QLineEdit, button: QPushButton) -> None:
     update(edit.text())
 
 
+def _last_directory(key: str) -> Path | None:
+    """上次路径明确失效才回退。卷、偏好或目录暂不可访问时，不能静默改变交付位置。"""
+    saved = settings.get(key)
+    if not isinstance(saved, str) or not saved:
+        return None
+    if _problem(saved):
+        raise ValueError("上次目录含有无法确认的字符。请浏览选择本次的输出目录。")
+    folder = Path(saved)
+    if not folder.is_absolute():
+        # 旧偏好只有相对路径，无法推断上次启动程序的位置。
+        raise ValueError(f"上次只记录了相对目录“{saved}”。请浏览选择本次的输出目录。")
+    try:
+        info = folder.stat()
+    except FileNotFoundError as exc:
+        if getattr(exc, "winerror", None) not in (None, 2, 3):
+            raise
+        # 移走整个盘符也可能报“找不到路径”。确认根目录可用后才按已删除处理。
+        Path(folder.anchor).stat()
+        return None
+    return folder if stat.S_ISDIR(info.st_mode) else None
+
+
 def report_directory(
     parent: QWidget, text: str, key: str, files: Sequence[Path], *, review: bool = False
 ) -> Path | None:
@@ -61,27 +84,10 @@ def report_directory(
         via = "使用输出框指定的目录"
     else:
         try:
-            saved = settings.get(key)
-            previous = None
-            if isinstance(saved, str) and saved:
-                if _problem(saved):
-                    QMessageBox.warning(
-                        parent,
-                        "请核对上次目录",
-                        "上次目录含有无法确认的字符。请浏览选择本次的输出目录。",
-                    )
-                    return None
-                folder = Path(saved)
-                if not folder.is_absolute():
-                    # 旧偏好只有相对路径，无法推断上次启动程序的位置。
-                    QMessageBox.warning(
-                        parent,
-                        "请核对上次目录",
-                        f"上次只记录了相对目录“{saved}”。请浏览选择本次的输出目录。",
-                    )
-                    return None
-                if folder.is_dir():
-                    previous = folder
+            previous = _last_directory(key)
+        except ValueError as exc:
+            QMessageBox.warning(parent, "请核对上次目录", str(exc))
+            return None
         except OSError as exc:
             QMessageBox.warning(
                 parent, "无法核对上次目录", f"请浏览选择本次的输出目录，或稍后重试。\n\n{exc}"

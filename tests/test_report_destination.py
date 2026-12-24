@@ -198,10 +198,11 @@ def _reselect_previous_folder(delivery, tmp_path, monkeypatch, reopened):
     assert source.read_bytes() == original
 
 
-@pytest.mark.parametrize("reason", ["legacy", "locked"])
+@pytest.mark.parametrize("reason", ["legacy", "locked", "unavailable", "disconnected"])
 def test_uncertain_saved_location_requires_manual_destination(
     delivery, tmp_path, monkeypatch, reason
 ):
+    import errno
     import sys
 
     tool, page, run, source, messages = delivery
@@ -222,8 +223,23 @@ def test_uncertain_saved_location_requires_manual_destination(
             raise TimeoutError("等待偏好锁超时")
         return read(name, default)
 
+    inspect = Path.stat
+
+    def unavailable(path, *args, **kwargs):
+        if path == saved:
+            if reason == "disconnected":
+                raise FileNotFoundError(errno.ENOENT, "目录不可达", str(path), 3)
+            if os.name == "nt":
+                raise OSError(errno.EIO, "驱动器未就绪", str(path), 21)
+            raise OSError(errno.ELOOP, "不能访问目录", str(path))
+        if reason == "disconnected" and path == Path(saved.anchor):
+            raise FileNotFoundError(errno.ENOENT, "卷不可达", str(path), 3)
+        return inspect(path, *args, **kwargs)
+
     with monkeypatch.context() as patch:
         patch.setattr(sys, "excepthook", lambda _t, value, _tb: failed.append(value))
+        if reason in {"unavailable", "disconnected"}:
+            patch.setattr(Path, "stat", unavailable)
         if reason == "locked":
             patch.setattr(settings, "get", locked)
         page.ui.btn_check_dir.click()
