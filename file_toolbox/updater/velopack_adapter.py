@@ -12,6 +12,7 @@ from typing import Protocol, cast
 import velopack
 
 from file_toolbox.updater.coordinator import UpdateCancelled, UpdateRequest
+from file_toolbox.updater.download import download_update
 from file_toolbox.updater.models import (
     UpdateApplyResult,
     UpdateApplyStatus,
@@ -60,7 +61,8 @@ _ProbeOutcome = tuple[str, tuple[_Manager, object]] | tuple[str, Exception]
 
 def _default_manager_factory(source: str) -> _Manager:
     options = velopack.UpdateOptions(False, -1, "win")
-    return cast(_Manager, velopack.UpdateManager(velopack.HttpSource(source), options))
+    feed = velopack.HttpSource(source, velopack.HttpOptions([], 15_000))
+    return cast(_Manager, velopack.UpdateManager(feed, options))
 
 
 def _is_layout_error(error: BaseException) -> bool:
@@ -241,15 +243,21 @@ class VelopackUpdateCoordinator:
     ) -> _Manager:
         # 始终复用已确认的 SDK UpdateInfo（包括包校验信息），不从备用源重新选版本。
         # 默认仅加速包下载；用户已有镜像配置时优先沿用检查胜出的源。
+        def download(candidate: _Manager, source: str) -> None:
+            if isinstance(candidate, velopack.UpdateManager):
+                download_update(source, cast(velopack.UpdateInfo, update), request, progress)
+            else:
+                candidate.download_updates(update, progress)
+
         mirror = self._download_mirror
         if not mirror and (
             self._selected_source == DEFAULT_FEED or DEFAULT_FEED not in self._feed_candidates
         ):
-            manager.download_updates(update, progress)
+            download(manager, self._selected_source)
             return manager
         try:
             first = self._manager_factory(mirror) if mirror else manager
-            first.download_updates(update, progress)
+            download(first, mirror or self._selected_source)
             return first
         except UpdateCancelled:
             raise
@@ -258,7 +266,7 @@ class VelopackUpdateCoordinator:
             _logger.warning("更新镜像下载失败，回退到 GitHub", exc_info=True)
         direct = manager if mirror else self._manager_factory(DEFAULT_FEED)
         request.check_cancelled()
-        direct.download_updates(update, progress)
+        download(direct, DEFAULT_FEED)
         return direct
 
     def download_and_apply(

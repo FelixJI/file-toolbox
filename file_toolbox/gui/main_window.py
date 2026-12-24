@@ -948,7 +948,11 @@ class MainWindow(QMainWindow):
         self._sync_history_button()
 
     def _on_update_progress(self, request: UpdateRequest, value: int) -> None:
-        if request is not self._download_request:
+        if (
+            request is not self._download_request
+            or request is self._cancelling_download
+            or request is self._finished_download
+        ):
             return
         self._last_progress = value
         if self._update_tab is not None:
