@@ -334,6 +334,23 @@ def undo_record(store: JsonHistoryStore, record_id: int) -> RenameResult:
             ):
                 result.errors.append("撤销路径或文件编号无效,未执行文件操作。")
                 return result
+
+        def verify_current(source: Path, key: str) -> None:
+            if file_id(source) != identities[key]:
+                raise ValueError("文件已被替换,拒绝撤销")
+
+        def check_stopped(keys: Iterable[str]) -> None:
+            """写入中断时只读核实后续选择，避免把已换件的路径留给下一次预览。"""
+            unknown = {str(p) for p in result.unverified}
+            for key in keys:
+                source = Path(mapping[key])
+                if str(source) in unknown:
+                    continue
+                try:
+                    verify_current(source, key)
+                except (OSError, ValueError):
+                    result.unverified.append(source)
+
         pending = data.get("undo_pending")
         if pending is not None:
             if not isinstance(pending, str) or pending not in remaining:
@@ -349,6 +366,7 @@ def undo_record(store: JsonHistoryStore, record_id: int) -> RenameResult:
                     raise ValueError("无法确认上次撤销是否完成")
             except (OSError, ValueError) as exc:
                 result.unverified.append(new)
+                check_stopped(remaining)
                 result.errors.append(f"撤销进度不确定,请人工核对: {exc}")
                 return result
         data["undo_remaining"] = remaining
@@ -358,8 +376,7 @@ def undo_record(store: JsonHistoryStore, record_id: int) -> RenameResult:
             for old_str in list(remaining):
                 old, new = Path(old_str), Path(mapping[old_str])
                 try:
-                    if file_id(new) != identities[old_str]:
-                        raise ValueError("文件已被替换,拒绝撤销")
+                    verify_current(new, old_str)
                 except (OSError, ValueError) as exc:
                     result.unverified.append(new)
                     result.errors.append(f"{new} → {old}: {exc}")
@@ -370,8 +387,11 @@ def undo_record(store: JsonHistoryStore, record_id: int) -> RenameResult:
                 data["undo_pending"] = old_str
                 store.update_record_data("rename", record_id, data)
                 try:
+                    # 写进度期间来源可能已变化，实际移动前再次核对同一条历史。
+                    verify_current(new, old_str)
                     rename_no_replace(new, old)
-                except OSError as exc:
+                except (OSError, ValueError) as exc:
+                    check_stopped([old_str])
                     result.errors.append(f"{new} → {old}: {exc}")
                 else:
                     result.successful[new] = old
@@ -381,6 +401,7 @@ def undo_record(store: JsonHistoryStore, record_id: int) -> RenameResult:
             if not remaining:
                 store.mark_undone("rename", record_id)
         except (OSError, ValueError, TimeoutError) as exc:
+            check_stopped(remaining)
             result.history_error = (
                 f"已反向重命名 {result.count} 个,撤销进度未保存;停止后续操作,请核对或重试: {exc}"
             )

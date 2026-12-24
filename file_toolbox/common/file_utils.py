@@ -216,7 +216,9 @@ class ResolvedSpellings:
         self._cancel_check = cancel_check
         self._groups: dict[str, list[str]] = {}
 
-    def key(self, resolved: str, *, register: bool = True) -> str:
+    def key(
+        self, resolved: str, *, register: bool = True, uncertain: set[str] | None = None
+    ) -> str:
         if sys.platform not in {"darwin", "win32"}:
             return resolved
         # 原始入口也可按同一规则查重。规范化只缩小范围，拼写不同时仍须核实目录项。
@@ -231,7 +233,9 @@ class ResolvedSpellings:
                 if _same_entry(Path(known), Path(resolved), self._cancel_check):
                     return known
             except OSError:
-                continue  # 已下线或无法核实的文件保持各自的路径，留给逐项检查。
+                # 未核实的文件保持各自的路径。需要跟随历史移动时，调用方可暂停这些行。
+                if uncertain is not None:
+                    uncertain.add(known)
         if register:
             group.append(resolved)
             self._groups[name] = group

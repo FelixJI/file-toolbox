@@ -302,14 +302,12 @@ class FileRenamerDialog(OperationDialog):
 
     def apply_history_undo(self, selection: UndoSelection, outcome: RenameResult) -> str:
         """任务结束后才允许撤销。进度保存失败时，已完成的改名仍然生效。"""
+        selection = selection.checked(self.selected_files, outcome, self._reselect_after_undo)
         if not selection.matched and not selection.uncertain:
             return ""
         self._preview_timer.stop()
         self._preview_pending = False
-        unknown = {str(source) for source in outcome.unverified}
-        uncertain = selection.uncertain + [
-            path for path, source in selection.matched.items() if str(source) in unknown
-        ]
+        uncertain = selection.uncertain
         self._reselect_after_undo.update(str(p) for p in uncertain)
         updated, count = restored_selection(
             self.selected_files, selection, outcome.successful, self._reselect_after_undo

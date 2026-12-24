@@ -433,3 +433,115 @@ def test_macos_history_alias_requires_the_same_directory_entry(tmp_path, monkeyp
     monkeypatch.setattr(Path, "stat", mapped_stat)
     result = match_selection([entry, independent], [target])
     assert list(result.matched.items()) == [(entry, target)] and not result.uncertain
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_undo_does_not_transfer_a_placeholder_selection_to_a_removed_original(session, alias):
+    window, page, history, notices = session
+    (original,), (current,) = _archive(window, "归档单.txt")
+    _preview(page, [current])
+    page.ui.btn_clear_files.click()
+    wait_page(page)
+    original.write_bytes(b"held")
+    Path("中转").mkdir()
+    selection = Path("中转") / ".." / original.name if alias else original
+    page.operations = [{"type": "add_prefix", "params": {"text": "交接-"}}]
+    page._refresh_operation_list()
+    _preview(page, [selection])
+    assert page.ui.btn_execute.isEnabled()
+    dialog = history()
+    _undo(dialog)
+    assert original.read_bytes() == b"held" and current.exists()
+    assert page.ui.btn_execute.isEnabled()
+    held = original.rename("另存.txt")
+    _undo(dialog)
+    assert not current.exists() and original.read_text(encoding="utf-8") == "归档单"
+    assert not page.ui.btn_execute.isEnabled()
+    page.ui.btn_refresh_preview.click()
+    wait_page(page)
+    assert "移除后重新选择" in page._preview_plan[selection].message
+    assert page._ready_count == 0 and held.read_bytes() == b"held"
+
+
+@pytest.mark.parametrize("fail_after_first", [False, True])
+def test_aborted_progress_save_does_not_leave_an_unverified_arrival_ready(
+    session, monkeypatch, fail_after_first
+):
+    window, page, history, notices = session
+    originals, targets = _archive(window, "甲.txt", "乙.txt", "丙.txt")
+    _preview(page, targets)
+    held = targets[1].rename("暂存.txt")
+    targets[1].write_bytes(b"new")
+    update = window._history.update_record_data
+
+    def full(*args, **kwargs):
+        if not fail_after_first or originals[0].exists():
+            raise OSError("模拟历史存储已满")
+        return update(*args, **kwargs)
+
+    dialog = history()
+    with monkeypatch.context() as fault:
+        fault.setattr(window._history, "update_record_data", full)
+        _undo(dialog)
+    assert "撤销进度未保存" in notices[-1] and not page.ui.btn_execute.isEnabled()
+    page.ui.btn_refresh_preview.click()
+    wait_page(page)
+    assert "移除后重新选择" in page._preview_plan[targets[1]].message
+    assert page._ready_count == 2 and targets[1].read_bytes() == b"new"
+    assert held.read_text(encoding="utf-8") == "乙"
+    _undo(dialog)
+    assert page.selected_files == [originals[0], targets[1], originals[2]]
+    assert [p.read_text(encoding="utf-8") for p in page.selected_files] == ["甲", "new", "丙"]
+
+
+def test_undo_rechecks_the_target_after_persisting_progress(session, monkeypatch):
+    window, page, history, notices = session
+    (original,), (current,) = _archive(window, "待收.txt")
+    _preview(page, [current])
+    update = window._history.update_record_data
+    held = Path("另存.txt")
+
+    def replace_during_save(tool, rid, data):
+        update(tool, rid, data)
+        if data.get("undo_pending") and not held.exists():
+            current.rename(held)
+            current.write_bytes(b"new")
+
+    monkeypatch.setattr(window._history, "update_record_data", replace_during_save)
+    _undo(history())
+    assert not original.exists() and current.read_bytes() == b"new"
+    assert held.read_text(encoding="utf-8") == "待收"
+    page.ui.btn_refresh_preview.click()
+    wait_page(page)
+    assert page._ready_count == 0 and "移除后重新选择" in page._preview_plan[current].message
+
+
+def test_macos_undo_cannot_treat_an_interrupted_alias_check_as_a_distinct_item(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from file_toolbox.common import file_utils
+    from file_toolbox.gui.rename_undo import match_selection
+
+    target = tmp_path / "Docs" / "A.txt"
+    target.parent.mkdir()
+    target.write_bytes(b"740")
+    alias = tmp_path / "docs" / "a.txt"
+    other = tmp_path / "其他" / target.name
+    other.parent.mkdir()
+    other.write_bytes(b"230")
+    stat = Path.stat
+
+    def unavailable(path, *args, **kwargs):
+        if str(path) == str(alias):
+            if kwargs.get("follow_symlinks", True):
+                raise OSError("比对时中断")
+            return stat(target, *args, **kwargs)
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(file_utils, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(Path, "resolve", lambda path, **kwargs: path.absolute())
+    monkeypatch.setattr(Path, "stat", unavailable)
+    result = match_selection([alias, other], [target])
+    assert not result.matched and list(map(str, result.uncertain)) == [str(alias)]
