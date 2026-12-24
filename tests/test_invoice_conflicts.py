@@ -225,6 +225,30 @@ def test_date_written_differently_across_formats_is_still_a_forward():
     assert kept[0].review_reason == ""
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "same"),
+    [
+        ("20250519 10:08:01", "20260519 10:08:02", False),
+        ("20260519 10:08:01", "2026年5月19日", True),
+        ("2026-05-19T14:00:00+08:00", "2026/5/19", True),
+        ("2026-05-19至6月", "2026-05-19至7月", False),
+        ("20260229", "2026-02-29", False),
+    ],
+)
+def test_only_complete_calendar_dates_ignore_issue_time(tmp_path, first, second, same):
+    files = [_xml(tmp_path / "甲.xml", date=first), _xml(tmp_path / "乙.xml", date=second)]
+    for strategy in (DEDUPE, MARK):
+        result = InvoiceService().parse_files(files, strategy)
+        assert not result.failed
+        if same:
+            assert not result.pending
+            assert len(result.duplicates) + sum(i.is_duplicate for i in result.invoices) == 1
+        else:
+            assert [i.issue_date for i in result.pending] == [first, second]
+            assert not result.duplicates and not any(i.is_duplicate for i in result.pending)
+            assert all("开票日期不一致" in i.review_reason for i in result.pending)
+
+
 def test_different_issue_dates_wait_for_review():
     group = [
         _inv("1", "xml", "x.xml", issue_date="2026-05-19"),

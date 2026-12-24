@@ -10,6 +10,7 @@
 """
 
 import re
+from datetime import date
 from decimal import Decimal, InvalidOperation
 
 from file_toolbox.core.invoice.types import Invoice
@@ -34,7 +35,10 @@ _COMPARE_FIELDS: tuple[tuple[str, str, str], ...] = (
 MISSING_NUMBER_REASON = "缺少发票号码，无法核对是否重复"
 
 # 各来源日期写法不同:XML 原文、OFD 常带时分秒、PDF 已归一。比对只看年月日。
-_DATE_RE = re.compile(r"(\d{4})\D(\d{1,2})\D(\d{1,2})")
+_DATE_RE = re.compile(
+    r"(?P<day>\d{8}|\d{4}(?P<sep>[-./])\d{1,2}(?P=sep)\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日)"
+    r"(?:[ T](?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?"
+)
 
 
 def _method_rank(method: str) -> int:
@@ -51,11 +55,14 @@ def _comparable(raw: str, kind: str) -> Decimal | str:
             return value if value.is_finite() else raw
         except InvalidOperation:
             pass  # 非数值写法按原文比较
-    if kind == "date":
-        found = _DATE_RE.search(raw)
-        if found:
-            year, month, day = (int(part) for part in found.groups())
-            return f"{year:04d}-{month:02d}-{day:02d}"
+    # 只解析完整日期，不能把紧凑日期的后四位和时间截成另一年。
+    if kind == "date" and (found := _DATE_RE.fullmatch(raw)):
+        day = found["day"]
+        parts = [day[:4], day[4:6], day[6:]] if day.isdecimal() else re.findall(r"\d+", day)
+        try:
+            return date(int(parts[0]), int(parts[1]), int(parts[2])).isoformat()
+        except ValueError:
+            return raw
     return raw
 
 
