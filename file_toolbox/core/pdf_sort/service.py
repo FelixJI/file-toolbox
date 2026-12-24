@@ -102,9 +102,13 @@ class PdfSortService(LoggableMixin):
         plans: list[FilePlan] = []
         failed: list[FailedFile] = []
         total = len(files)
+        unavailable = check_later_sources(files, None) or {}
         for idx, path in enumerate(files, start=1):
             if progress_callback is not None:
                 progress_callback(idx, total, f"分析 {path.name}")
+            if issue := unavailable.get(str(path)):
+                failed.append(FailedFile(path.name, issue))
+                continue
             try:
                 expected = _expected_version(expected_versions, path)
                 pages, order, note = self._plan_one(path, regex, options, expected)
@@ -154,10 +158,7 @@ class PdfSortService(LoggableMixin):
         total = len(files)
         unavailable = check_later_sources(files, cancel_check)
         for idx, path in enumerate(files, start=1):
-            # 多件的首次取消检查已在复核后续来源时执行。
-            if unavailable is None or (
-                (idx > 1 or total == 1) and cancel_check is not None and cancel_check()
-            ):
+            if unavailable is None or (cancel_check is not None and cancel_check()):
                 cancelled = True
                 self.logger.info("PDF 排序被取消,已处理 %d/%d 个文件", idx - 1, total)
                 break

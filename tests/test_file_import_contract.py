@@ -1361,3 +1361,42 @@ def test_sort_rejoined_sources_keeps_chosen_folder_and_first_plan(
     if handoff:
         assert not page.ui.btn_sort.isEnabled()
     page.close()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_rename_link_entry_cannot_hide_the_regular_file(isolated, tmp_path, monkeypatch, reverse):
+    import stat
+
+    from file_toolbox.common.file_utils import expand_files
+
+    source = tmp_path / "原件.txt"
+    link = tmp_path / "入口.txt"
+    source.write_bytes(b"original")
+    # 在不允许创建 Windows 文件链接的机器也验证链接的解析与 lstat 契约。
+    link.write_bytes(b"link")
+    resolve, inspect = Path.resolve, Path.stat
+
+    def linked(path, *args, **kwargs):
+        if path == link:
+            if kwargs.get("follow_symlinks", True):
+                return inspect(source, *args, **kwargs)
+            info = inspect(link, *args, **kwargs)
+            return os.stat_result((stat.S_IFLNK | 0o777, *info[1:]))
+        return inspect(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", linked)
+    monkeypatch.setattr(
+        Path, "resolve", lambda p, *a, **k: source if p == link else resolve(p, *a, **k)
+    )
+    files = [source, link] if reverse else [link, source]
+    assert expand_files(files, None, False) == files[:1]
+    page = FileRenamerDialog()
+    page.operations = [{"type": "add_prefix", "params": {"text": "已核-"}}]
+    page._import_dropped([*files, source])
+    wait_page(page)
+    assert page.selected_files == files
+    assert page._preview_plan[source].target == tmp_path / "已核-原件.txt"
+    assert page._preview_plan[link].state == rename_execution.PlanState.INVALID
+    assert page._ready_count == 1
+    assert link.read_bytes() == b"link" and source.read_bytes() == b"original"
+    page.close()

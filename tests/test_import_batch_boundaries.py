@@ -3,6 +3,7 @@
 from contextlib import closing
 from pathlib import Path
 
+import pytest
 from openpyxl import load_workbook
 from reportlab.pdfgen.canvas import Canvas
 
@@ -72,3 +73,67 @@ def test_sort_does_not_take_its_own_new_output_as_a_second_original(tmp_path):
     assert record["data"]["page_count"] == 2
     assert record["data"]["outputs"] == [str(missing)]
     assert list(out.iterdir()) == [missing]
+
+
+@pytest.mark.parametrize("kind", ["pdf", "md"])
+def test_preflight_cancellation_before_first_file_keeps_outputs_empty(
+    tmp_path, monkeypatch, make_text_pdf, kind
+):
+    if kind == "pdf":
+        source = make_text_pdf("待排序.pdf", ["No: 7", "No: 2"])
+    else:
+        source = tmp_path / "待转换.md"
+        source.write_text("|金额|\n|---|\n|740|\n", encoding="utf-8")
+    stat = Path.stat
+    other = source.with_name(f"补件{source.suffix}")
+    other.write_bytes(source.read_bytes())
+    cancelled = False
+    progress = []
+    out = tmp_path / "交付"
+
+    def check(path, *args, **kwargs):
+        nonlocal cancelled
+        value = stat(path, *args, **kwargs)
+        if path == other:
+            cancelled = True
+        return value
+
+    history = JsonHistoryStore(tmp_path / "history")
+    with monkeypatch.context() as probe:
+        probe.setattr(Path, "stat", check)
+        kwargs = {
+            "cancel_check": lambda: cancelled,
+            "progress_callback": lambda *a: progress.append(a),
+        }
+        if kind == "pdf":
+            result = PdfSortService(history).sort(
+                [source, other], SortOptions(pattern=r"No: (\d+)"), output=out, **kwargs
+            )
+        else:
+            result = MarkdownConvertService(history).convert(
+                [source, other], out, target="xlsx", **kwargs
+            )
+    assert cancelled and result.cancelled and not progress
+    assert not out.exists() and not history.get_records("pdf_sort")
+    assert not history.get_records("markdown_convert")
+
+
+def test_merge_skips_missing_input_even_if_it_arrives_after_first_file(tmp_path, make_xlsx):
+    from file_toolbox.core.excel_merge import ExcelMergeService
+
+    first = make_xlsx("甲.xlsx", {"月报": [[740]]})
+    last = make_xlsx("乙.xlsx", {"月报": [[230]]})
+    source = [first, tmp_path / "补件.xlsx", last]
+    service = ExcelMergeService()
+
+    def arrived(current, *_):
+        if current == 2:
+            source[1].write_bytes(first.read_bytes())
+
+    result = service.merge(source, tmp_path / "全部.xlsx", progress_callback=arrived)
+    assert len(result.failed) == 1 and "补件.xlsx" in result.failed[0].error
+    with closing(load_workbook(result.output, read_only=True)) as workbook:
+        assert [sheet["A1"].value for sheet in workbook] == [740, 230]
+    # 明确开启下一批时，独立补回的同内容文件仍能处理。
+    plans, errors = service.plan_sheets(source)
+    assert len(plans) == 3 and not errors

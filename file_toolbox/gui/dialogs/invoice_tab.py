@@ -24,6 +24,7 @@ from file_toolbox.gui.controllers.invoice_controller import InvoiceController
 from file_toolbox.gui.file_models import table_model
 from file_toolbox.gui.generated.ui_invoice_dialog import Ui_InvoiceDialog
 from file_toolbox.gui.task_lifecycle import TaskLifecycle, cancellation_observed
+from file_toolbox.gui.workers.file_scan_worker import FileScanWorker, ScannedFile, SourceWorker
 from file_toolbox.gui.workers.invoice_worker import InvoiceParseWorker
 
 _DUP_COLOR = QColor(255, 242, 204)  # 浅黄(明确重复)
@@ -59,6 +60,7 @@ class InvoiceTab(QWidget, FileImportMixin):
         self._active_parse: _ParseBatch | None = None
         self._parsed_files = 0
         self._files: list[Path] = []
+        self._scanned_rows: set[int] = set()
         self._init_import(self._files, self.ui.list_files, resolved=True, check_files=True)
         self._scan_cancel = QPushButton("取消扫描", self)
         layout = self.layout()
@@ -114,6 +116,12 @@ class InvoiceTab(QWidget, FileImportMixin):
         )
         self._queue_import([], self._is_source, Path(d), recursive)
 
+    def _import_updated(self, batch: list[ScannedFile]) -> None:
+        # 同一路径可以由手选和文件夹先后加入，不能按路径本身记录加入方式。
+        worker = self._task.worker
+        if isinstance(worker, FileScanWorker) and worker.folder is not None:
+            self._scanned_rows.update(range(len(self._files) - len(batch), len(self._files)))
+
     def _import_status(self, text: str) -> None:
         self.ui.lbl_status.setText(text)
 
@@ -121,6 +129,7 @@ class InvoiceTab(QWidget, FileImportMixin):
         self._scan_cancel.setVisible(busy)
 
     def _clear(self) -> None:
+        self._scanned_rows.clear()
         self._invalidate_import()
         table_model(self.ui.table).replace_rows([])
         self._result = None
@@ -152,6 +161,7 @@ class InvoiceTab(QWidget, FileImportMixin):
         batch = self._active_parse = _ParseBatch(len(files), self._dedupe_strategy())
         self._parsed_files = 0
         worker = InvoiceParseWorker(self._svc, files, batch.dedupe_strategy, parent=self)
+        worker.scanned_rows = self._scanned_rows.copy()
         worker.progress.connect(self._on_parse_progress)
         worker.finished_ok.connect(self._on_parse_ok)
         worker.failed.connect(self._on_parse_failed)
@@ -191,6 +201,12 @@ class InvoiceTab(QWidget, FileImportMixin):
         if not self._accept_business_result():
             return
         batch = self._active_parse or _ParseBatch(len(self._files), self._dedupe_strategy())
+        worker = self.sender()
+        if isinstance(worker, SourceWorker) and worker.rejoined is not None:
+            batch = replace(batch, file_count=len(worker.rejoined.kept))
+            summary += self._sync_rechecked_sources()
+            if isinstance(worker, InvoiceParseWorker):
+                self._scanned_rows = worker.scanned_rows.copy()
         self._result_batch = replace(batch, file_count=self._parsed_files) if cancelled else batch
         self._result = result
         self._populate_table()

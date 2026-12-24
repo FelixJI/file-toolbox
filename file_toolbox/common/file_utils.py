@@ -1,6 +1,7 @@
 """文件工具函数(不依赖 Qt)。"""
 
 import os
+import stat
 import sys
 import unicodedata
 from collections.abc import Callable, Iterable, Iterator
@@ -106,10 +107,10 @@ def path_spelling(name: str) -> str:
 def check_later_sources(
     files: list[Path], cancel_check: Callable[[], bool] | None
 ) -> dict[str, str] | None:
-    """在首件写入前记下尚不可用的后续来源。取消时不再读目录。
+    """首件处理前记下尚不可用的后续来源。取消时不再读目录。
 
-    首件本身由读取器在写入前检查。后面的路径可能因为这一批新建了父目录、
-    甚至生成了同名成品而变得可读，那不是本次选中的原件。
+    首件由读取器直接检查。后面的路径可能因目录联接恢复或本批生成成品
+    而突然可读，不能再作为新来源。调用方仍须在每件开始前检查取消。
     """
     errors: dict[str, str] = {}
     for index in range(1, len(files)):
@@ -129,6 +130,7 @@ def expand_files(
     recursive: bool,
     *,
     on_duplicate: Callable[[Path, Path], None] | None = None,
+    follow_file_links: bool = True,
 ) -> list[Path]:
     """扩展文件列表:合并显式 files 与 directory(可选递归),去重并保持顺序。"""
     result: list[Path] = list(files)
@@ -144,12 +146,21 @@ def expand_files(
             )
         else:
             result.extend(p for p in directory.iterdir() if p.is_file())
-    return list(unique_paths(result, on_duplicate=on_duplicate))
+    return list(
+        unique_paths(result, on_duplicate=on_duplicate, follow_file_links=follow_file_links)
+    )
 
 
 def resolved_input(path: Path) -> str:
     """只相信文件系统实际返回的拼写。缺件时不能把未解析的尾部当作已确认路径。"""
     return path_spelling(str(path.resolve(strict=True)))
+
+
+def resolved_entry(path: Path) -> str:
+    """改名处理目录项本身。末端链接不能占用普通原件的位置，父目录仍按实际解析。"""
+    if not stat.S_ISREG(path.stat(follow_symlinks=False).st_mode):
+        return path_spelling(str(path.parent.resolve(strict=True) / path.name))
+    return resolved_input(path)
 
 
 class ResolvedSpellings:
@@ -184,6 +195,8 @@ def _fold_name(name: str) -> str:
 def _same_entry(first: Path, other: Path) -> bool:
     """近似拼写只缩小查找范围，区分大小写的卷仍可包含两个不同条目。"""
     if not first.samefile(other):
+        return False
+    if first.is_symlink() != other.is_symlink():
         return False
     if first.is_dir() or first.stat().st_nlink <= 1:
         return True
@@ -293,9 +306,12 @@ def unique_paths(
     cancel_check: Callable[[], bool] | None = None,
     *,
     on_duplicate: Callable[[Path, Path], None] | None = None,
+    follow_file_links: bool = True,
 ) -> Iterator[Path]:
     """保留首次输入。回调传递逐次合并，展示时用 DuplicateInputs 展开最终归属。"""
-    for path, _ in unique_inputs(paths, cancel_check, on_duplicate=on_duplicate):
+    for path, _ in unique_inputs(
+        paths, cancel_check, on_duplicate=on_duplicate, follow_file_links=follow_file_links
+    ):
         yield path
 
 
@@ -304,6 +320,7 @@ def unique_inputs(
     cancel_check: Callable[[], bool] | None = None,
     *,
     on_duplicate: Callable[[Path, Path], None] | None = None,
+    follow_file_links: bool = True,
 ) -> Iterator[tuple[Path, str | None]]:
     """同时返回首次选择时的解析结果，便于写入方只复核之后恢复的路径。"""
     seen = InputPaths()
@@ -313,7 +330,7 @@ def unique_inputs(
         if cancel_check and cancel_check():
             yield from seen.already_scanned(pending)
             return
-        key = _try_resolve(path)
+        key = _try_resolve(path, follow_file_links)
         if key is not None and not pending:
             first = seen.remember(path, key)
             if first is None:
@@ -331,7 +348,7 @@ def unique_inputs(
             if key is None:
                 if cancel_check and cancel_check():
                     return False
-                pending[index] = item, _try_resolve(item), prior
+                pending[index] = item, _try_resolve(item, follow_file_links), prior
         return True
 
     # 末项复核也可能补回前面的文件。全部复核结束后才按原顺序交付这一段。
@@ -376,8 +393,8 @@ def unique_inputs(
             on_duplicate(path, first)
 
 
-def _try_resolve(path: Path) -> str | None:
+def _try_resolve(path: Path, follow_file_links: bool) -> str | None:
     try:
-        return resolved_input(path)
+        return resolved_input(path) if follow_file_links else resolved_entry(path)
     except OSError:
         return None

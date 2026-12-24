@@ -14,13 +14,15 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QWidget
 
+from file_toolbox.common.file_utils import DuplicateInputs, unique_paths
 from file_toolbox.common.loggable import LoggableMixin
+from file_toolbox.gui.workers.file_scan_worker import RejoinedSources, SourceWorker
 
 
-class InvoiceParseWorker(QThread, LoggableMixin):
+class InvoiceParseWorker(SourceWorker, LoggableMixin):
     """发票解析后台线程。
 
     用法(主线程):
@@ -42,9 +44,9 @@ class InvoiceParseWorker(QThread, LoggableMixin):
         dedupe_strategy: str,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(files, parent)
         self._svc = svc
-        self._files = list(files)
+        self.scanned_rows: set[int] = set()
         self._dedupe_strategy = dedupe_strategy
         self._cancel = False
         self.cancellation_observed = False
@@ -57,9 +59,43 @@ class InvoiceParseWorker(QThread, LoggableMixin):
         self.cancellation_observed = self._cancel
         return self._cancel
 
+    def _recheck_folders(self) -> None:
+        """只合并文件夹自动加入的重复行。手工选择即使重复也保留。"""
+        if not self.scanned_rows or len(self._files) < 2:
+            return
+        duplicates = DuplicateInputs()
+        originals = {
+            str(path)
+            for path in unique_paths(
+                self._files, self._cancel_check, on_duplicate=duplicates.record
+            )
+        }
+        if self._cancel_check():
+            return
+        first = {str(path): retained for path, retained in duplicates}
+        if not first:
+            return
+        kept: list[Path] = []
+        scanned: set[int] = set()
+        example = None
+        for index, path in enumerate(self._files):
+            if index in self.scanned_rows:
+                if str(path) not in originals:
+                    if example is None:
+                        example = path, first[str(path)]
+                    continue
+                scanned.add(len(kept))
+            originals.discard(str(path))
+            kept.append(path)
+        if example is not None:
+            self.rejoined = RejoinedSources(self._files, kept, example)
+            self._files = kept
+            self.scanned_rows = scanned
+
     def run(self) -> None:  # noqa: D401 (QThread 命名)
         """worker 入口(在后台线程执行)。"""
         try:
+            self._recheck_folders()
             self.logger.info("发票解析 worker 开始 files=%d", len(self._files))
             result = self._svc.parse_files(
                 self._files,

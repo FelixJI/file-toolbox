@@ -25,7 +25,7 @@ def rename(
         typer.secho("错误:至少需要一个 --op 操作", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
 
-    all_files = expand_files(files or [], directory, recursive)
+    all_files = expand_files(files or [], directory, recursive, follow_file_links=False)
     if not all_files:
         typer.secho("错误:未选择任何文件", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)

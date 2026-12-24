@@ -145,10 +145,7 @@ class MarkdownConvertService(LoggableMixin):
         total = len(files)
         unavailable = check_later_sources(files, cancel_check)
         for index, path in enumerate(files, start=1):
-            # 多件的首次取消检查已在复核后续来源时执行。
-            if unavailable is None or (
-                (index > 1 or total == 1) and cancel_check is not None and cancel_check()
-            ):
+            if unavailable is None or (cancel_check is not None and cancel_check()):
                 cancelled = True
                 self.logger.info("Markdown 转换被取消,已处理 %d/%d 个文件", index - 1, total)
                 for pending in files[index - 1 :]:

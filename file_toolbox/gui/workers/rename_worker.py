@@ -77,7 +77,9 @@ class RenamePreviewWorker(QThread):
             plan = self.svc.plan_operations(self.files, self.operations, self._cancel_check)
             # 已恢复的来源可能出现在不同输入行。只在合并后重排，确保编号没有空位。
             if self._may_overlap(plan):
-                self.sources = list(unique_paths(self.files, self._cancel_check))
+                self.sources = list(
+                    unique_paths(self.files, self._cancel_check, follow_file_links=False)
+                )
                 if self._cancel_check():
                     return
                 if len(self.sources) != len(self.files):

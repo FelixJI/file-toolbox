@@ -271,6 +271,7 @@ class ContentReplaceDialog(OperationDialog):
         )
         self._clear_preview()
         worker.progress.connect(self._on_execute_progress)
+        worker.inputs_merged.connect(self._on_inputs_merged)
         worker.paths_upgraded.connect(self._on_paths_upgraded)
         worker.execute_ok.connect(self._on_execute_ok)
         worker.failed.connect(self._on_worker_failed)
@@ -286,6 +287,16 @@ class ContentReplaceDialog(OperationDialog):
         self._business_generation = self._import_generation
         self._task.track(worker, "执行内容替换", cancel_action=self._on_cancel)
         worker.start()
+
+    def _on_inputs_merged(self, original: list[Path], kept: list[Path]) -> None:
+        # 格式升级会使旧路径消失。必须先按实际执行清单合并，不能事后再解析旧别名。
+        if self.sender() is not self.worker or not self._accept_business_result():
+            return
+        if list(map(str, self.selected_files)) == list(map(str, original)):
+            self._file_metadata = PathMap(
+                (path, self._file_metadata[path]) for path in kept if path in self._file_metadata
+            )
+            self.selected_files = list(kept)
 
     def _on_paths_upgraded(self, upgraded: Mapping[Path, Path]) -> None:
         if self.sender() is not self.worker or not self._accept_business_result():

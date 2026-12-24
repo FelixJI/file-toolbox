@@ -107,22 +107,31 @@ def test_service_parse_progress_callback_skips_when_none(tmp_path):
     assert len(result.invoices) == 1
 
 
-def test_service_parse_cancel_returns_partial(tmp_path):
+def test_service_parse_cancel_returns_partial(tmp_path, monkeypatch):
     """cancel_check 返回 True 时在下一文件前中断,返回已解析的部分结果。"""
     f1 = _xml_file(tmp_path, "201")
     f2 = _xml_file(tmp_path, "202")
     f3 = _xml_file(tmp_path, "203")
 
-    calls = {"n": 0}
+    from file_toolbox.core.invoice import service
+
+    parsed = []
+    parse = service.parse_invoice
+
+    def parse_then_cancel(path, **kwargs):
+        invoice = parse(path, **kwargs)
+        parsed.append(path)
+        return invoice
+
+    monkeypatch.setattr(service, "parse_invoice", parse_then_cancel)
 
     def cancel_check() -> bool:
-        calls["n"] += 1
-        # 第 2 次检查(即准备处理第 2 个文件前)取消
-        return calls["n"] >= 2
+        return bool(parsed)
 
     svc = InvoiceService()
     result = svc.parse_files([f1, f2, f3], cancel_check=cancel_check)
     # 仅解析了第 1 个文件
+    assert parsed == [f1]
     assert len(result.invoices) == 1
     assert result.invoices[0].invoice_number == "201"
 

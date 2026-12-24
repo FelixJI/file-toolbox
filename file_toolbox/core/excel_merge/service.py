@@ -18,6 +18,7 @@ from copy import copy, deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
+from file_toolbox.common.file_utils import check_later_sources
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.operation_errors import OperationResultError, preserve_history_result
@@ -98,9 +99,13 @@ class ExcelMergeService(LoggableMixin):
         namer = SheetNamer()
         labels = _source_labels(files)
         total = len(files)
+        unavailable = check_later_sources(files, None) or {}
         for idx, path in enumerate(files, start=1):
             if progress_callback is not None:
                 progress_callback(idx, total, f"读取 {labels[path]}")
+            if issue := unavailable.get(str(path)):
+                failed.append(FailedSource(labels[path], f"无法读取: {issue}"))
+                continue
             next_namer = deepcopy(namer)
             source_plans: list[SheetPlan] = []
             stage = "无法读取"
@@ -185,14 +190,17 @@ class ExcelMergeService(LoggableMixin):
         cancelled = False
         labels = _source_labels(files)
         total = len(files)
-
+        unavailable = check_later_sources(files, cancel_check)
         for idx, path in enumerate(files, start=1):
-            if cancel_check is not None and cancel_check():
+            if unavailable is None or (cancel_check is not None and cancel_check()):
                 cancelled = True
                 self.logger.info("Excel 合并被取消,已处理 %d/%d 个文件", idx - 1, total)
                 break
             if progress_callback is not None:
                 progress_callback(idx, total, f"合并 {labels[path]}")
+            if issue := unavailable.get(str(path)):
+                failed.append(FailedSource(labels[path], f"无法读取: {issue}"))
+                continue
             next_namer = deepcopy(namer)
             source_sheets: list[MergedSheet] = []
             previous_count = len(dest.worksheets)

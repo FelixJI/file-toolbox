@@ -17,6 +17,7 @@ from file_toolbox.common.file_utils import (
     InputPaths,
     format_file_size,
     is_pdf_staging_dir,
+    resolved_entry,
     resolved_input,
     unique_paths,
 )
@@ -106,6 +107,7 @@ class FileScanWorker(QThread):
         self.check_files = check_files
         self.metadata = metadata
         self.deduplicate = True
+        self.follow_file_links = True
         self.recheck_existing = False
         self.rejoined: RejoinedSources | None = None
         self.expand_folders = False
@@ -161,7 +163,7 @@ class FileScanWorker(QThread):
         if not self.resolved or not self.deduplicate:
             return os.path.normcase(path)
         try:
-            return resolved_input(path)
+            return resolved_input(path) if self.follow_file_links else resolved_entry(path)
         except OSError as exc:
             self._report_error(f"{path}: {exc}")
             return None

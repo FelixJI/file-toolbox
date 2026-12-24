@@ -105,6 +105,7 @@ class ReplaceExecuteWorker(_ReplaceWorker):
     """
 
     progress = Signal(int, int)
+    inputs_merged = Signal(object, object)
     paths_upgraded = Signal(object)  # 仅包含本批次实际完成升级的旧路径和新路径
     execute_ok = Signal(int, int, list)
     warning = Signal(str)
@@ -131,6 +132,8 @@ class ReplaceExecuteWorker(_ReplaceWorker):
 
     def _on_prepared(self, sources: list[Path]) -> None:
         # 补回的别名可能在预览和确认之间合并。保存后即使取消，也用这次实际清单。
+        if len(sources) != len(self._files):
+            self.inputs_merged.emit(self._files, sources)
         self._files = sources
 
     def _progress(self, current: int, total: int) -> None:

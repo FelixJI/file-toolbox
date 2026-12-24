@@ -29,6 +29,7 @@ class FileRenamerDialog(OperationDialog):
     """文件重命名对话框(作为 Tab 嵌入)。"""
 
     ui: Ui_FileRenamerDialog
+    _follow_file_links = False
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)

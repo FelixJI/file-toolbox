@@ -637,3 +637,54 @@ def test_on_parse_failed_with_prior_result_keeps_export(tab, monkeypatch):
     # 保留先前可导出状态
     assert tab.ui.btn_export.isEnabled() is True
     assert tab.ui.lbl_status.text() == "解析失败"
+
+
+@pytest.mark.parametrize(
+    "steps, expected",
+    [("ss", 1), ("ms", 1), ("sm", 2), ("mm", 2), ("ssm", 2)],
+)
+def test_recovered_folders_do_not_override_explicit_invoice_repetitions(
+    tab, tmp_path, monkeypatch, steps, expected
+):
+    # 两个目录分次加入。模拟解析前第一个入口恢复到第二个目录。
+    first = tmp_path / "入口"
+    other = tmp_path / "月报"
+    first.mkdir()
+    other.mkdir()
+    for folder in (first, other):
+        _xml(folder / "发票.xml", "20271201")
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    for index, step in enumerate(steps):
+        folder = first if index == 0 else other
+        if step == "s":
+            monkeypatch.setattr(
+                QFileDialog, "getExistingDirectory", lambda *_, folder=folder: str(folder)
+            )
+            tab.ui.btn_add_folder.click()
+        else:
+            monkeypatch.setattr(
+                QFileDialog,
+                "getOpenFileNames",
+                lambda *_, folder=folder: ([str(folder / "发票.xml")], ""),
+            )
+            tab.ui.btn_add_files.click()
+        wait_page(tab)
+    resolve = Path.resolve
+
+    def reconnected(path, *args, **kwargs):
+        if path.parent == first:
+            path = other / path.name
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", reconnected)
+    assert len(tab._files) == len(steps)
+    for _ in range(2):
+        tab.ui.btn_parse.click()
+        wait_page(tab)
+        assert len(tab._files) == len(tab._result.invoices) == expected
+        assert tab._files[0] == first / "发票.xml"
+        assert tab._result_batch.file_count == expected
+        assert not tab._result.failed
+    tab.ui.btn_clear.click()
+    assert tab._files == []
+    tab.close()

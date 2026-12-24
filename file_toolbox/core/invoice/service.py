@@ -5,6 +5,7 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 
+from file_toolbox.common.file_utils import check_later_sources
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.operation_errors import (
     HistorySaveError,
@@ -110,11 +111,14 @@ class InvoiceService:
         failed: list[FailedFile] = []
         labels = _source_labels(files)
         total = len(files)
+        unavailable = check_later_sources(files, cancel_check)
         for idx, fp in enumerate(files):
-            if cancel_check is not None and cancel_check():
+            if unavailable is None or (cancel_check is not None and cancel_check()):
                 break
             path = Path(fp)
             try:
+                if issue := unavailable.get(str(path)):
+                    raise OSError(issue)
                 inv = parse_invoice(path, source_file=labels[path])
                 invoices.append(inv)
             except UnsupportedFormatError as e:

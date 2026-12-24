@@ -75,6 +75,7 @@ class FileImportMixin:
     """七个文件入口的扫描队列，沿用页面唯一 TaskLifecycle。"""
 
     _task: TaskLifecycle
+    _follow_file_links = True
 
     def _init_import(
         self,
@@ -137,6 +138,7 @@ class FileImportMixin:
             cast(QWidget, self),
         )
         worker.deduplicate = not unchecked
+        worker.follow_file_links = self._follow_file_links
         worker.recheck_existing = self._recheck_existing and not unchecked
         worker.expand_folders = expand_folders
         self._import_pending.append(worker)
