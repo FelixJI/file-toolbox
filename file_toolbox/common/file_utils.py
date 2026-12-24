@@ -127,19 +127,9 @@ def expand_files(
     return list(unique_paths(result, on_duplicate=on_duplicate))
 
 
-def _input_spelling(name: str) -> str:
-    """只统一 Windows 盘符和共享路径的扩展前缀。读写仍用用户选定的路径。"""
-    if os.name == "nt" and name.startswith("\\\\?\\"):
-        if name[4:8].upper() == "UNC\\":
-            return "\\\\" + name[8:]
-        if name[5:7] == ":\\":
-            return name[4:]
-    return name
-
-
 def resolved_input(path: Path) -> str:
     """只相信文件系统实际返回的拼写。缺件时不能把未解析的尾部当作已确认路径。"""
-    return _input_spelling(str(path.resolve(strict=True)))
+    return path_spelling(str(path.resolve(strict=True)))
 
 
 class ResolvedSpellings:
@@ -199,10 +189,10 @@ class InputPaths:
 
     def remember(self, path: Path, key: str | None) -> Path | None:
         """登记实际接受的路径，返回它之前的首次输入。允许同批中路径重新可读。"""
-        absolute = _input_spelling(str(path.absolute()))
+        absolute = path_spelling(str(path.absolute()))
         if key is None:
             try:
-                canonical = _input_spelling(os.path.realpath(path))
+                canonical = path_spelling(os.path.realpath(path))
             except OSError:
                 canonical = absolute
         else:

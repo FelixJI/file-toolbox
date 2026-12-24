@@ -10,11 +10,11 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QWidget
 
-from file_toolbox.common.file_utils import resolved_input, unique_paths
+from file_toolbox.common.file_utils import unique_paths
 from file_toolbox.common.path_map import PathMap
 from file_toolbox.common.source_labels import source_labels
 from file_toolbox.core.batch_rename import FileRenameService
-from file_toolbox.core.rename_execution import PlanEntry, PlanState
+from file_toolbox.core.rename_execution import PlanEntry, PlanState, conflicting_paths
 from file_toolbox.gui.workers.file_scan_worker import ScannedFile
 
 _PREVIEW_STATES = {
@@ -58,33 +58,15 @@ class RenamePreviewWorker(QThread):
             return False
         if len(plan) != len(self.files) or sys.platform == "darwin":
             return True
-        groups: dict[str, list[Path]] = {}
+        names: list[Path] = []
         for path, entry in plan.items():
             if self._cancel_check():
                 return False
             if entry.source_stat is None or not stat.S_ISREG(entry.source_stat.st_mode):
                 return True
-            groups.setdefault((entry.disk_source or path).name, []).append(path)
-        folders: dict[str, str] = {}
-        for group in groups.values():
-            if len(group) < 2:
-                continue
-            seen: set[str] = set()
-            for path in group:
-                if self._cancel_check():
-                    return False
-                parent = path.parent
-                key = str(parent)
-                if key not in folders:
-                    try:
-                        folders[key] = resolved_input(parent)
-                    except OSError:
-                        return True
-                folder = folders[key]
-                if folder in seen:
-                    return True
-                seen.add(folder)
-        return False
+            names.append(entry.disk_source or path)
+        # 这里只筛出可能重叠的来源，最终仍由导入层核实，避免合并合法的独立文件。
+        return bool(conflicting_paths(names, self._cancel_check))
 
     def run(self) -> None:
         try:
