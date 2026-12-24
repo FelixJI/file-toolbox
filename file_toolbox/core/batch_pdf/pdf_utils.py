@@ -10,7 +10,14 @@ from typing import TYPE_CHECKING, Any
 
 import pypdfium2 as pdfium
 from pypdf import PdfReader, PdfWriter, Transformation
-from pypdf.generic import ArrayObject, FloatObject, NameObject, NumberObject, RectangleObject
+from pypdf.generic import (
+    ArrayObject,
+    DictionaryObject,
+    FloatObject,
+    NameObject,
+    NumberObject,
+    RectangleObject,
+)
 
 from file_toolbox.common.file_utils import format_file_size
 
@@ -31,6 +38,18 @@ from .constants import (
 if TYPE_CHECKING:
     from PIL import Image
     from pypdf import PageObject
+
+
+def checked_page_count(reader: PdfReader) -> int:
+    """页树中的坏节点可能被跳过，不能仅以可枚举页数判断转换是否完整。"""
+    tree = reader.root_object["/Pages"]
+    if not isinstance(tree, DictionaryObject) or "/Count" not in tree:
+        raise ValueError("PDF 缺少总页数，请检查源文件并重新导出。")
+    declared = tree["/Count"]
+    count = len(reader.pages)
+    if not isinstance(declared, NumberObject) or declared != count:
+        raise ValueError(f"PDF 声明 {declared} 页，实际可读取 {count} 页，请重新导出后补做。")
+    return count
 
 
 def convert_pdf_to_image_pdf(
@@ -65,6 +84,10 @@ def convert_pdf_to_image_pdf(
             with pdfium.PdfDocument(str(input_pdf)) as pdf_doc:
                 if len(pdf_doc) == 0:
                     return False, "PDF无内容"
+
+                with input_pdf.open("rb") as stream:
+                    if checked_page_count(PdfReader(stream)) != len(pdf_doc):
+                        return False, "PDF 渲染页数与可读取页数不符，请重新导出后补做。"
 
                 for page_num in range(len(pdf_doc)):
                     page = pdf_doc[page_num]
@@ -432,7 +455,7 @@ def merge_pdfs(
         def append_document(writer: PdfWriter, pdf_file: Path) -> None:
             with pdf_file.open("rb") as stream:
                 reader = PdfReader(stream)
-                count = len(reader.pages)
+                count = checked_page_count(reader)
                 if count == 0:
                     raise ValueError("未找到可合并的页面")
                 start = len(writer.pages)

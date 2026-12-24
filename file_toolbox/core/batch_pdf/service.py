@@ -309,12 +309,14 @@ class PDFGeneratorService:
         from pypdf import PdfReader
         from pypdf.errors import FileNotDecryptedError
 
+        from .pdf_utils import checked_page_count
+
         try:
             with path.open("rb") as stream:
                 reader = PdfReader(stream)
                 if reader.is_encrypted and allow_protected_copy:
                     return result
-                if not reader.pages:
+                if not checked_page_count(reader):
                     return False, "PDF 没有可用页面，请打开源文件核对后重新导出。"
                 # 受保护的 PDF 可能暴露页数但不允许读取页面。
                 if reader.is_encrypted:

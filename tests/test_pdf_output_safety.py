@@ -2,6 +2,7 @@
 
 import stat
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -469,3 +470,47 @@ def test_empty_intermediate_at_append_time_is_not_counted_as_a_page(
     assert rows[keep]["success"] and ready == [(rows[keep]["output"], (keep,))]
     assert pages(rows[keep]["output"]) == [inputs[keep].stem]
     assert [pages(p) for p in inputs] == [["east"], ["west"]]
+
+
+@pytest.mark.parametrize(
+    "mode, options",
+    [
+        ("separate", {}),
+        ("merge", {}),
+        ("separate", {"paper_size": "A4"}),
+        ("separate", {"pdf_type": "image", "dpi": 72}),
+    ],
+)
+def test_mismatched_page_count_isolated_before_copy_or_conversion(tmp_path, mode, options):
+    broken = tmp_path / "漏页.pdf"
+    with closing(PdfWriter()) as writer:
+        writer.add_blank_page(width=72, height=72)
+        writer.add_blank_page(width=72, height=72)
+        tree = writer.root_object["/Pages"]
+        if options.get("pdf_type") == "image":
+            # PDFium 按声明渲染，声明偏少时会无声忽略最后一页。
+            tree[NameObject("/Count")] = NumberObject(1)
+        else:
+            tree["/Kids"][1] = NullObject()
+        writer.write(broken)
+    good = tmp_path / "可用.pdf"
+    with closing(PdfWriter()) as writer:
+        writer.add_blank_page(width=144, height=96)
+        writer.write(good)
+    ready = []
+    service = PDFGeneratorService()
+    try:
+        rows = service.batch_generate(
+            [broken, good],
+            {"output_mode": mode, **options},
+            on_output=lambda path, ids: ready.append((path, ids)),
+        )
+    finally:
+        service.close(strict=True)
+    assert [row["success"] for row in rows] == [False, True]
+    assert "页" in rows[0]["error"] and rows[0]["source"] == broken
+    output = rows[1]["output"]
+    assert ready == [(output, (1,))]
+    assert set(tmp_path.iterdir()) == {broken, good, output}
+    with closing(PdfReader(output)) as reader:
+        assert len(reader.pages) == 1
