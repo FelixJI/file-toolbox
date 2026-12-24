@@ -142,18 +142,34 @@ class FileRenamerDialog(OperationDialog):
         self.ui.btn_cancel.setEnabled(False)
         if not apply:
             return
+        removed = 0
+        if isinstance(sender, RenamePreviewWorker) and self._requested_snapshot is not None:
+            removed = len(self.selected_files) - len(sender.sources)
+            if removed:
+                # 只有冻结输入仍匹配且任务成功结束时才同步列表，确保确认与撤销指向同一件。
+                snapshot = list(sender.sources), self._requested_snapshot[1]
+                self.selected_files = list(sender.sources)
+                self._file_metadata = PathMap()
+                if not self._matches_inputs(snapshot):
+                    self._refresh_preview()
+                    return
+                self._requested_snapshot = snapshot
         self._preview_snapshot = self._requested_snapshot
         self._ready_count = ready
         unchanged = len(rows) - ready - invalid
         parts = [f"可重命名 {ready} 个"]
         if unchanged:
             parts.append(f"无变化 {unchanged} 个")
+        if removed:
+            parts.append(f"已保留首次选择，合并 {removed} 个重复项")
         if invalid:
             parts.append(f"冲突或错误 {invalid} 个")
         self.ui.preview_hint.setText("   ·   ".join(parts))
         self._preview_plan = plan
         if isinstance(self.worker, RenamePreviewWorker):
-            self._file_metadata.update(self.worker.metadata)
+            self._file_metadata.update(
+                (path, self.worker.metadata[path]) for path in plan if path in self.worker.metadata
+            )
         self._show_preview(rows, list(plan), issues)
 
     def _execute(self) -> None:

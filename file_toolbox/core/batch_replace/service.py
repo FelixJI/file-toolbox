@@ -43,6 +43,26 @@ from file_toolbox.core.batch_replace.types import (
 from file_toolbox.core.output_file import commit_numbered_output
 
 
+class _PreviewVersions:
+    """缺件补回后多行可能指向同一文件。任一已预览版本变化，都要重新确认。"""
+
+    def __init__(self, versions: Mapping[Path, stat_result] | None) -> None:
+        self._groups = PathMap((path, [info]) for path, info in (versions or {}).items())
+
+    def merge(self, path: Path, first: Path) -> None:
+        if str(path) != str(first) and path in self._groups:
+            self._groups.setdefault(first, []).extend(self._groups.pop(path))
+
+    def expected(self, path: Path) -> stat_result | None:
+        versions = self._groups.get(path)
+        if not versions:
+            return None
+        first = versions[0]
+        for other in versions[1:]:
+            verify_file_version(first, other)
+        return first
+
+
 class ContentReplaceService(BaseOperationService, LoggableMixin):
     """内容替换服务"""
 
@@ -235,7 +255,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         if error_msg:
             return 0, 0, [error_msg]
 
-        observed = preview_stats or {}
+        observed = _PreviewVersions(preview_stats)
         success_count = 0
         total_replacements = 0
         errors: list[str] = []
@@ -244,7 +264,11 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
             return bool(cancel_check and cancel_check())
 
         # 在访问文件和进入各批次前响应取消。预览、备份、进度和历史使用同一组输入。
-        inputs = list(unique_inputs(files, cancel_check))
+        inputs = list(
+            unique_inputs(
+                files, cancel_check, on_duplicate=observed.merge if preview_stats else None
+            )
+        )
         if not inputs:
             return 0, 0, []  # 首项之前已取消，不生成空历史。
         files = []
@@ -270,7 +294,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
 
         # 初选时两条缺件路径可能都不可解析。补回后，在分组和备份前按首次路径合并。
         spellings = ResolvedSpellings()
-        seen: set[str] = set()
+        seen: dict[str, Path] = {}
         for file_path, key in inputs:
             if str(file_path) in unavailable:
                 files.append(file_path)
@@ -286,8 +310,9 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
                     continue
             key = spellings.key(key)
             if key in seen:
+                observed.merge(file_path, seen[key])
                 continue
-            seen.add(key)
+            seen[key] = file_path
             files.append(file_path)
             suffix = file_path.suffix.lower()
             if suffix in WORD_FORMATS:
@@ -319,7 +344,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
                     file_path,
                     operations,
                     before_commit=prepare_write,
-                    preview_stat=observed.get(file_path),
+                    preview_stat=observed.expected(file_path),
                 )
                 if count is None:
                     break
@@ -343,7 +368,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
                     if is_cancelled():
                         break
                     before_backup = file_path.stat()
-                    verify_file_version(observed.get(file_path), before_backup)
+                    verify_file_version(observed.expected(file_path), before_backup)
                     if not prepare_write(file_path):
                         break
                     ready[file_path] = before_backup

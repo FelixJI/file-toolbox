@@ -259,9 +259,7 @@ def unique_inputs(
     """同时返回首次选择时的解析结果，便于写入方只复核之后恢复的路径。"""
     seen = InputPaths()
     pending: list[tuple[Path, str | None, Path | None]] = []
-    tentative = InputPaths() if on_duplicate or cancel_check else None
-    unresolved: set[str] = set()
-
+    scanned = InputPaths() if cancel_check else None
     for path in paths:
         if cancel_check and cancel_check():
             yield from _already_scanned(pending)
@@ -271,19 +269,17 @@ def unique_inputs(
             first = seen.remember(path, key)
             if first is None:
                 yield path, key
-                continue
-        else:
-            # 缺件后也可能再次选入已经交付的文件。先核实有无更早的已知来源。
+            elif on_duplicate is not None:
+                on_duplicate(path, first)
+            continue
+
+        # 缺件可能是后续条目的首次来源。只有中途取消才使用初选时的结果。
+        first = None
+        if scanned is not None:
             first = seen.first(key) if key is not None else None
-            if first is None and tentative is not None:
-                first = tentative.remember(path, key)
-            if first is None or str(first) in unresolved:
-                if key is None:
-                    unresolved.add(str(path))
-                pending.append((path, key, first))
-                continue
-        if on_duplicate is not None:
-            on_duplicate(path, first)
+            if first is None:
+                first = scanned.remember(path, key)
+        pending.append((path, key, first))
 
     # 末项复核也可能补回前面的文件。全部复核结束后才按原顺序交付这一段。
     for index, (path, key, first) in enumerate(pending):
@@ -293,7 +289,27 @@ def unique_inputs(
                 return
             pending[index] = path, _try_resolve(path), first
 
+    reported: set[int] = set()
+    if on_duplicate and any(key is None for _, key, _ in pending):
+        # 通知其它文件的重复项时用户也可能补件。涉及未确认路径的提示留到交付时。
+        provisional = InputPaths()
+        offline: set[str] = set()
+        for index, (path, key, _) in enumerate(pending):
+            if cancel_check and cancel_check():
+                yield from _already_scanned(pending)
+                return
+            first = seen.first(key) if key is not None else None
+            if first is None:
+                first = provisional.remember(path, key)
+            if key is None:
+                offline.add(str(path))
+            elif first is not None and str(first) not in offline:
+                on_duplicate(path, first)
+                reported.add(index)
+
     for index, (path, key, _) in enumerate(pending):
+        if index in reported:
+            continue
         if cancel_check and cancel_check():
             yield from _already_scanned(pending[index:])
             return

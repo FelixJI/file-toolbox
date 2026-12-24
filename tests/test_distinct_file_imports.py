@@ -471,3 +471,92 @@ def test_late_import_cancel_stops_preview_before_next_file(tmp_path, monkeypatch
     result = service.preview_replace(sources, rules, cancel_check=lambda: bool(observed))
     assert observed == list(result) == sources[:1]
     assert result[sources[0]]["failed"]
+
+
+@pytest.mark.parametrize("suffix", [".txt", ".xlsx"])
+@pytest.mark.parametrize("scenario", ["unchanged", "changed", "different_previews"])
+def test_rejoining_alias_keeps_every_successful_preview(tmp_path, monkeypatch, suffix, scenario):
+    from file_toolbox.common.path_map import PathMap
+
+    monkeypatch.chdir(tmp_path)
+    source = Path("甲" + suffix)
+    source.write_bytes(b"old")
+    folder = Path("入口")
+    alias = folder / ".." / source
+    service = ContentReplaceService()
+    rules = [{"type": "simple_replace", "params": {"find": "old", "replace": "new"}}]
+    versions = PathMap([(source, source.stat())])
+    folder.mkdir()
+    if scenario != "unchanged":
+        source.write_bytes(b"old changed")
+    if scenario == "different_previews":
+        versions[alias] = alias.stat()
+
+    office = []
+
+    def replace(paths, *args, source_stats):
+        office.extend(paths)
+        return {"success_count": len(paths), "total_replacements": len(paths), "errors": []}
+
+    monkeypatch.setattr(service._excel_handler, "batch_replace", replace)
+    result = service.execute_replace([alias, source], rules, preview_stats=versions)
+    backups = [p.read_bytes() for p in service._backup_dir.iterdir()]
+    if scenario == "unchanged":
+        assert result == (1, 1, []) and backups == [b"old"]
+        if suffix == ".txt":
+            assert source.read_bytes() == b"new"
+        else:
+            assert office == [alias]
+    else:
+        assert result[:2] == (0, 0)
+        assert len(result[2]) == 1 and "重新预览" in result[2][0]
+        assert not office and not backups and source.read_bytes() == b"old changed"
+
+
+@pytest.mark.parametrize("restore", ["end", "retry", "never"])
+def test_duplicate_points_to_actual_first_after_missing_directory_returns(
+    tmp_path, monkeypatch, restore
+):
+    monkeypatch.chdir(tmp_path)
+    source = Path("甲.xlsx")
+    source.write_bytes(b"740")
+    folder = Path("子目录")
+    first = folder / ".." / source
+    resolve, stat = Path.resolve, Path.stat
+    attempts = 0
+
+    # 模拟 POSIX 对尚未存在的中间目录的处理。其余为真实路径和文件。
+    def strict(path, **kwargs):
+        nonlocal attempts
+        if path == first:
+            attempts += 1
+            if attempts == 2 and restore == "retry":
+                folder.mkdir()
+            if not folder.exists():
+                raise FileNotFoundError(path)
+        return resolve(path, **kwargs)
+
+    def as_posix(path, *args, **kwargs):
+        if path == first and not folder.exists():
+            raise FileNotFoundError(path)
+        return stat(path, *args, **kwargs)
+
+    def inputs():
+        yield first
+        yield source
+        yield source.absolute()
+        if restore == "end":
+            folder.mkdir()
+
+    monkeypatch.setattr(Path, "stat", as_posix)
+    monkeypatch.setattr(Path, "resolve", strict)
+    events = []
+    result = unique_paths(
+        inputs(), on_duplicate=lambda path, origin: events.append((str(path), str(origin)))
+    )
+    if restore == "never":
+        assert list(result) == [first, source]
+        assert events == [(str(source.absolute()), str(source))]
+    else:
+        assert list(result) == [first]
+        assert events == [(str(source), str(first)), (str(source.absolute()), str(first))]

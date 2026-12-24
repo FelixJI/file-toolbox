@@ -1145,3 +1145,46 @@ def test_import_missing_manual_source_retains_error_row(isolated, tmp_path):
     assert [item.path for item in rows] == [missing]
     assert rows[0].error and len(errors) == 1 and str(missing) in errors[0]
     parent.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 目录恢复后的大小写别名")
+def test_rename_restored_alias_only_takes_one_number(isolated, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    source = tmp_path / "Combo.txt"
+    alias = tmp_path / "COMBO.txt"
+    second = tmp_path / "第二件.txt"
+    page = FileRenamerDialog()
+    page._history = JsonHistoryStore(tmp_path / "history")
+    page._svc = FileRenameService(page._history)
+    page.operations = [{"type": "add_prefix", "params": {"text": "复核-"}}]
+
+    def select(files):
+        monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *a: (list(map(str, files)), ""))
+        page.ui.btn_select_files.click()
+        wait_page(page)
+
+    try:
+        select([alias, source])
+        assert len(page._preview_plan) == 2 and not page._ready_count
+        source.write_text("alpha")
+        second.write_text("beta")
+        select([second])
+        assert page._ready_count == 2 and len(page._preview_plan) == 2
+        assert list(map(str, page.selected_files)) == [str(alias), str(second)]
+        assert "重复" in page.ui.preview_hint.text()
+        page.operations = [{"type": "add_number", "params": {"start": 1, "digits": 3}}]
+        page.ui.btn_refresh_preview.click()
+        wait_page(page)
+        assert page._ready_count == 2 and "002" in page._preview_plan[second].target.name
+        monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
+        page._execute()
+        wait_page(page)
+        assert [p.read_text() for p in page.selected_files] == ["alpha", "beta"]
+        (record,) = page._history.get_records("rename")
+        assert len(record["data"]["rename_map"]) == 2
+        undone = page._svc.undo_record(record["id"])
+        assert undone.count == 2 and not undone.messages
+        assert source.read_text() == "alpha" and second.read_text() == "beta"
+    finally:
+        page.close()

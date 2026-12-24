@@ -9,6 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QWidget
 
+from file_toolbox.common.file_utils import unique_paths
 from file_toolbox.common.path_map import PathMap
 from file_toolbox.common.source_labels import source_labels
 from file_toolbox.core.batch_rename import FileRenameService
@@ -38,6 +39,7 @@ class RenamePreviewWorker(QThread):
         super().__init__(parent)
         self.svc = svc
         self.files = list(files)
+        self.sources = self.files
         self.operations = deepcopy(operations)
         self.metadata = PathMap(metadata.items())
         self.cancellation_observed = False
@@ -55,7 +57,12 @@ class RenamePreviewWorker(QThread):
             if not valid:
                 self.failed.emit(message)
                 return
-            plan = self.svc.plan_operations(self.files, self.operations, self._cancel_check)
+            # 离线时不同拼写会各自保留错误行。重连后在分配序号之前再按首次来源核对。
+            if len(self.files) > 1:
+                self.sources = list(unique_paths(self.files, self._cancel_check))
+                if self._cancel_check():
+                    return
+            plan = self.svc.plan_operations(self.sources, self.operations, self._cancel_check)
             labels = source_labels(entry.disk_source or path for path, entry in plan.items())
             rows: list[tuple[list[str], None]] = []
             for path, entry in plan.items():
