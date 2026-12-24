@@ -5,7 +5,7 @@ import hashlib
 import os
 import stat
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from file_toolbox.core.rename_execution import path_key
@@ -308,25 +308,24 @@ def _path_skip(path: Path, excluded: set[str], canonical: Path | None = None) ->
     return _skip_reason(path.name)
 
 
-def iter_scan(
-    roots: RootMap,
-    *,
-    rules: NamingRules | None = None,
-    exclude: Iterable[Path] = (),
-    cancel_check: Callable[[], bool] | None = None,
-) -> Iterator[ScanRecord]:
-    """稳定的根 ID / 逐目录名称顺序；每个来源独立，失败后继续。
+@dataclass(frozen=True, slots=True)
+class _FileEntry:
+    path: Path
+    info: os.stat_result
+    source: SourceRef
+    parents: _DirectoryChain
 
-    每次 yield 可立即更新进度（总量未知）；取消会抛出 ScanCancelled，已交付记录不回收。
-    跳过项或失败目录各计一条记录，不枚举被剪枝的子树。
-    """
+
+def _walk_sources(
+    roots: RootMap,
+    exclude: Iterable[Path],
+    cancel_check: Callable[[], bool] | None,
+) -> Iterator[ScanRecord | _FileEntry]:
     excluded = {
         path_key(location)
         for path in map(normalize_scan_path, exclude)
         for location in (path, canonical_scan_location(path))
     }
-    if rules is not None and any(source.root_id not in roots.paths for source in rules.manual):
-        raise ValueError("人工值引用了未指定的 root_id")
     for root_id, root in roots.paths.items():
         check_cancel(cancel_check)
         # 同时检查用户路径和物理父路径；子项可沿同一比较根定位，不逐个解引用。
@@ -391,11 +390,65 @@ def iter_scan(
                     source, "other", "unavailable", ScanIssue("not_directory", "根不是目录")
                 )
             elif stat.S_ISREG(info.st_mode):
-                record = _scan_file(path, info, source, parents, rules, cancel_check)
-                check_cancel(cancel_check)
-                yield record
+                yield _FileEntry(path, info, source, parents)
             else:
                 yield ScanRecord(
                     source, "other", "skipped", ScanIssue("not_regular", "不是普通文件")
                 )
     check_cancel(cancel_check)
+
+
+class ScanInventory:
+    """仅本轮使用。核对目录枚举后到达的文件和已读文件的常规变动，不再次读正文。"""
+
+    def __init__(self) -> None:
+        self._files: dict[SourceRef, os.stat_result] = {}
+
+    def remember(self, source: SourceRef, info: os.stat_result) -> None:
+        self._files[source] = info
+
+    def first_change(
+        self,
+        roots: RootMap,
+        *,
+        exclude: Iterable[Path],
+        cancel_check: Callable[[], bool],
+    ) -> SourceRef | None:
+        remaining = self._files.copy()
+        for entry in _walk_sources(roots, exclude, cancel_check):
+            if isinstance(entry, ScanRecord):
+                if entry.status != "skipped":
+                    return entry.source
+            elif entry.path.suffix.lower() in DOCUMENT_SUFFIXES:
+                previous = remaining.pop(entry.source, None)
+                if previous is None or not _same_file(previous, entry.info):
+                    return entry.source
+        return next(iter(remaining), None)
+
+
+def iter_scan(
+    roots: RootMap,
+    *,
+    rules: NamingRules | None = None,
+    exclude: Iterable[Path] = (),
+    cancel_check: Callable[[], bool] | None = None,
+    inventory: ScanInventory | None = None,
+) -> Iterator[ScanRecord]:
+    """稳定的根 ID / 逐目录名称顺序；每个来源独立，失败后继续。
+
+    每次 yield 可立即更新进度（总量未知）；取消会抛出 ScanCancelled，已交付记录不回收。
+    跳过项或失败目录各计一条记录，不枚举被剪枝的子树。
+    """
+    if rules is not None and any(source.root_id not in roots.paths for source in rules.manual):
+        raise ValueError("人工值引用了未指定的 root_id")
+    for entry in _walk_sources(roots, exclude, cancel_check):
+        if isinstance(entry, ScanRecord):
+            yield entry
+            continue
+        record = _scan_file(
+            entry.path, entry.info, entry.source, entry.parents, rules, cancel_check
+        )
+        check_cancel(cancel_check)
+        if inventory is not None and record.status == "ok":
+            inventory.remember(entry.source, entry.info)
+        yield record

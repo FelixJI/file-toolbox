@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, QRect, QSize, Qt
 from PySide6.QtGui import QResizeEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -17,11 +17,14 @@ from PySide6.QtWidgets import (
     QDialog,
     QHBoxLayout,
     QLabel,
+    QLayout,
+    QLayoutItem,
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QSplitter,
     QStackedWidget,
+    QStyle,
     QVBoxLayout,
     QWidget,
 )
@@ -172,6 +175,97 @@ class ReviewWorkspace(QWidget):
         current = self.stack.currentWidget()
         if current is not None:
             current.show()
+
+
+class FlowLayout(QLayout):
+    """常驻动作栏布局：放得下时一行排开，窄窗口按可用宽度自动折行（沿用 Qt 手册 Flow Layout 的做法）。
+
+    最小宽度只取决于最宽的一项，不再撑大页面（主窗口在窄窗套滚动区，横向不该出现滚动条）；
+    高度随行数变化，经 heightForWidth 告知外层布局；隐藏的项（如「取消」）不占位。
+    动态入口（AI/本地增强）用 addWidget 追加在常驻按钮之后，与原布局中「取消」之后的插入位置一致。"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setContentsMargins(0, 0, 0, 0)
+        self._items: list[QLayoutItem] = []
+
+    def addItem(self, item: QLayoutItem) -> None:
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def expandingDirections(self) -> Qt.Orientation:
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def heightForWidth(self, width: int) -> int:
+        return self._arrange(QRect(0, 0, width, 0), dry_run=True)
+
+    def setGeometry(self, rect: QRect) -> None:
+        super().setGeometry(rect)
+        self._arrange(rect, dry_run=False)
+
+    def sizeHint(self) -> QSize:
+        """偏好宽度是一行排开的总宽（与原单行布局相同）；更窄时按 heightForWidth 折行。"""
+        items = [item for item in self._items if not item.isEmpty()]
+        width = sum(item.sizeHint().width() for item in items) + self._spacing() * max(
+            len(items) - 1, 0
+        )
+        height = max((item.sizeHint().height() for item in items), default=0)
+        margins = self.contentsMargins()
+        return QSize(width, height) + QSize(
+            margins.left() + margins.right(), margins.top() + margins.bottom()
+        )
+
+    def minimumSize(self) -> QSize:
+        size = QSize()
+        for item in self._items:
+            if not item.isEmpty():
+                size = size.expandedTo(item.minimumSize())
+        margins = self.contentsMargins()
+        return size + QSize(margins.left() + margins.right(), margins.top() + margins.bottom())
+
+    def _spacing(self, vertical: bool = False) -> int:
+        widget = self.parentWidget()
+        if widget is not None:
+            metric = (
+                QStyle.PixelMetric.PM_LayoutVerticalSpacing
+                if vertical
+                else QStyle.PixelMetric.PM_LayoutHorizontalSpacing
+            )
+            value = widget.style().pixelMetric(metric)
+            if value >= 0:
+                return value
+        return 6
+
+    def _arrange(self, rect: QRect, *, dry_run: bool) -> int:
+        """逐项排布：放不下就换行；dry_run 只算高度（heightForWidth），不改任何子项几何。"""
+        margins = self.contentsMargins()
+        area = rect.adjusted(margins.left(), margins.top(), -margins.right(), -margins.bottom())
+        gap, vgap = self._spacing(), self._spacing(vertical=True)
+        x, y, line_height = area.x(), area.y(), 0
+        for item in self._items:
+            if item.isEmpty():
+                continue
+            hint = item.sizeHint()
+            if line_height and x + hint.width() > area.right() + 1:
+                x = area.x()
+                y += line_height + vgap
+                line_height = 0
+            if not dry_run:
+                item.setGeometry(QRect(QPoint(x, y), hint))
+            x += hint.width() + gap
+            line_height = max(line_height, hint.height())
+        return y + line_height - rect.y() + margins.bottom()
 
 
 class AiPreviewDialog(QDialog):

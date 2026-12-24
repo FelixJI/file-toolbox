@@ -102,6 +102,7 @@ from file_toolbox.gui.dialogs.document_ai_batch_dialog import DocumentAIBatchDia
 from file_toolbox.gui.dialogs.document_augment_dialog import DocumentAugmentDialog
 from file_toolbox.gui.dialogs.document_batch_panels import (
     AiPreviewDialog,
+    FlowLayout,
     ReviewWorkspace,
     group_caption,
     member_caption,
@@ -112,6 +113,7 @@ from file_toolbox.gui.dialogs.document_batch_relations_panel import (
     RelationsCoordinator,
     _facts,
 )
+from file_toolbox.gui.dialogs.document_batch_resume import ResumePreviewDialog, visible_text
 from file_toolbox.gui.task_lifecycle import TaskLifecycle
 from file_toolbox.gui.workers.document_ai_batch_worker import BatchContext
 from file_toolbox.gui.workers.document_augment_worker import (
@@ -122,9 +124,13 @@ from file_toolbox.gui.workers.document_augment_worker import (
 from file_toolbox.gui.workers.document_batch_worker import (
     DocumentBatchWorker,
     Job,
+    ResumeConflict,
+    ResumeOutcome,
     ReviewOutcome,
     ScopeOutcome,
     SendOutcome,
+    confirm_resume_job,
+    resume_job,
     scope_job,
     send_job,
 )
@@ -187,6 +193,7 @@ _WIDGET_NAMES = (
     "btn_scan",
     "btn_load_decisions",
     "btn_save_decisions",
+    "btn_resume",
     "btn_preview",
     "btn_export",
     "btn_cancel",
@@ -260,6 +267,7 @@ class DocumentBatchTab(QWidget):
         self._input_revision = 0
         self._revision = 0
         self._pending: tuple[str, int, Path | None] | None = None
+        self._resume_ready: ResumeOutcome | None = None
         self._rules_text = ""
         # 原文预览：每次请求递增令牌；结果回传时必须仍匹配当前令牌、输入修订号与所选来源。
         self._preview_token = 0
@@ -341,27 +349,34 @@ class DocumentBatchTab(QWidget):
         self._build_report_step()
         self.steps.currentChanged.connect(self._step_changed)
 
-        # 动作栏常驻：扫描/决定/预览/执行/取消在各步骤都可达，历史契约不变。
-        actions = QHBoxLayout()
+        # 动作栏常驻：扫描/决定/预览/执行/取消在各步骤都可达，历史契约不变；
+        # 宽时一行排开，窄窗口自动折行而不撑大页面。
         self.btn_scan = QPushButton("扫描并审阅")
         self.btn_load_decisions = QPushButton("加载决定…")
         self.btn_save_decisions = QPushButton("保存决定…")
+        self.btn_load_decisions.setToolTip(
+            "恢复与当前材料完全匹配的决定。有补件或改动时请用“续审”。"
+        )
+        self.btn_resume = QPushButton("续审…")
+        self.btn_resume.setToolTip(
+            "补件或材料有改动时，先重新扫描，再选择旧决定。核对哪些组可以保留后，再应用到草稿。"
+        )
         self.btn_preview = QPushButton("导出预览")
         self.btn_export = QPushButton("执行导出")
         self.btn_cancel = QPushButton("取消")
         self.btn_cancel.setVisible(False)
+        self._actions = FlowLayout()
+        root.addLayout(self._actions)
         for button in (
             self.btn_scan,
             self.btn_load_decisions,
             self.btn_save_decisions,
+            self.btn_resume,
             self.btn_preview,
             self.btn_export,
             self.btn_cancel,
         ):
-            actions.addWidget(button)
-        actions.addStretch(1)
-        self._actions = actions
-        root.addLayout(actions)
+            self._actions.addWidget(button)
         self.lbl_status = QLabel("先添加来源根并扫描；导出前必须预览并确认。")
         self.lbl_status.setWordWrap(True)
         root.addWidget(self.lbl_status)
@@ -609,6 +624,7 @@ class DocumentBatchTab(QWidget):
         self.btn_scan.clicked.connect(self._scan)
         self.btn_load_decisions.clicked.connect(self._load_decisions)
         self.btn_save_decisions.clicked.connect(self._save_decisions)
+        self.btn_resume.clicked.connect(self._resume)
         self.btn_preview.clicked.connect(self._preview)
         self.btn_export.clicked.connect(self._execute)
         self.btn_cancel.clicked.connect(self._task.cancel)
@@ -860,7 +876,11 @@ class DocumentBatchTab(QWidget):
         self._task.report_result(self.sender(), message, success=False)
         if not self._task.closing:
             self.lbl_status.setText(f"失败：{message}")
-            QMessageBox.critical(self, "文档整理失败", message)
+            pending = self._pending[0] if self._pending is not None else None
+            title = {"resume": "无法续审", "resume_apply": "续审未应用"}.get(
+                pending or "", "文档整理失败"
+            )
+            QMessageBox.critical(self, title, message)
 
     def _on_worker_finished(self) -> None:
         """结果不释放线程；只消费当前 worker 的真实 finished，恢复按钮/续接关闭。"""
@@ -880,9 +900,13 @@ class DocumentBatchTab(QWidget):
         # 只有范围构建任务自己收尾才续接发送；关系对话框线程的 finished 不得触发 AI 发送。
         if pending is not None and pending[0] == "ai_scope" and self._ai_scope is not None:
             self._ai_send()
+        elif pending is not None and pending[0] == "resume" and self._resume_ready is not None:
+            # 必须先释放预览线程，再弹窗或启动第二次只读核对。
+            ready, self._resume_ready = self._resume_ready, None
+            self._show_resume(ready, pending[1])
 
     def _stale(self, kind: str, revision: int) -> bool:
-        # 扫描、AI 范围与发送只取决于输入（根/规则/配置/人工分类），决定变化不作废它们。
+        # 续审会替换草稿，预览和确认都绑定人工决定的修订号。
         current = (
             self._input_revision if kind in ("review", "ai_scope", "ai_send") else self._revision
         )
@@ -904,9 +928,11 @@ class DocumentBatchTab(QWidget):
         self.btn_scan.setEnabled(idle)
         self.btn_load_decisions.setEnabled(reviewed)
         self.btn_save_decisions.setEnabled(reviewed)
+        self.btn_resume.setEnabled(reviewed)
         self.btn_preview.setEnabled(reviewed)
         self.btn_export.setEnabled(current)
         self.btn_cancel.setVisible(not idle)
+        self._actions.invalidate()  # 「取消」只在忙碌时占位
         self._sync_ai_entry(reviewed)
         self._sync_augment_entry(reviewed)
         if self._augment_dialog is not None:
@@ -1207,6 +1233,131 @@ class DocumentBatchTab(QWidget):
         self.lbl_status.setText(f"人工决定已保存到 {path}。")
         return True
 
+    # ------------------------------------------------------------- 续审
+    def _resume_bound(self, review: _Review, decisions: ReviewDecisions, revision: int) -> bool:
+        """续审预览及其确认只对打开时的扫描、决定与输入修订号有效：任一变化都不得套用旧预览。"""
+        return (
+            not self._task.closing
+            and self._review is review
+            and self._decisions is decisions
+            and self._revision == revision
+            and self.edt_rules.text().strip() == self._rules_text
+            and not self._task.busy
+        )
+
+    def _resume(self) -> None:
+        """补件或改动材料后，按当前扫描预览旧决定能保留多少人工选择。"""
+        current = self._require_review()
+        if current is None or self._rules_stale():
+            return
+        review, decisions = current
+        revision = self._revision
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择要续审的旧人工决定", self._last_dir(), "JSON (*.json)"
+        )
+        if not path:
+            return
+        # 文件对话框是模态嵌套循环：期间后台任务可能已换掉扫描或决定，不再按打开时的绑定续审。
+        if not self._resume_bound(review, decisions, revision):
+            QMessageBox.warning(
+                self,
+                "续审已中止",
+                "选择文件期间输入、扫描或人工决定已变更；未续审，当前工作保持不变。",
+            )
+            return
+        self._start(
+            "resume",
+            revision,
+            "按旧决定预览续审",
+            resume_job(review.roots, review.report, Path(path)),
+        )
+
+    @staticmethod
+    def _resume_notes(decisions: ReviewDecisions, review: _Review) -> list[str]:
+        """当前草稿里有会被续审替换掉的内容时先说明，避免确认后才发现丢失。"""
+        notes: list[str] = []
+        if decisions != draft_decisions(review.report):
+            notes.append("当前草稿有人工修改，应用后会被替换。如需保留，请先取消并另存决定。")
+        if decisions.ai_fields or decisions.relations:
+            notes.append(
+                f"注意：当前草稿中已采纳的 AI 字段 {len(decisions.ai_fields)} 条、材料关系 "
+                f"{len(decisions.relations)} 条不会带入续审草稿。"
+            )
+        return notes
+
+    def _on_resumed(self, result: ResumeOutcome, revision: int) -> None:
+        if self._stale("resume", revision):
+            return
+        self._resume_ready = result
+        self._task.report_result(
+            self.sender(),
+            f"续审预览：保留 {result.plan.retained_groups} 组，{result.plan.pending_groups} 组待定",
+        )
+
+    def _show_resume(self, result: ResumeOutcome, revision: int) -> None:
+        review, decisions = self._review, self._decisions
+        if (
+            review is None
+            or decisions is None
+            or review.report is not result.report
+            or not self._resume_bound(review, decisions, revision)
+        ):
+            return
+        notes = self._resume_notes(decisions, review)
+        notes.append(f"旧决定文件　{visible_text(str(result.path))}")
+        dialog = ResumePreviewDialog(result.plan, notes, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            self.lbl_status.setText("已取消续审；当前人工决定未变。")
+            return
+        if not self._resume_bound(review, decisions, revision):
+            QMessageBox.warning(
+                self,
+                "续审未应用",
+                "预览期间输入、扫描或人工决定已变更；未应用续审草稿，当前工作保持不变。请重新续审。",
+            )
+            return
+        rules_path = Path(self._rules_text) if self._rules_text else None
+        self._start(
+            "resume_apply",
+            revision,
+            "确认续审草稿",
+            confirm_resume_job(review.roots, review.rules, rules_path, result),
+        )
+
+    def _on_resume_checked(self, result: ResumeOutcome | ResumeConflict, revision: int) -> None:
+        if self._stale("resume_apply", revision):
+            return
+        if self._task.closing:
+            self._task.report_result(self.sender(), "未应用续审草稿", cancelled=True)
+            return
+        if isinstance(result, ResumeConflict):
+            source = result.source
+            name = visible_text(f"{source.root_id}:{source.relative_path}")
+            message = f"{name} {result.reason}；请重新扫描后再续审。当前人工决定未变。"
+        elif (
+            self._review is None
+            or self._review.report is not result.report
+            or self.edt_rules.text().strip() != self._rules_text
+        ):
+            message = "扫描或命名规则已改变，请重新扫描后再续审。"
+        else:
+            self._apply_resume(result)
+            return
+        self._task.report_result(self.sender(), message, success=False)
+        self.lbl_status.setText("续审未应用，请重新扫描。")
+        QMessageBox.warning(self, "续审未应用", message.replace("<", "\\u003c"))
+
+    def _apply_resume(self, result: ResumeOutcome) -> None:
+        plan = result.plan
+        self._task.report_result(self.sender(), f"已应用续审草稿，{plan.pending_groups} 组待定")
+        self._decisions = plan.decisions
+        self._changed()  # 和手工改组一样，原导出预览与依赖旧决定的结果失效。
+        self._refresh_table()
+        self.lbl_status.setText(
+            f"已应用续审草稿。共 {len(plan.decisions.groups)} 组，{plan.pending_groups} 组待定。"
+            "决定未自动保存。请核对后另存决定，导出前重新预览。"
+        )
+
     # ------------------------------------------------------------ AI 建议
     def _service(self) -> ServiceConfig | None:
         """设置里已启用的文档 AI 服务；未启用、配置无效或读不到设置时为 None（不猜测、不探测）。"""
@@ -1232,10 +1383,12 @@ class DocumentBatchTab(QWidget):
             self._drop_batch("AI 服务配置已变更", keep_sets=True)
         if service is None:
             if self.btn_ai_batch is not None:
+                self._actions.removeWidget(self.btn_ai_batch)
                 self.btn_ai_batch.setParent(None)
                 self.btn_ai_batch.deleteLater()
                 self.btn_ai_batch = None
             if self.btn_ai is not None:
+                self._actions.removeWidget(self.btn_ai)
                 self.btn_ai.setParent(None)
                 self.btn_ai.deleteLater()
                 self.btn_ai = None
@@ -1246,7 +1399,7 @@ class DocumentBatchTab(QWidget):
             self.btn_ai = QPushButton("请求 AI 建议…")
             self.btn_ai.setObjectName("btn_ai")
             self.btn_ai.clicked.connect(self._ai_request)
-            self._actions.insertWidget(self._actions.count() - 1, self.btn_ai)
+            self._actions.addWidget(self.btn_ai)
         if self._ai_panel is None:
             self._build_ai_panel()
         assert self._ai_panel is not None
@@ -1259,7 +1412,7 @@ class DocumentBatchTab(QWidget):
                 "为选中的每个文件各发一个请求：先看逐项预览，确认选择与预算后才发送；失败项可单独重跑"
             )
             self.btn_ai_batch.clicked.connect(self._ai_batch)
-            self._actions.insertWidget(self._actions.count() - 1, self.btn_ai_batch)
+            self._actions.addWidget(self.btn_ai_batch)
         self.btn_ai_batch.setEnabled(reviewed)
 
     # ------------------------------------------------------------------ 本地增强
@@ -1273,7 +1426,7 @@ class DocumentBatchTab(QWidget):
                 f"请先在列表中多选文件（最多 {MAX_SELECTION} 项）；结果只读"
             )
             button.clicked.connect(self._augment)
-            self._actions.insertWidget(self._actions.count() - 1, button)
+            self._actions.addWidget(button)
             self.btn_augment = button
         self.btn_augment.setEnabled(reviewed)
 
@@ -2296,6 +2449,8 @@ class DocumentBatchTab(QWidget):
                 "review": "扫描已取消；可修正输入后重新扫描。",
                 "ai_scope": "已取消构建 AI 发送范围；未发出任何请求。",
                 "ai_send": "AI 请求已取消；未采纳任何建议，可重新请求。",
+                "resume": "续审预览已取消；当前人工决定未变。",
+                "resume_apply": "已取消核对，未应用续审草稿。当前人工决定未变。",
             }.get(kind, "预览已取消。")
         if not self._task.closing:
             self.lbl_status.setText(message)
@@ -2305,7 +2460,12 @@ class DocumentBatchTab(QWidget):
         if self._pending is None or not self._task.accepts(sender):
             return
         kind, revision, _ = self._pending
-        if result is None:
+        # 续审仍未提交，接受取消后不能消费排队的预览或替换人工决定。
+        if result is None or (
+            kind in ("resume", "resume_apply")
+            and isinstance(sender, DocumentBatchWorker)
+            and sender.cancel_requested
+        ):
             self._on_cancelled(kind)
         elif kind == "review" and isinstance(result, ReviewOutcome):
             self._on_reviewed(result, revision)
@@ -2315,6 +2475,10 @@ class DocumentBatchTab(QWidget):
             self._on_ai_scoped(result, revision)
         elif kind == "ai_send" and isinstance(result, SendOutcome):
             self._on_ai_sent(result, revision)
+        elif kind == "resume" and isinstance(result, ResumeOutcome):
+            self._on_resumed(result, revision)
+        elif kind == "resume_apply" and isinstance(result, (ResumeOutcome, ResumeConflict)):
+            self._on_resume_checked(result, revision)
         elif kind == COMPARE_KIND:
             # 由页面槽以 self.sender() 上报任务中心：Coordinator 自己不是信号接收者。
             self._relations.compared(result, revision, sender)
