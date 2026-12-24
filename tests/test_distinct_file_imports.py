@@ -513,7 +513,7 @@ def test_rejoining_alias_keeps_every_successful_preview(tmp_path, monkeypatch, s
         assert not office and not backups and source.read_bytes() == b"old changed"
 
 
-@pytest.mark.parametrize("restore", ["end", "retry", "never"])
+@pytest.mark.parametrize("restore", ["end", "retry", "callback", "never"])
 def test_duplicate_points_to_actual_first_after_missing_directory_returns(
     tmp_path, monkeypatch, restore
 ):
@@ -547,16 +547,140 @@ def test_duplicate_points_to_actual_first_after_missing_directory_returns(
         yield source.absolute()
         if restore == "end":
             folder.mkdir()
+        if restore == "callback":
+            yield other
+            yield other
 
     monkeypatch.setattr(Path, "stat", as_posix)
     monkeypatch.setattr(Path, "resolve", strict)
     events = []
-    result = unique_paths(
-        inputs(), on_duplicate=lambda path, origin: events.append((str(path), str(origin)))
-    )
-    if restore == "never":
+    other = Path("乙.xlsx")
+    other.write_bytes(b"230")
+
+    def report(path, origin):
+        events.append((str(path), str(origin)))
+        if path == other:
+            folder.mkdir()
+
+    result = unique_paths(inputs(), on_duplicate=report)
+    if restore == "callback":
+        assert list(result) == [first, other]
+        assert sorted(events) == sorted(
+            [
+                (str(other), str(other)),
+                (str(source), str(first)),
+                (str(source.absolute()), str(first)),
+            ]
+        )
+    elif restore == "never":
         assert list(result) == [first, source]
         assert events == [(str(source.absolute()), str(source))]
     else:
         assert list(result) == [first]
         assert events == [(str(source), str(first)), (str(source.absolute()), str(first))]
+
+
+def test_cancel_after_a_resolved_path_goes_offline_returns_it_only_once(tmp_path, monkeypatch):
+    from file_toolbox.common import file_utils
+
+    source = tmp_path / "月报.txt"
+    source.write_bytes(b"740")
+    resolve = file_utils.resolved_input
+    probed = []
+
+    def sometimes_offline(path):
+        probed.append(path)
+        if len(probed) == 2:
+            raise OSError("目录临时离线")
+        return resolve(path)
+
+    monkeypatch.setattr(file_utils, "resolved_input", sometimes_offline)
+    paths = [source, source, tmp_path / "未访问.txt"]
+    assert list(unique_paths(paths, lambda: len(probed) >= 2)) == [source]
+    assert probed == [source, source]
+
+
+@pytest.mark.parametrize("suffix", [".txt", ".xlsx"])
+def test_replace_requires_coverage_and_can_retry_an_explicit_preview_failure(
+    tmp_path, monkeypatch, suffix
+):
+    monkeypatch.chdir(tmp_path)
+    original, dropped, failed = [tmp_path / (name + suffix) for name in ("甲", "乙", "丙")]
+    original.write_bytes(b"old one")
+    dropped.write_bytes(b"old changed")
+    failed.write_bytes(b"old recovered")
+    versions = {original: original.stat(), failed: None}
+    service = ContentReplaceService()
+    rules = [{"type": "simple_replace", "params": {"find": "old", "replace": "new"}}]
+    office = []
+
+    def replace(paths, *args, source_stats):
+        office.extend(paths)
+        return {"success_count": len(paths), "total_replacements": len(paths), "errors": []}
+
+    monkeypatch.setattr(service._excel_handler, "batch_replace", replace)
+    result = service.execute_replace([original, dropped, failed], rules, preview_stats=versions)
+    assert result[:2] == (2, 2)
+    assert len(result[2]) == 1 and dropped.name in result[2][0] and "重新预览" in result[2][0]
+    assert dropped.read_bytes() == b"old changed"
+    assert sorted(p.read_bytes() for p in service._backup_dir.iterdir()) == [
+        b"old one",
+        b"old recovered",
+    ]
+    if suffix == ".txt":
+        assert original.read_bytes() == b"new one" and failed.read_bytes() == b"new recovered"
+    else:
+        assert office == [original, failed]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 8.3 短名与长名")
+@pytest.mark.parametrize("lookup", ["short", "denied"])
+def test_short_name_recovery_does_not_report_a_discarded_source(tmp_path, monkeypatch, lookup):
+    import win32api
+
+    monkeypatch.chdir(tmp_path)
+    source = Path("VAT-March.TxT")
+    alias = Path("入口") / "VAT-MA~1.TXT"
+    other = Path("补件.txt")
+    source.write_bytes(b"740")
+    other.write_bytes(b"230")
+    restored = False
+    realpath, stat = os.path.realpath, Path.stat
+
+    # 模拟目录在另一条提示时恢复，卷可能不允许查询短名。
+    def resolve(path, **kwargs):
+        if str(path) == str(alias):
+            if restored:
+                path = source
+            elif kwargs.get("strict"):
+                raise FileNotFoundError(alias)
+        return realpath(path, **kwargs)
+
+    def read(path, *args, **kwargs):
+        return stat(source if path == alias and restored else path, *args, **kwargs)
+
+    def short_name(path):
+        if Path(path).name == source.name:
+            if lookup == "denied":
+                raise win32api.error(5, "GetShortPathName", "拒绝访问")
+            return str(Path(path).with_name(alias.name))
+        return path
+
+    events = []
+
+    def report(path, first):
+        nonlocal restored
+        events.append((str(path), str(first)))
+        if path == other:
+            restored = True
+
+    monkeypatch.setattr(os.path, "realpath", resolve)
+    monkeypatch.setattr(Path, "stat", read)
+    monkeypatch.setattr(win32api, "GetShortPathName", short_name)
+    kept = expand_files(
+        [alias, source, source.absolute(), other, other], None, False, on_duplicate=report
+    )
+    assert kept == [alias, other]
+    assert sorted(events) == sorted(
+        [(str(other), str(other)), (str(source), str(alias)), (str(source.absolute()), str(alias))]
+    )

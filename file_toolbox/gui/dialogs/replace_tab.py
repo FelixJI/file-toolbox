@@ -82,7 +82,7 @@ class ContentReplaceDialog(OperationDialog):
     # 的变更挂起为 _preview_pending,同样等真实 finished 后重跑。
     def _clear_preview(self) -> None:
         self._confirmation_note = ""
-        self._preview_stats = PathMap[stat_result]()
+        self._preview_stats = PathMap[stat_result | None]()
         super()._clear_preview()
 
     def _do_refresh_preview(self) -> None:
@@ -151,6 +151,11 @@ class ContentReplaceDialog(OperationDialog):
         if failed:
             summary += f"，失败 {failed} 个"
         summary += "。"
+        removed = 0
+        if apply_result and sender is not None and not cancellation_observed(sender):
+            removed = len(self.selected_files) - len(result)
+            if removed:
+                summary += f"已保留首次选择，合并 {removed} 个重复项。"
         if estimated:
             summary += "Word 和 Excel 的匹配数为估算值。"
         if not apply_result:
@@ -164,14 +169,14 @@ class ContentReplaceDialog(OperationDialog):
         )
         self.ui.btn_cancel.setEnabled(False)
         if apply_result:
+            if removed and not self._sync_preview_files(list(result)):
+                return
             if cancellation_observed(sender):
                 summary = "已取消，仅显示已检查的文件。请刷新预览后再执行。" + summary
             elif changes or estimated:
                 self._preview_snapshot = self._requested_snapshot or self._inputs()
                 self._preview_stats = PathMap(
-                    (path, row["source_stat"])
-                    for path, row in result.items()
-                    if "source_stat" in row
+                    (path, row.get("source_stat")) for path, row in result.items()
                 )
                 self._confirmation_note = summary
                 if failed:

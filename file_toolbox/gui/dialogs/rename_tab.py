@@ -145,15 +145,8 @@ class FileRenamerDialog(OperationDialog):
         removed = 0
         if isinstance(sender, RenamePreviewWorker) and self._requested_snapshot is not None:
             removed = len(self.selected_files) - len(sender.sources)
-            if removed:
-                # 只有冻结输入仍匹配且任务成功结束时才同步列表，确保确认与撤销指向同一件。
-                snapshot = list(sender.sources), self._requested_snapshot[1]
-                self.selected_files = list(sender.sources)
-                self._file_metadata = PathMap()
-                if not self._matches_inputs(snapshot):
-                    self._refresh_preview()
-                    return
-                self._requested_snapshot = snapshot
+            if removed and not self._sync_preview_files(list(sender.sources)):
+                return
         self._preview_snapshot = self._requested_snapshot
         self._ready_count = ready
         unchanged = len(rows) - ready - invalid

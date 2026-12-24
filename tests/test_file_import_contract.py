@@ -1230,3 +1230,42 @@ def test_rename_preview_reuses_confirmed_leaf_names(isolated, tmp_path, monkeypa
     assert rows[0][0][0] == "甲/流水-0.txt" and rows[12][0][0] == "乙/流水-0.txt"
     assert len(lookups) <= 2 and all(p in (tmp_path / "甲", tmp_path / "乙") for p in lookups)
     parent.close()
+
+
+def test_replace_confirms_only_the_files_in_the_refreshed_preview(isolated, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    alias, other = Path("甲.txt"), Path("乙.txt")
+    alias.write_bytes(b"old")
+    other.write_bytes(b"old ok")
+    failed = Path("补件.txt")
+    page = ContentReplaceDialog()
+    page.operations = [{"type": "simple_replace", "params": {"find": "old", "replace": "new"}}]
+    # 初选时两条入口尚未能合并，刷新预览时重新可读。
+    page.selected_files = [alias, alias.absolute(), other, failed]
+    asked = []
+
+    def confirm(parent, title, body, *args):
+        asked.append(body)
+        alias.write_bytes(b"old changed")
+        failed.write_bytes(b"old recovered")
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    try:
+        page.ui.btn_refresh_preview.click()
+        wait_page(page)
+        assert page.ui.table_preview.model().rowCount() == 3
+        assert list(map(str, page.selected_files)) == list(map(str, [alias, other, failed]))
+        assert "重复" in page.ui.preview_hint.text()
+        page.ui.btn_execute.click()
+        wait_page(page)
+        (body,) = asked
+        assert "预览 3 个" in body and "对 3 个文件" in body and "重新尝试" in body
+        assert alias.read_bytes() == b"old changed"
+        assert other.read_bytes() == b"new ok" and failed.read_bytes() == b"new recovered"
+        assert sorted(p.read_bytes() for p in page._svc._backup_dir.iterdir()) == [
+            b"old ok",
+            b"old recovered",
+        ]
+    finally:
+        page.close()

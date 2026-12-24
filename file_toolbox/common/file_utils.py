@@ -141,7 +141,7 @@ class ResolvedSpellings:
     def key(self, resolved: str, *, register: bool = True) -> str:
         if sys.platform != "darwin":
             return resolved
-        name = _mac_name(resolved)
+        name = _fold_name(resolved)
         group = self._groups.get(name, [])
         for known in group:
             if known == resolved:
@@ -157,7 +157,7 @@ class ResolvedSpellings:
         return resolved
 
 
-def _mac_name(name: str) -> str:
+def _fold_name(name: str) -> str:
     return unicodedata.normalize("NFD", name).casefold()
 
 
@@ -172,8 +172,8 @@ def _same_entry(first: Path, other: Path) -> bool:
         return False
     if first.name == other.name:
         return True
-    name = _mac_name(first.name)
-    return sum(_mac_name(p.name) == name for p in first.parent.iterdir()) == 1
+    name = _fold_name(first.name)
+    return sum(_fold_name(p.name) == name for p in first.parent.iterdir()) == 1
 
 
 class InputPaths:
@@ -187,7 +187,9 @@ class InputPaths:
     def first(self, key: str) -> Path | None:
         return self._resolved.get(self._aliases.key(key, register=False))
 
-    def remember(self, path: Path, key: str | None) -> Path | None:
+    def remember(
+        self, path: Path, key: str | None, *, prefix: "InputPaths | None" = None
+    ) -> Path | None:
         """登记实际接受的路径，返回它之前的首次输入。允许同批中路径重新可读。"""
         absolute = path_spelling(str(path.absolute()))
         if key is None:
@@ -197,16 +199,21 @@ class InputPaths:
                 canonical = absolute
         else:
             canonical = self._aliases.key(key)
-            if canonical in self._resolved:
-                first = self._resolved[canonical]
+            first = self._resolved.get(canonical)
+            if first is None and prefix is not None:
+                first = prefix.first(key)
+            if first is not None:
                 self._resolved[key] = first
                 return first
 
         # 非严格 realpath 只用于找出可能相同的路径。例如 POSIX 下
         # 缺失/../日报.txt 无法打开，不能因此吞掉有效的 日报.txt。
-        fold = _mac_name if sys.platform == "darwin" else os.path.normcase
+        fold = _fold_name if sys.platform == "darwin" else os.path.normcase
         names = dict.fromkeys((fold(absolute), fold(canonical)))
-        match = self._prior_input(names, path, key is None)
+        # 可取消的扫描还须匹配已交付的前缀，包括同一路径第二次访问时掉线的情况。
+        match = prefix._prior_input(names, path, True) if prefix and key is None else None
+        if match is None:
+            match = self._prior_input(names, path, key is None)
         if key is not None:
             self._resolved[key] = match or path
         if match is None:
@@ -240,6 +247,16 @@ def unique_paths(
         yield path
 
 
+def _short_name(key: str) -> str | None:
+    """Windows 的可选短名只用于推迟不确定的通知，不作为文件去重依据。"""
+    import win32api
+
+    try:
+        return _fold_name(Path(win32api.GetShortPathName(key)).name)
+    except win32api.error:
+        return None
+
+
 def unique_inputs(
     paths: Iterable[Path],
     cancel_check: Callable[[], bool] | None = None,
@@ -264,11 +281,7 @@ def unique_inputs(
             continue
 
         # 缺件可能是后续条目的首次来源。只有中途取消才使用初选时的结果。
-        first = None
-        if scanned is not None:
-            first = seen.first(key) if key is not None else None
-            if first is None:
-                first = scanned.remember(path, key)
+        first = scanned.remember(path, key, prefix=seen) if scanned is not None else None
         pending.append((path, key, first))
 
     # 末项复核也可能补回前面的文件。全部复核结束后才按原顺序交付这一段。
@@ -283,19 +296,28 @@ def unique_inputs(
     if on_duplicate and any(key is None for _, key, _ in pending):
         # 通知其它文件的重复项时用户也可能补件。涉及未确认路径的提示留到交付时。
         provisional = InputPaths()
-        offline: set[str] = set()
+        uncertain: set[str] = set()
+        short_names: dict[str, str | None] = {}
         for index, (path, key, _) in enumerate(pending):
             if cancel_check and cancel_check():
                 yield from _already_scanned(pending)
                 return
-            first = seen.first(key) if key is not None else None
-            if first is None:
-                first = provisional.remember(path, key)
             if key is None:
-                offline.add(str(path))
-            elif first is not None and str(first) not in offline:
-                on_duplicate(path, first)
-                reported.add(index)
+                uncertain.add(_fold_name(path.name))
+                continue
+            first = provisional.remember(path, key, prefix=seen)
+            if first is None:
+                continue
+            # 目录恢复会改变同名文件的首次来源。近似拼写只推迟提示，不决定去重。
+            if not uncertain.isdisjoint(_fold_name(p.name) for p in (first, path, Path(key))):
+                continue
+            if uncertain and sys.platform == "win32":
+                if key not in short_names:
+                    short_names[key] = _short_name(key)
+                if short_names[key] is None or short_names[key] in uncertain:
+                    continue
+            on_duplicate(path, first)
+            reported.add(index)
 
     for index, (path, key, _) in enumerate(pending):
         if index in reported:

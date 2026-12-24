@@ -117,14 +117,14 @@ class ReplaceExecuteWorker(_ReplaceWorker):
         keep_new_format: bool = False,
         parent: QWidget | None = None,
         *,
-        preview_stats: Mapping[Path, stat_result] | None = None,
+        preview_stats: Mapping[Path, stat_result | None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._svc = svc
         self._files = list(files)
         self._operations = deepcopy(operations)
         self._keep_new_format = keep_new_format
-        self._preview_stats = PathMap[stat_result]((preview_stats or {}).items())
+        self._preview_stats = PathMap[stat_result | None]((preview_stats or {}).items())
         self._processed = 0
         self.cancellation_uncertain = False
         self.all_inputs_written = False

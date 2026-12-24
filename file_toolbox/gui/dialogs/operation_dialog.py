@@ -226,6 +226,20 @@ class OperationDialog(QDialog, BatchDialogMixin):
             )
         )
 
+    def _sync_preview_files(self, sources: list[Path]) -> bool:
+        """完整预览合并恢复可读的重复项后，列表和确认使用同一组文件。"""
+        if self._requested_snapshot is None:
+            return False
+        snapshot = sources, self._requested_snapshot[1]
+        self.selected_files = list(sources)
+        self._file_metadata.clear()
+        if not self._matches_inputs(snapshot):
+            # 列表重置期间仍可能收到新的规则或文件。
+            self._refresh_preview()
+            return False
+        self._requested_snapshot = snapshot
+        return True
+
     def _confirm_execution(self, title: str, message: str, inputs: _Inputs) -> bool:
         # 模态框内可以开始并结束新一轮预览。同一组路径和规则也可能出现新的结果。
         preview = self._preview_snapshot

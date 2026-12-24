@@ -46,8 +46,12 @@ from file_toolbox.core.output_file import commit_numbered_output
 class _PreviewVersions:
     """缺件补回后多行可能指向同一文件。任一已预览版本变化，都要重新确认。"""
 
-    def __init__(self, versions: Mapping[Path, stat_result] | None) -> None:
-        self._groups = PathMap((path, [info]) for path, info in (versions or {}).items())
+    def __init__(self, versions: Mapping[Path, stat_result | None] | None) -> None:
+        self._guarded = bool(versions)
+        # 只有明确列在预览中的失败行能无版本重试。合并别名仍保留所有成功版本。
+        self._groups = PathMap[list[stat_result]](
+            (path, [info] if info is not None else []) for path, info in (versions or {}).items()
+        )
 
     def merge(self, path: Path, first: Path) -> None:
         if str(path) != str(first) and path in self._groups:
@@ -55,6 +59,8 @@ class _PreviewVersions:
 
     def expected(self, path: Path) -> stat_result | None:
         versions = self._groups.get(path)
+        if self._guarded and versions is None:
+            raise OSError("文件不在已确认的预览中，请重新预览")
         if not versions:
             return None
         first = versions[0]
@@ -214,7 +220,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         cancel_check: Callable[[], bool] | None = None,
         keep_backup: bool = True,
         *,
-        preview_stats: Mapping[Path, stat_result] | None = None,
+        preview_stats: Mapping[Path, stat_result | None] | None = None,
         on_upgraded: Callable[[Mapping[Path, Path]], None] | None = None,
     ) -> tuple[int, int, list[str]]:
         """只处理每个输入一次，返回成功文件数、替换次数和逐项错误。"""
@@ -242,7 +248,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         cancel_check: Callable[[], bool] | None = None,
         keep_backup: bool = True,
         *,
-        preview_stats: Mapping[Path, stat_result] | None = None,
+        preview_stats: Mapping[Path, stat_result | None] | None = None,
         on_upgraded: Callable[[Mapping[Path, Path]], None] | None = None,
     ) -> tuple[int, int, list[str]]:
         if not files:
