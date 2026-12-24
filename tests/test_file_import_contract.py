@@ -1065,3 +1065,44 @@ def test_rename_distinct_folder_swap_during_confirmation_does_not_write(
     assert not page._task.busy
     assert [p.read_text() for p in files] == ["alpha", "beta"]
     assert not page._history.get_records("rename")
+
+
+def test_drop_rename_imports_both_distinct_sources_but_only_first_alias(
+    isolated, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    first, second = _similar_names(tmp_path)
+    relative = first.relative_to(tmp_path)
+    page = FileRenamerDialog()
+    page.operations = [{"type": "add_prefix", "params": {"text": "done-"}}]
+    page._import_dropped([relative, first.parent, second, second])
+    wait_page(page)
+    assert list(map(str, page.selected_files)) == [str(relative), str(second)]
+    assert page.ui.table_preview.model().rowCount() == 2
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
+    page._execute()
+    wait_page(page)
+    assert [p.with_name("done-复函.txt").read_text() for p in (first, second)] == ["alpha", "beta"]
+    (record,) = page._history.get_records("rename")
+    assert page._svc.undo_record(record["id"]).count == 2
+    assert [first.read_text(), second.read_text()] == ["alpha", "beta"]
+    page.close()
+
+
+def test_drop_replace_retains_each_preview_version_through_worker(isolated, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    first, second = _similar_names(tmp_path)
+    page = ContentReplaceDialog()
+    page.operations = [{"type": "simple_replace", "params": {"find": "a", "replace": "aa"}}]
+    page._import_dropped([first, second, first.relative_to(tmp_path)])
+    wait_page(page)
+    assert list(map(str, page.selected_files)) == [str(first), str(second)]
+    assert page.ui.table_preview.model().rowCount() == 2
+    assert [first.read_text(), second.read_text()] == ["alpha", "beta"]
+    first.write_text("changed-after-preview")
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
+    page._execute()
+    wait_page(page)
+    assert [first.read_text(), second.read_text()] == ["changed-after-preview", "betaa"]
+    assert [p.read_bytes() for p in page._svc._backup_dir.iterdir()] == [b"beta"]
+    page.close()

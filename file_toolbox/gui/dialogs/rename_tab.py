@@ -32,7 +32,7 @@ class FileRenamerDialog(OperationDialog):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._init_batch_dialog()
+        self._init_batch_dialog(resolved=True)
         self.ui = Ui_FileRenamerDialog()
         self.ui.setupUi(self)
         self._preview_plan: Mapping[Path, PlanEntry] = {}

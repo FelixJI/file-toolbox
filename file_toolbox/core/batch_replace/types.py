@@ -3,6 +3,7 @@
 """
 
 import re
+from collections.abc import MutableMapping
 from enum import Enum
 from os import stat_result
 from pathlib import Path
@@ -35,7 +36,7 @@ class OfficeBatchResult(TypedDict):
     success_count: int
     total_replacements: int
     errors: list[str]
-    upgraded: NotRequired[dict[Path, Path]]
+    upgraded: NotRequired[MutableMapping[Path, Path]]
 
 
 class ReplaceOperationType(Enum):

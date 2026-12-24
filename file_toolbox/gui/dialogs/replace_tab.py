@@ -1,5 +1,6 @@
 """内容替换 Tab:批量替换 Word/Excel/txt 文档内容(简单+正则),自动备份。"""
 
+from collections.abc import Mapping
 from os import stat_result
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from file_toolbox.common.history import JsonHistoryStore
+from file_toolbox.common.path_map import PathMap
 from file_toolbox.core.batch_replace import ContentReplaceService, ReplaceOperationType
 from file_toolbox.core.batch_replace.types import LEGACY_UPGRADES, ReplacePreview
 from file_toolbox.core.office_capability import (
@@ -80,7 +82,7 @@ class ContentReplaceDialog(OperationDialog):
     # 的变更挂起为 _preview_pending,同样等真实 finished 后重跑。
     def _clear_preview(self) -> None:
         self._confirmation_note = ""
-        self._preview_stats: dict[Path, stat_result] = {}
+        self._preview_stats = PathMap[stat_result]()
         super()._clear_preview()
 
     def _do_refresh_preview(self) -> None:
@@ -123,7 +125,7 @@ class ContentReplaceDialog(OperationDialog):
         self._task.track(worker, "预览匹配", cancel_action=self._on_cancel)
         worker.start()
 
-    def _on_preview_ok(self, result: dict[Path, ReplacePreview]) -> None:
+    def _on_preview_ok(self, result: Mapping[Path, ReplacePreview]) -> None:
         sender = self.sender()
         if not self._task.accepts(sender):
             return
@@ -131,9 +133,7 @@ class ContentReplaceDialog(OperationDialog):
         apply_result = (
             self._accept_business_result()
             and not self._preview_pending
-            and (
-                sender is None or self._requested_snapshot == (self.selected_files, self.operations)
-            )
+            and (sender is None or self._matches_inputs(self._requested_snapshot))
         )
         failed = sum(1 for info in result.values() if info.get("failed", False))
         matches = sum(info["match_count"] for info in result.values())
@@ -168,9 +168,11 @@ class ContentReplaceDialog(OperationDialog):
                 summary = "已取消，仅显示已检查的文件。请刷新预览后再执行。" + summary
             elif changes or estimated:
                 self._preview_snapshot = self._requested_snapshot or self._inputs()
-                self._preview_stats = {
-                    path: row["source_stat"] for path, row in result.items() if "source_stat" in row
-                }
+                self._preview_stats = PathMap(
+                    (path, row["source_stat"])
+                    for path, row in result.items()
+                    if "source_stat" in row
+                )
                 self._confirmation_note = summary
                 if failed:
                     self._confirmation_note += "执行时会重新尝试预览失败的文件。"
@@ -181,7 +183,7 @@ class ContentReplaceDialog(OperationDialog):
             self.ui.preview_hint.setText(summary)
             self._render_preview(result)
 
-    def _render_preview(self, result: dict[Path, ReplacePreview]) -> None:
+    def _render_preview(self, result: Mapping[Path, ReplacePreview]) -> None:
         rows: list[tuple[list[str], None]] = []
         issues = []
         for path, info in result.items():
@@ -280,13 +282,14 @@ class ContentReplaceDialog(OperationDialog):
         self._task.track(worker, "执行内容替换", cancel_action=self._on_cancel)
         worker.start()
 
-    def _on_paths_upgraded(self, upgraded: dict[Path, Path]) -> None:
+    def _on_paths_upgraded(self, upgraded: Mapping[Path, Path]) -> None:
         if self.sender() is not self.worker or not self._accept_business_result():
             return
         # 同名新文件可能早已存在，只采纳本次成功提交的映射。格式改变后旧元数据失效。
         for source in upgraded:
             self._file_metadata.pop(source, None)
-        self.selected_files = list(dict.fromkeys(upgraded.get(p, p) for p in self.selected_files))
+        targets = (upgraded.get(p, p) for p in self.selected_files)
+        self.selected_files = list({str(target): target for target in targets}.values())
 
     def _on_execute_progress(self, processed: int, total: int) -> None:
         self._task.report_progress(self.sender(), processed, total, "处理文件")
@@ -355,10 +358,7 @@ class ContentReplaceDialog(OperationDialog):
             return
         self.ui.btn_cancel.setEnabled(False)
         if self._requested_snapshot is not None:
-            if self._preview_pending or self._requested_snapshot != (
-                self.selected_files,
-                self.operations,
-            ):
+            if self._preview_pending or not self._matches_inputs(self._requested_snapshot):
                 return
             # 保留旧版在整个预览服务不可用时直接执行的入口，并在确认框明确风险。
             self._preview_snapshot = self._requested_snapshot

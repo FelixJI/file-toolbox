@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.operation_errors import OperationResultError, preserve_history_result
+from file_toolbox.common.path_map import PathMap
 from file_toolbox.core.excel_merge.constants import (
     MODE_FORMULAS,
     MODE_VALUES,
@@ -44,10 +45,12 @@ ProgressCallback = Callable[[int, int, str], None]
 CancelCheck = Callable[[], bool]
 
 
-def _source_labels(files: list[Path]) -> dict[Path, str]:
+def _source_labels(files: list[Path]) -> PathMap[str]:
     """跨目录同名时展示输入路径，用户可据此只补做失败的那一份。"""
     counts = Counter(path.name.casefold() for path in files)
-    return {path: str(path) if counts[path.name.casefold()] > 1 else path.name for path in files}
+    return PathMap(
+        (path, str(path) if counts[path.name.casefold()] > 1 else path.name) for path in files
+    )
 
 
 class _SheetEntry(NamedTuple):

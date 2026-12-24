@@ -1,6 +1,7 @@
 """文件扫描及元数据分批交付；没有 QWidget/模型跨线程写入。"""
 
 import logging
+import os
 import stat
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -11,7 +12,7 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QWidget
 
-from file_toolbox.common.file_utils import format_file_size, is_pdf_staging_dir
+from file_toolbox.common.file_utils import format_file_size, is_pdf_staging_dir, resolved_input
 
 
 @dataclass(frozen=True)
@@ -109,11 +110,11 @@ class FileScanWorker(QThread):
     def _directory_error(self, error: OSError) -> None:
         self._report_error(str(error))
 
-    def _key(self, path: Path) -> Path | None:
+    def _key(self, path: Path) -> str | None:
         if not self.resolved or not self.deduplicate:
-            return path
+            return os.path.normcase(path)
         try:
-            return path.resolve()
+            return resolved_input(path)
         except OSError as exc:
             self._report_error(f"{path}: {exc}")
             return None
@@ -141,11 +142,11 @@ class FileScanWorker(QThread):
     def run(self) -> None:
         pending: list[ScannedFile] = []
         try:
-            seen: set[Path] = set()
+            seen: set[str] = set()
             for path in self.existing if self.deduplicate else ():
                 if self._stopping():
                     return
-                seen.add(self._key(path) or path)
+                seen.add(self._key(path) or os.path.normcase(path))
             for path in self._candidates():
                 if self._stopping():
                     break

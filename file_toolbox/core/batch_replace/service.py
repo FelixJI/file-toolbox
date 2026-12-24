@@ -4,7 +4,7 @@ import contextlib
 import gc
 import shutil
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
 from os import stat_result
 from pathlib import Path
@@ -17,6 +17,7 @@ from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.op_schema import regex_replacement_error, validate_params
 from file_toolbox.common.operation_errors import preserve_history_result
+from file_toolbox.common.path_map import PathMap
 from file_toolbox.common.paths import get_backup_dir
 from file_toolbox.core.batch_replace.file_converter import FileConverterService
 from file_toolbox.core.batch_replace.handlers.excel_handler import ExcelHandler
@@ -108,11 +109,11 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         files: list[Path],
         operations: list[dict[str, Any]],
         cancel_check: Callable[[], bool] | None = None,
-    ) -> dict[Path, ReplacePreview]:
+    ) -> PathMap[ReplacePreview]:
         """逐个预览，失败与无匹配分开报告。预览不修改源文件。"""
         with self._operation():
             error = self._rules_error(files, operations) if operations else ""
-            result: dict[Path, ReplacePreview] = {}
+            result = PathMap[ReplacePreview]()
             office = False
             try:
                 for path in unique_paths(files, cancel_check):
@@ -183,8 +184,8 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         cancel_check: Callable[[], bool] | None = None,
         keep_backup: bool = True,
         *,
-        preview_stats: dict[Path, stat_result] | None = None,
-        on_upgraded: Callable[[dict[Path, Path]], None] | None = None,
+        preview_stats: Mapping[Path, stat_result] | None = None,
+        on_upgraded: Callable[[Mapping[Path, Path]], None] | None = None,
     ) -> tuple[int, int, list[str]]:
         """只处理每个输入一次，返回成功文件数、替换次数和逐项错误。"""
         with self._operation():
@@ -211,8 +212,8 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         cancel_check: Callable[[], bool] | None = None,
         keep_backup: bool = True,
         *,
-        preview_stats: dict[Path, stat_result] | None = None,
-        on_upgraded: Callable[[dict[Path, Path]], None] | None = None,
+        preview_stats: Mapping[Path, stat_result] | None = None,
+        on_upgraded: Callable[[Mapping[Path, Path]], None] | None = None,
     ) -> tuple[int, int, list[str]]:
         if not files:
             return 0, 0, ["文件列表为空"]
@@ -300,7 +301,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         ):
             if not group or is_cancelled():
                 continue
-            ready: dict[Path, stat_result] = {}
+            ready = PathMap[stat_result]()
             for file_path in group:
                 try:
                     if is_cancelled():

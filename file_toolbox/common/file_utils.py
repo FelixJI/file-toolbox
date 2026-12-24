@@ -101,7 +101,13 @@ def path_spelling(name: str) -> str:
     return name
 
 
-def expand_files(files: list[Path], directory: Path | None, recursive: bool) -> list[Path]:
+def expand_files(
+    files: list[Path],
+    directory: Path | None,
+    recursive: bool,
+    *,
+    on_duplicate: Callable[[Path, Path], None] | None = None,
+) -> list[Path]:
     """扩展文件列表:合并显式 files 与 directory(可选递归),去重并保持顺序。"""
     result: list[Path] = list(files)
     if directory:
@@ -116,21 +122,32 @@ def expand_files(files: list[Path], directory: Path | None, recursive: bool) -> 
             )
         else:
             result.extend(p for p in directory.iterdir() if p.is_file())
-    return list(unique_paths(result))
+    return list(unique_paths(result, on_duplicate=on_duplicate))
+
+
+def resolved_input(path: Path) -> str:
+    """按文件系统解析别名。保留返回的实际拼写，避免 WindowsPath 合并独立目录。"""
+    return str(path.resolve())
 
 
 def unique_paths(
-    paths: Iterable[Path], cancel_check: Callable[[], bool] | None = None
+    paths: Iterable[Path],
+    cancel_check: Callable[[], bool] | None = None,
+    *,
+    on_duplicate: Callable[[Path, Path], None] | None = None,
 ) -> Iterator[Path]:
-    """保留首次输入的路径和顺序。不可解析的文件留给逐文件检查报告。"""
-    seen: set[Path] = set()
+    """保留首次输入。可选回调依次收到重复项及其首次路径，无法解析的交由逐文件检查。"""
+    seen: dict[str, Path] = {}
     for path in paths:
         if cancel_check and cancel_check():
             return
         try:
-            key = path.resolve()
+            key = resolved_input(path)
         except OSError:
-            key = path.absolute()
-        if key not in seen:
-            seen.add(key)
+            key = str(path.absolute())
+        first = seen.get(key)
+        if first is None:
+            seen[key] = path
             yield path
+        elif on_duplicate is not None:
+            on_duplicate(path, first)
