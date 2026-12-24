@@ -277,3 +277,44 @@ def test_undo_matches_a_relative_alias_and_collapses_the_old_missing_path(sessio
     _undo(history())
     assert len(page.selected_files) == 1 and page.selected_files[0].resolve() == original
     assert "重复" in notices[-1] and not page.ui.btn_execute.isEnabled()
+
+
+def test_missing_entry_during_undo_requires_removal_and_reselection(session, monkeypatch):
+    window, page, history, notices = session
+    (original,), (current,) = _archive(window, "复函.txt")
+    Path("中转").mkdir()
+    alias = Path("中转") / ".." / current.name
+    other = Path("其他.txt")
+    other.write_bytes(b"230")
+    _preview(page, [alias, other])
+    resolve = Path.resolve
+
+    def offline(path, *args, **kwargs):
+        if str(path) == str(alias):
+            raise FileNotFoundError("目录暂时离线")
+        return resolve(path, *args, **kwargs)
+
+    with monkeypatch.context() as missing:
+        missing.setattr(Path, "resolve", offline)
+        _undo(history())
+    assert original.read_text(encoding="utf-8") == "复函" and not current.exists()
+    assert not page.ui.btn_execute.isEnabled()
+    current.write_bytes(b"new")
+    page.operations = [{"type": "add_number", "params": {"digits": 3}}]
+    page._rules_changed(0)
+    wait_page(page)
+    assert page._ready_count == 1 and page.selected_files == [alias, other]
+    assert "移除后重新选择" in page._preview_plan[alias].message
+    page.ui.btn_execute.click()
+    wait_page(page)
+    assert current.read_bytes() == b"new" and Path("其他[002].txt").read_bytes() == b"230"
+    assert "移除后重新选择" in page._preview_plan[alias].message
+
+    page.ui.list_files.setCurrentIndex(page._file_model.index(0, 0))
+    page.ui.btn_remove_files.click()
+    wait_page(page)
+    assert alias not in page.selected_files
+    page._import_dropped([alias])
+    wait_page(page)
+    assert page._preview_plan[alias].source_stat is not None
+    assert page._ready_count == 2 and current.read_bytes() == b"new"

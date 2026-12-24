@@ -38,6 +38,7 @@ class FileRenamerDialog(OperationDialog):
         self.ui = Ui_FileRenamerDialog()
         self.ui.setupUi(self)
         self._preview_plan: Mapping[Path, PlanEntry] = {}
+        self._reselect_after_undo: set[str] = set()
         self._ready_count = 0
 
         self._controller = RenameController()
@@ -82,6 +83,8 @@ class FileRenamerDialog(OperationDialog):
         return self._preview_snapshot is not None and self._ready_count > 0
 
     def _clear_preview(self) -> None:
+        if self._reselect_after_undo:
+            self._reselect_after_undo.intersection_update(str(p) for p in self.selected_files)
         self._preview_plan = {}
         self._ready_count = 0
         super()._clear_preview()
@@ -103,7 +106,9 @@ class FileRenamerDialog(OperationDialog):
             return
         self._preview_pending = False
         snapshot = self._inputs()
-        worker = RenamePreviewWorker(self._svc, *snapshot, self._file_metadata, self)
+        worker = RenamePreviewWorker(
+            self._svc, *snapshot, self._file_metadata, self, reselect=self._reselect_after_undo
+        )
         self._requested_snapshot = snapshot
         worker.preview_ok.connect(self._on_preview_ok)
         worker.failed.connect(self._on_worker_failed)
@@ -296,6 +301,7 @@ class FileRenamerDialog(OperationDialog):
             return ""
         self._preview_timer.stop()
         self._preview_pending = False
+        self._reselect_after_undo.update(str(p) for p in selection.uncertain)
         updated, count = restored_selection(self.selected_files, selection, outcome.successful)
         removed = len(self.selected_files) - len(updated)
         if count:
@@ -309,7 +315,7 @@ class FileRenamerDialog(OperationDialog):
             self._clear_preview()
             notice = "当前列表未更改。"
         if selection.uncertain:
-            notice += f"{len(selection.uncertain)} 个同名入口无法核实，请核对后重新选择。"
+            notice += f"{len(selection.uncertain)} 个入口无法核实，请核对并移除后重新选择。"
         else:
             notice += "请核对列表并重新预览。"
         self.ui.preview_hint.setText(notice)
