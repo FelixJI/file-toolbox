@@ -251,3 +251,39 @@ def test_macos_preview_checks_if_parent_spellings_refer_to_the_same_folder(
     name = "日报_1.pdf" if shared else "日报.pdf"
     assert str(preview.reserve(right / "日报.pdf")) == str(right / name)
     assert not list(first.iterdir()) and not list(other.iterdir())
+
+
+def test_pdf_preview_warns_about_macos_input_aliases_without_dropping_pages(
+    tmp_path, monkeypatch, make_text_pdf
+):
+    from typer.testing import CliRunner
+
+    from file_toolbox.cli.main import app
+
+    monkeypatch.chdir(tmp_path)
+    source = make_text_pdf("Receipt.pdf", ["original"])
+    alias = tmp_path / "receipt.pdf"
+    resolve, stat = Path.resolve, Path.stat
+
+    def mapped_stat(path, *args, **kwargs):
+        if str(path) == str(alias):
+            path = source
+        return stat(path, *args, **kwargs)
+
+    def as_written(path, *args, **kwargs):
+        if str(path) in (str(source), str(alias)):
+            return path
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(Path, "stat", mapped_stat)
+    monkeypatch.setattr(Path, "resolve", as_written)
+    args = ["pdf", str(source), str(alias), str(alias)]
+    preview = CliRunner().invoke(app, args)
+    assert preview.exit_code == 0, preview.output
+    assert "第 2 项与第 1 项重复" in preview.output
+    assert "第 3 项与第 1 项重复" in preview.output
+    assert all(
+        name in preview.output for name in ("Receipt_1.pdf", "receipt_2.pdf", "receipt_3.pdf")
+    )
+    assert list(tmp_path.glob("*.pdf")) == [source]

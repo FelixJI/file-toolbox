@@ -173,7 +173,7 @@ def preview_name_key(name: str) -> str:
         return os.path.normcase(name)
     # macOS 的 Path 按 POSIX 比较，默认卷却可能把大小写和组合字符不同的名称视为相同。
     if sys.platform == "darwin":
-        return unicodedata.normalize("NFD", name).casefold()
+        return _mac_name(name)
     return name
 
 
