@@ -71,8 +71,17 @@ def report_directory(
                         "上次目录含有无法确认的字符。请浏览选择本次的输出目录。",
                     )
                     return None
-                if Path(saved).is_dir():
-                    previous = Path(saved)
+                folder = Path(saved)
+                if not folder.is_absolute():
+                    # 旧偏好只有相对路径，无法推断上次启动程序的位置。
+                    QMessageBox.warning(
+                        parent,
+                        "请核对上次目录",
+                        f"上次只记录了相对目录“{saved}”。请浏览选择本次的输出目录。",
+                    )
+                    return None
+                if folder.is_dir():
+                    previous = folder
         except OSError as exc:
             QMessageBox.warning(
                 parent, "无法核对上次目录", f"请浏览选择本次的输出目录，或稍后重试。\n\n{exc}"
@@ -81,14 +90,6 @@ def report_directory(
         if previous is not None:
             folder = previous
             via = "沿用上次成功输出的目录"
-            if not folder.is_absolute():
-                # 旧偏好只有相对路径，无法推断上次启动程序的位置。
-                QMessageBox.warning(
-                    parent,
-                    "请核对上次目录",
-                    f"上次只记录了相对目录“{saved}”。请浏览选择本次的输出目录。",
-                )
-                return None
         elif files:
             folder = files[0].parent
             via = "使用首个源文件所在目录"

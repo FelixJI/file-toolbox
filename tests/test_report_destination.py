@@ -160,12 +160,25 @@ def test_last_success_in_relative_folder_is_not_relative_to_the_next_session(
         assert all(Path(name).is_file() for name in paths)
 
 
-def test_previous_relative_folder_must_be_chosen_again(delivery, tmp_path, monkeypatch):
+@pytest.mark.parametrize("reopened", [True, False])
+def test_previous_relative_folder_must_be_chosen_again(delivery, tmp_path, monkeypatch, reopened):
+    from file_toolbox.common.paths import GuiDataRootPolicy, use_data_root_policy
+
+    with use_data_root_policy(GuiDataRootPolicy(tmp_path / "设置")):
+        _reselect_previous_folder(delivery, tmp_path, monkeypatch, reopened)
+
+
+def _reselect_previous_folder(delivery, tmp_path, monkeypatch, reopened):
     tool, page, run, source, messages = delivery
     original = source.read_bytes()
     previous = tmp_path / "交接"
     previous.mkdir()
     settings.set(tool + "/last_output_dir", "交接")
+    if reopened:
+        other = tmp_path / "下月"
+        other.mkdir()
+        monkeypatch.chdir(other)
+        assert not Path("交接").exists()
     run.click()
     wait_page(page)
     assert messages and "相对目录" in messages[-1] and "浏览" in messages[-1]
