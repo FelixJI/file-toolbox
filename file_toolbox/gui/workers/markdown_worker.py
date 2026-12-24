@@ -17,10 +17,15 @@ from pathlib import Path
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QWidget
 
+from file_toolbox.common.file_utils import DuplicateInputs, unique_paths
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.operation_errors import OperationResultError
-from file_toolbox.core.markdown_convert import MarkdownConvertService
-from file_toolbox.gui.workers.file_scan_worker import SourceWorker
+from file_toolbox.core.markdown_convert import (
+    ConversionItem,
+    ConversionResult,
+    MarkdownConvertService,
+)
+from file_toolbox.gui.workers.file_scan_worker import RejoinedSources, SourceWorker
 
 
 class MarkdownConvertWorker(SourceWorker, LoggableMixin):
@@ -46,9 +51,13 @@ class MarkdownConvertWorker(SourceWorker, LoggableMixin):
         target: str,
         excel_mode: str,
         parent: QWidget | None = None,
+        *,
+        previous: tuple[ConversionItem, ...] = (),
     ) -> None:
         super().__init__(files, parent)
         self._svc = svc
+        self._previous = previous
+        self.already_handled = False
         self._output_dir = output_dir
         self._target = target
         self._excel_mode = excel_mode
@@ -61,10 +70,41 @@ class MarkdownConvertWorker(SourceWorker, LoggableMixin):
     def _cancel_check(self) -> bool:
         return self._cancel
 
+    def _prepare_retry(self) -> None:
+        """用已完成和规则跳过项先认领来源，只重试仍独立的未完成项。"""
+        completed = [item.source for item in self._previous if not item.retryable]
+        duplicates = DuplicateInputs()
+        pending = {str(path) for path in self._files}
+        retained = {
+            str(path)
+            for path in unique_paths(
+                [*completed, *self._files],
+                self._cancel_check,
+                on_duplicate=duplicates.record,
+                unresolved=self._unresolved,
+            )
+        }
+        if self._cancel_check() or pending <= retained:
+            return
+        # 已有两份成品时，即使来源后来合并，也要保留各自的交付记录。
+        removed = pending - retained
+        example = next(pair for pair in duplicates if str(pair[0]) in removed)
+        original = [item.source for item in self._previous]
+        kept = [path for path in original if str(path) not in removed]
+        self.rejoined = RejoinedSources(original, kept, example)
+        self._files = [path for path in self._files if str(path) not in removed]
+
     def run(self) -> None:  # noqa: D401 (QThread 命名)
         """worker 入口(在后台线程执行)。"""
         try:
-            self._recheck_sources(self._cancel_check)
+            if self._previous:
+                self._prepare_retry()
+                if not self._files:
+                    self.already_handled = True
+                    self.finished_ok.emit(ConversionResult())
+                    return
+            else:
+                self._recheck_sources(self._cancel_check)
             self.logger.info(
                 "Markdown 转换 worker 开始 files=%d target=%s mode=%s",
                 len(self._files),

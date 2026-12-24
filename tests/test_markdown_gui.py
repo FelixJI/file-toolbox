@@ -1,7 +1,7 @@
 """Markdown 转换 Tab GUI 测试:目标联动、参数契约、结果呈现、取消与懒加载登记。
 
-不触发真实 Pandoc/openpyxl 转换:按 core 契约注入假 service,验证 Tab 编排
-(与其他 *_gui 测试一致)。模态框在 fixture 统一 mock(未 mock 的弹窗会卡住
+常规编排按 core 契约注入假 service，恢复补做另用真实 openpyxl 读回。
+模态框在 fixture 统一 mock(未 mock 的弹窗会卡住
 无头测试),需捕获文案的单测自行覆写。
 """
 
@@ -728,3 +728,83 @@ def test_retry_does_not_guess_missing_results_after_worker_failure(tab, app, tmp
     assert not tab.ui.btn_retry.isEnabled()
     assert tab.ui.table.model().rowCount() == 4
     assert cell(tab.ui.table, 0, 1) == "成功"
+
+
+@pytest.mark.parametrize("before_first", [True, False])
+def test_recovered_alias_neither_hides_retry_nor_reconverts_a_completed_file(
+    tab, app, tmp_path, monkeypatch, before_first
+):
+    from contextlib import closing
+
+    from openpyxl import load_workbook
+
+    from file_toolbox.common import file_utils
+
+    # 模拟入口掉线后重连，使用真实后台线程、服务、排他输出与工作簿。
+
+    src = tmp_path / "真实" / "日报.md"
+    alias = tmp_path / "入口" / "日报.md"
+    bad = tmp_path / "补交" / "日报.md"
+    for path in (src, alias, bad):
+        path.parent.mkdir()
+    table = "|数额|\n|---|\n|{}|\n"
+    for path in (src, alias):
+        path.write_text(table.format("740"), encoding="utf-8")
+    bad.write_bytes(b"\xff\xff\x87bad")
+    out = tmp_path / "交付"
+    original = file_utils.resolved_input
+    online = before_first
+
+    def resolve(path):
+        if path == alias:
+            if not online:
+                raise OSError("入口离线")
+            return original(src)
+        return original(path)
+
+    monkeypatch.setattr(file_utils, "resolved_input", resolve)
+    tab._file_model.replace_paths([alias, src, bad])
+    ui = tab.ui
+    ui.cmb_target.setCurrentIndex(1)
+    ui.edit_outdir.setText(str(out))
+    ui.btn_convert.click()
+    _wait_worker_done(tab, app)
+    assert ui.btn_retry.isEnabled() and list(out.iterdir()) == [out / "日报.xlsx"]
+    first = (out / "日报.xlsx").read_bytes()
+    online = True
+    bad.write_text(table.format("610"), encoding="utf-8")
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    ui.btn_retry.click()
+    _wait_worker_done(tab, app)
+    assert sorted(p.name for p in out.iterdir()) == ["日报.xlsx", "日报_1.xlsx"]
+    assert (out / "日报.xlsx").read_bytes() == first
+    assert tab._files == [alias if before_first else src, bad]
+    assert "重复" in ui.lbl_status.text() or before_first
+    assert not ui.btn_retry.isEnabled() and ui.table.model().rowCount() == 2
+    for row, payment in enumerate(("740", "610")):
+        with closing(load_workbook(cell(ui.table, row, 2), read_only=True)) as book:
+            assert book.active["A2"].value == payment
+
+
+def test_retry_only_rejoined_alias_keeps_first_delivery_and_adds_no_history(
+    tab, app, tmp_path, monkeypatch
+):
+    from file_toolbox.common import file_utils
+
+    done, alias = _mk(tmp_path, "月报.md"), _mk(tmp_path, "入口.md")
+    tab._file_model.replace_paths([alias, done])
+    earlier = ConversionItem(done, tmp_path / "月报.docx")
+    failed = ConversionItem(alias, error="入口离线")
+    tab._svc = _FakeService(ConversionResult([failed, earlier]))
+    tab.ui.btn_convert.click()
+    _wait_worker_done(tab, app)
+
+    monkeypatch.setattr(file_utils, "resolved_input", lambda path: str(done))
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    tab.ui.btn_retry.click()
+    _wait_worker_done(tab, app)
+    assert len(tab._svc.calls) == 1 and tab._files == [done]
+    assert not tab.ui.btn_retry.isEnabled() and "未新增" in tab.ui.lbl_status.text()
+    assert tab.ui.table.model().rowCount() == 1
+    assert cell(tab.ui.table, 0, 2) == str(earlier.output)
+    assert not tab._history.get_records("markdown_convert")

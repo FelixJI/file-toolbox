@@ -363,3 +363,38 @@ def test_unsupported_alias_cannot_hide_first_supported_source(tmp_path, monkeypa
         done = runner.invoke(app, [*args, "--yes"])
         assert done.exit_code == 0
         assert sorted(p.name for p in output.iterdir()) == ["其他.xlsx", "日报.xlsx"]
+
+
+def test_missing_input_does_not_reserve_or_write_a_markdown_output(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from openpyxl import load_workbook
+
+    monkeypatch.chdir(tmp_path)
+    out = tmp_path / "归档"
+    out.mkdir()
+    occupied = out / "日报.xlsx"
+    occupied.write_bytes(b"kept")
+    missing = tmp_path / "缺件" / "日报.md"
+    source = _md(tmp_path, "日报.md", "|编号|\n|---|\n|0007|\n")
+    args = [
+        "markdown-convert",
+        str(missing),
+        str(source),
+        str(source),
+        "--to",
+        "xlsx",
+        "--output-dir",
+        str(out),
+    ]
+    preview = runner.invoke(app, args)
+    target = out / "日报_1.xlsx"
+    assert preview.exit_code == 0 and "重复输入" in preview.output
+    assert f"{missing} [失败]" in preview.output and f"{source} -> {target}" in preview.output
+    assert list(out.iterdir()) == [occupied]
+    run = runner.invoke(app, [*args, "--yes"])
+    assert run.exit_code == 1 and f"{source} -> {target}" in run.output
+    assert str(missing) in run.output and "失败" in run.output
+    assert set(out.iterdir()) == {occupied, target} and occupied.read_bytes() == b"kept"
+    with closing(load_workbook(target, read_only=True)) as wb:
+        assert wb.active["A2"].value == "0007"

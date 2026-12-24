@@ -27,6 +27,7 @@ from file_toolbox.gui.batch_mixin import FileImportMixin
 from file_toolbox.gui.file_models import FileTableModel, table_model
 from file_toolbox.gui.generated.ui_markdown_dialog import Ui_MarkdownConvertDialog
 from file_toolbox.gui.task_lifecycle import TaskLifecycle
+from file_toolbox.gui.workers.file_scan_worker import RejoinedSources
 from file_toolbox.gui.workers.markdown_worker import MarkdownConvertWorker
 
 _FAIL_COLOR = QColor(255, 242, 204)  # 浅黄(失败行)
@@ -51,14 +52,26 @@ class _Attempt:
     sources: tuple[str, ...]
     previous: tuple[ConversionItem, ...]
 
-    def merge(self, items: list[ConversionItem]) -> tuple[ConversionItem, ...]:
-        # 没有完整的逐项结果时不能判定哪些已经写出，禁止凭上一批推断补做范围。
-        if self.sources != tuple(str(item.source) for item in items):
+    def merge(
+        self, items: list[ConversionItem], change: RejoinedSources | None
+    ) -> tuple[ConversionItem, ...]:
+        sources = self.sources
+        previous = self.previous
+        if change is not None:
+            # 列表可能在后台确认目录恢复后变短。仅接收属于本次选择的完整变化。
+            original = tuple(str(item.source) for item in previous) if previous else sources
+            if tuple(map(str, change.original)) != original:
+                return ()
+            retained = set(map(str, change.kept))
+            sources = tuple(name for name in sources if name in retained)
+            previous = tuple(item for item in previous if str(item.source) in retained)
+        # 缺少逐项结果时不能凭上一批推断补做范围。
+        if sources != tuple(str(item.source) for item in items):
             return ()
-        if not self.previous:
+        if not previous:
             return tuple(items)
         updates = iter(items)
-        return tuple(next(updates) if item.retryable else item for item in self.previous)
+        return tuple(next(updates) if item.retryable else item for item in previous)
 
 
 def _source_labels(paths: list[Path]) -> list[str]:
@@ -280,6 +293,7 @@ class MarkdownConvertTab(QWidget, FileImportMixin):
             self._target(),
             self._excel_mode(),
             parent=self,
+            previous=previous,
         )
         worker.progress.connect(self._on_progress)
         worker.finished_ok.connect(self._on_convert_ok)
@@ -323,19 +337,26 @@ class MarkdownConvertTab(QWidget, FileImportMixin):
     def _on_convert_ok(self, result: ConversionResult) -> None:
         if not self._task.accepts(self.sender()):
             return
-        summary = self._summarize(result) + self._sync_rechecked_sources()
+        # 同步复核清单会重置列表模型。先保留本次计划，用户主动更改过的计划则已失效。
+        attempt = self._attempt
+        worker = self.sender()
+        change = worker.rejoined if isinstance(worker, MarkdownConvertWorker) else None
+        notice = self._sync_rechecked_sources()
+        covered = isinstance(worker, MarkdownConvertWorker) and worker.already_handled
+        summary = (
+            "待补来源均已处理，未新增文件。" if covered else self._summarize(result)
+        ) + notice
         self._task.report_result(
             self.sender(),
             summary,
-            success=result.success,
+            success=result.success or covered,
             cancelled=result.cancelled,
             partial=any(i.output is None and not i.skipped for i in result.items),
         )
         if not self._accept_business_result():
             return
         self.ui.btn_cancel.setEnabled(False)
-        attempt = self._attempt
-        self._results = attempt.merge(result.items) if attempt is not None else ()
+        self._results = attempt.merge(result.items, change) if attempt is not None else ()
         if attempt is not None and attempt.previous:
             summary = "本次补做 · " + summary
         self._populate_table(ConversionResult(list(self._results)) if self._results else result)
@@ -348,7 +369,7 @@ class MarkdownConvertTab(QWidget, FileImportMixin):
             QMessageBox.warning(
                 self, "转换已取消", summary + "\n源文件未修改，已完成的输出保留在结果表中。"
             )
-        elif result.success:
+        elif result.success or covered:
             QMessageBox.information(self, "转换完成", summary)
         elif result.items and all(item.skipped for item in result.items):
             QMessageBox.information(self, "本批已跳过", summary)
