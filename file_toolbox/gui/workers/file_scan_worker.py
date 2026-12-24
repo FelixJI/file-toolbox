@@ -158,9 +158,20 @@ class FileScanWorker(QThread):
                 if not self.supported(path):
                     continue
                 key = self._key(path)
-                if key is None or seen.contains(key):
+                if key is None:
+                    # 改名和替换接受手选的失效路径，保留该行和错误，便于定位原件。
+                    if (
+                        self.check_files
+                        or self.folder is not None
+                        or self.expand_folders
+                        or not self.metadata
+                    ):
+                        continue
+                    item: ScannedFile | None = ScannedFile(path, error=self.last_error)
+                elif seen.contains(key):
                     continue
-                item = self._read_file(path)
+                else:
+                    item = self._read_file(path)
                 if self._stopping():
                     break
                 if item is None:

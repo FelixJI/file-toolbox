@@ -889,10 +889,10 @@ def test_recursive_import_reports_an_unreadable_branch_and_skips_invalid_aliases
         on_error(PermissionError("子目录不可读"))
         yield child, [], [keep.name]
 
-    def resolve(path):
+    def resolve(path, **kwargs):
         if path == invalid:
             raise OSError("别名失效")
-        return original_resolve(path)
+        return original_resolve(path, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", resolve)
     monkeypatch.setattr(Path, "walk", walk)
@@ -1130,3 +1130,18 @@ def test_import_recovered_existing_file_is_not_appended(isolated, tmp_path, monk
     assert page._files == [source]
     assert "原件暂时离线" in page.ui.lbl_status.text()
     page.close()
+
+
+def test_import_missing_manual_source_retains_error_row(isolated, tmp_path):
+    parent = QWidget()
+    missing = tmp_path / "待补收据.txt"
+    worker = FileScanWorker(
+        6, [missing], None, False, lambda p: True, [], True, False, True, parent
+    )
+    rows, errors = [], []
+    worker.batch.connect(lambda generation, batch: rows.extend(batch))
+    worker.failed.connect(lambda generation, error: errors.append(error))
+    worker.run()
+    assert [item.path for item in rows] == [missing]
+    assert rows[0].error and len(errors) == 1 and str(missing) in errors[0]
+    parent.close()

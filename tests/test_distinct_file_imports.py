@@ -51,7 +51,7 @@ def test_import_unresolved_paths_remain_visible_and_cancel_stops_resolution(tmp_
     first, second = _pair(tmp_path, ".txt")
     visited = []
 
-    def unavailable(path):
+    def unavailable(path, *, strict=False):
         visited.append(str(path))
         raise OSError("离线")
 
@@ -116,5 +116,39 @@ def test_import_resolution_recovers_without_replacing_twice(tmp_path, monkeypatc
     assert list(map(str, kept)) == [str(alias)] and duplicates == [str(alias), str(alias)]
     calls = 0
     assert svc.execute_replace(inputs, rules) == (1, 1, [])
+    assert source.read_text(encoding="utf-8") == "old-new"
+    assert [p.read_bytes() for p in svc._backup_dir.iterdir()] == [b"old"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 绝对路径的扩展拼写与大小写折叠")
+@pytest.mark.parametrize("variant", ["restore", "extended_first", "extended_last"])
+def test_import_windows_alias_writes_and_backs_up_only_once(tmp_path, monkeypatch, variant):
+    monkeypatch.chdir(tmp_path)
+    source = Path("Combo.txt")
+    extended = Path("\\\\?\\" + str(source.absolute()))
+    calls = 0
+
+    def resume():
+        nonlocal calls
+        calls += 1
+        if calls == 2 and variant == "restore":
+            source.write_text("old", encoding="utf-8")
+        return False
+
+    if variant == "restore":
+        paths = [Path("COMBO.txt"), source.absolute()]
+    else:
+        source.write_text("old", encoding="utf-8")
+        paths = [extended, source.absolute()]
+        if variant == "extended_last":
+            paths.reverse()
+        duplicates = []
+        kept = unique_paths(paths, on_duplicate=lambda p, first: duplicates.append(str(first)))
+        assert list(map(str, kept)) == [str(paths[0])]
+        assert duplicates == [str(paths[0])]
+
+    svc = ContentReplaceService()
+    rules = [{"type": "simple_replace", "params": {"find": "old", "replace": "old-new"}}]
+    assert svc.execute_replace(paths, rules, cancel_check=resume) == (1, 1, [])
     assert source.read_text(encoding="utf-8") == "old-new"
     assert [p.read_bytes() for p in svc._backup_dir.iterdir()] == [b"old"]
