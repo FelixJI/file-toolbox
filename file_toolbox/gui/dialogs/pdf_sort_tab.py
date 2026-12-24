@@ -31,6 +31,7 @@ from file_toolbox.gui.batch_mixin import FileImportMixin
 from file_toolbox.gui.controllers.pdf_sort_controller import PdfSortController
 from file_toolbox.gui.file_models import table_model
 from file_toolbox.gui.generated.ui_pdf_sort_dialog import Ui_PdfSortDialog
+from file_toolbox.gui.report_directory import report_directory, show_directory_hint
 from file_toolbox.gui.task_lifecycle import TaskLifecycle
 from file_toolbox.gui.workers.pdf_sort_worker import PdfSortPreviewWorker, PdfSortWorker
 
@@ -111,6 +112,8 @@ class PdfSortTab(QWidget, FileImportMixin):
         self.ui.btn_add_folder.clicked.connect(self._add_folder)
         self.ui.btn_clear.clicked.connect(self._clear)
         self.ui.btn_browse.clicked.connect(self._browse_outdir)
+        show_directory_hint(self.ui.edit_outdir, self.ui.btn_check_dir)
+        self.ui.btn_check_dir.clicked.connect(lambda: self._resolve_outdir(review=True))
         self.ui.btn_sort.clicked.connect(self._sort)
         self.ui.btn_preview.clicked.connect(self._preview)
         self.ui.edit_pattern.textChanged.connect(self._preview_input_changed)
@@ -313,17 +316,10 @@ class PdfSortTab(QWidget, FileImportMixin):
 
     # --- 排序 ---
 
-    def _resolve_outdir(self) -> Path:
-        """输出目录解析:输出框内容 > 上次输出目录(仍存在) > 首个源文件目录 > 当前目录。"""
-        text = self.ui.edit_outdir.text().strip()
-        if text:
-            return Path(text)
-        last = settings.get(_LAST_OUTDIR_KEY)
-        if isinstance(last, str) and last.strip() and Path(last.strip()).is_dir():
-            return Path(last.strip())
-        if self._files:
-            return self._files[0].parent
-        return Path(".")
+    def _resolve_outdir(self, *, review: bool = False) -> Path | None:
+        return report_directory(
+            self, self.ui.edit_outdir.text(), _LAST_OUTDIR_KEY, self._files, review=review
+        )
 
     def _validate_options(self) -> bool:
         if not self._files:
@@ -353,6 +349,9 @@ class PdfSortTab(QWidget, FileImportMixin):
                 self.ui.lbl_status.setText("输入文件已变更，请重新预览。")
                 return
         outdir = self._resolve_outdir()
+        if outdir is None:
+            return
+        outdir = outdir.absolute()
         # 单文件:输出文件;多文件:输出目录(命名策略由 service 决定)
         if len(self._files) == 1:
             output: Path | None = outdir / f"{self._files[0].stem}{SORTED_MARKER}.pdf"
@@ -409,7 +408,7 @@ class PdfSortTab(QWidget, FileImportMixin):
         preference_warning = ""
         if outputs:
             try:
-                settings.set(_LAST_OUTDIR_KEY, str(outputs[0].parent))
+                settings.set(_LAST_OUTDIR_KEY, str(outputs[0].parent.absolute()))
             except Exception as error:
                 _logger.warning("PDF 排序输出目录偏好保存失败: %s", error)
                 preference_warning = f"输出文件已保留,但未能记住上次输出目录: {error}"
@@ -422,7 +421,8 @@ class PdfSortTab(QWidget, FileImportMixin):
                 self, "排序已取消", summary + "\n" + details + "\n源文件均未被修改。"
             )
         elif result.success:
-            QMessageBox.information(self, "排序完成", summary)
+            directory = f"\n\n输出目录\n“{outputs[0].parent.absolute()}”" if outputs else ""
+            QMessageBox.information(self, "排序完成", summary + directory)
         else:
             QMessageBox.warning(self, "未生成输出", summary + "\n\n源文件均未被修改。")
 

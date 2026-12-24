@@ -117,12 +117,16 @@ class Ui_PdfSortDialog:
 
         self.edit_outdir = QLineEdit(PdfSortDialog)
         self.edit_outdir.setObjectName("edit_outdir")
-        self.edit_outdir.setPlaceholderText("选择或输入输出目录(默认跟随上次或首个源文件目录)")
+        self.edit_outdir.setPlaceholderText("留空沿用上次目录，失效时用首个源文件所在目录")
         out_row.addWidget(self.edit_outdir)
 
         self.btn_browse = QPushButton("浏览", PdfSortDialog)
         self.btn_browse.setObjectName("btn_browse")
         out_row.addWidget(self.btn_browse)
+        self.btn_check_dir = QPushButton("核对去向", PdfSortDialog)
+        self.btn_check_dir.setObjectName("btn_check_dir")
+        self.btn_check_dir.setToolTip("查看将使用的目录和选择依据，不写入文件")
+        out_row.addWidget(self.btn_check_dir)
 
         layout.addLayout(out_row)
 
