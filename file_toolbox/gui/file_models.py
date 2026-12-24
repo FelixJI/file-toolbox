@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -15,6 +16,70 @@ from PySide6.QtWidgets import QTableView
 _ROOT_INDEX = QModelIndex()
 
 
+@dataclass(slots=True)
+class _SourceLabel:
+    first: int
+    last: int
+    text: str
+
+
+class _SelectionLabels:
+    """从文件名向上区分同名来源。复选共用标签，追加时只扩展遇到冲突的旧行。"""
+
+    def __init__(self) -> None:
+        self._rows: list[_SourceLabel] = []
+        # 每个后缀要么对应一个来源，要么已有多个来源，须多看一级目录。
+        self._tails: dict[tuple[str, ...], _SourceLabel | None] = {}
+
+    @staticmethod
+    def _parts(path: Path) -> tuple[str, ...]:
+        # 空段只标记相对根，不会与实际目录重合。
+        return path.parts if path.anchor else ("", *path.parts)
+
+    @staticmethod
+    def _text(path: Path, tail: tuple[str, ...]) -> str:
+        if not tail[0]:
+            return f"./{path.as_posix()}"
+        if path.anchor and len(tail) == len(path.parts):
+            return path.as_posix()
+        return "/".join(tail)
+
+    def extend(self, files: list[Path]) -> tuple[int, int] | None:
+        start = len(self._rows)
+        first, last = start, -1
+        for row in range(start, len(files)):
+            path = files[row]
+            parts = self._parts(path)
+            for depth in range(1, len(parts) + 1):
+                tail = parts[-depth:]
+                if tail not in self._tails:
+                    label = _SourceLabel(row, row, self._text(path, tail))
+                    self._tails[tail] = label
+                    self._rows.append(label)
+                    break
+                other = self._tails[tail]
+                if other is None:
+                    continue
+                previous = files[other.first]
+                if str(previous) == str(path):
+                    other.last = row
+                    self._rows.append(other)
+                    break
+                self._tails[tail] = None
+                longer = self._parts(previous)[-depth - 1 :]
+                self._tails[longer] = other
+                other.text = self._text(previous, longer)
+                first = min(first, other.first)
+                last = max(last, other.last)
+        return (first, min(last, start - 1)) if first < start else None
+
+    def display(self, row: int) -> str:
+        label = self._rows[row]
+        if label.first == row:
+            return label.text
+        return f"复选第 {label.first + 1} 行 · {label.text}"
+
+
 class FileListModel(QAbstractListModel):
     """文件数据为权威，GUI 线程一次通知一批插入。"""
 
@@ -22,6 +87,9 @@ class FileListModel(QAbstractListModel):
         super().__init__(parent)
         self.files = files
         self.full_path = full_path
+        self._labels = _SelectionLabels()
+        if not full_path:
+            self._labels.extend(files)
 
     def rowCount(self, parent: QModelIndex | QPersistentModelIndex = _ROOT_INDEX) -> int:
         return 0 if parent.isValid() else len(self.files)
@@ -33,7 +101,7 @@ class FileListModel(QAbstractListModel):
             return None
         path = self.files[index.row()]
         if role == Qt.ItemDataRole.DisplayRole:
-            return str(path) if self.full_path else path.name
+            return str(path) if self.full_path else self._labels.display(index.row())
         if role == Qt.ItemDataRole.ToolTipRole:
             return str(path)
         return None
@@ -43,11 +111,20 @@ class FileListModel(QAbstractListModel):
             start = len(self.files)
             self.beginInsertRows(QModelIndex(), start, start + len(paths) - 1)
             self.files.extend(paths)
+            changed = None if self.full_path else self._labels.extend(self.files)
             self.endInsertRows()
+            if changed:
+                first, last = changed
+                self.dataChanged.emit(
+                    self.index(first, 0), self.index(last, 0), [Qt.ItemDataRole.DisplayRole]
+                )
 
     def replace_paths(self, paths: list[Path]) -> None:
         self.beginResetModel()
         self.files[:] = paths
+        self._labels = _SelectionLabels()
+        if not self.full_path:
+            self._labels.extend(self.files)
         self.endResetModel()
 
 
