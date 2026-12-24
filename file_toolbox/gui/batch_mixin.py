@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from file_toolbox.common.file_utils import is_pdf_staging_dir
 from file_toolbox.gui.file_models import FileListModel, table_model
 from file_toolbox.gui.task_lifecycle import TaskLifecycle
 from file_toolbox.gui.workers.file_scan_worker import FileScanWorker, ScannedFile
@@ -334,7 +335,11 @@ class BatchDialogMixin(FileImportMixin):
     def _is_temp_file(self, file_path: Path) -> bool:
         """检查是否为临时文件（Word/Excel临时文件、.tmp文件等）"""
         name = file_path.name
-        return name.startswith("~") or file_path.suffix.lower() == ".tmp"
+        return (
+            name.startswith("~")
+            or file_path.suffix.lower() == ".tmp"
+            or is_pdf_staging_dir(file_path.parent.name)
+        )
 
     def _is_file_supported(self, file_path: Path) -> bool:
         """检查文件是否支持"""

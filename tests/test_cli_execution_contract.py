@@ -369,28 +369,34 @@ def test_pdf_temp_cleanup_failure_preserves_output_or_primary(
 
     source = make_text_pdf("source.pdf", ["page"])
     real_unlink = Path.unlink
+    real_merge = PDFGeneratorService.merge_pdfs
+    intermediates = set()
     locked = []
     closed = []
     primary = RuntimeError("merge raised")
 
     def unlink(path, *args, **kwargs):
-        if path.parent.name.startswith("file-toolbox-pdf-"):
+        if path in intermediates:
             locked.append(path)
             raise PermissionError("locked merge temp")
         return real_unlink(path, *args, **kwargs)
 
-    def merge(*args, **kwargs):
-        raise primary
+    def merge(service, pdf_files, *args, **kwargs):
+        # Lock the actual merge inputs, independently of the staging directory name.
+        assert len(pdf_files) == 1 and source not in pdf_files
+        intermediates.update(pdf_files)
+        if merge_raises:
+            raise primary
+        return real_merge(service, pdf_files, *args, **kwargs)
 
     monkeypatch.setattr(Path, "unlink", unlink)
     monkeypatch.setattr(EngineManager, "close", lambda *args, **kwargs: closed.append(True))
-    if merge_raises:
-        monkeypatch.setattr(PDFGeneratorService, "merge_pdfs", merge)
+    monkeypatch.setattr(PDFGeneratorService, "merge_pdfs", merge)
     try:
         result = CliRunner().invoke(app, ["pdf", str(source), "--output-mode", "merge", "--yes"])
         assert result.exit_code == 1 and closed
         assert "locked merge temp" in result.output
-        assert locked and all(path.exists() for path in locked)
+        assert locked and set(locked) == intermediates and all(path.exists() for path in locked)
         if merge_raises:
             assert result.exception is primary
         else:

@@ -49,6 +49,31 @@ def test_rename_expand_directory_recursive(tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def test_recursive_rename_excludes_pdf_in_progress_and_keeps_selection_order(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    directory = tmp_path / "归档"
+    current = directory / ".file-toolbox-pdf-abc123.tmp"
+    user = directory / ".file-toolbox-pdf-另一批"
+    nested = user / "一月"
+    for folder in [current, user, nested, directory / "二月"]:
+        folder.mkdir(parents=True)
+        (folder / "扫描.pdf").write_text(folder.name)
+    staged = current / "扫描.pdf"
+    expected = [p for p in directory.rglob("*") if p.is_file() and p != staged]
+    assert expand_files([], directory, recursive=True) == expected
+    assert expand_files([staged], directory, recursive=True) == [staged, *expected]
+
+    args = ["rename", "--dir", str(directory), "--recursive", "--op", "add_prefix:text=x"]
+    preview = runner.invoke(app, args)
+    assert preview.exit_code == 0
+    assert "共 3 个文件" in preview.output
+    assert all(path.exists() for path in [staged, *expected])
+    result = runner.invoke(app, [*args, "--yes"])
+    assert result.exit_code == 0
+    assert staged.read_text() == current.name
+    assert all(path.with_name("x扫描.pdf").read_text() == path.parent.name for path in expected)
+
+
 def test_rename_with_dir(tmp_path):
     """--dir 批量加入目录文件。"""
     f1 = tmp_path / "a.txt"

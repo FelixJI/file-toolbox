@@ -11,11 +11,12 @@ from file_toolbox.core.batch_pdf.service import PDFGeneratorService
 
 
 @pytest.fixture
-def svc(monkeypatch):
+def svc(monkeypatch, tmp_path, pdf_conversion):
     """构造 service,mock 掉所有转换器,generate_pdf 直接成功。"""
+    monkeypatch.chdir(tmp_path)
     s = PDFGeneratorService()
-    monkeypatch.setattr(s, "generate_pdf", lambda src, out, cfg: (True, ""))
-    monkeypatch.setattr(s, "merge_pdfs", lambda pdfs, out, mode, **kwargs: (True, ""))
+    monkeypatch.setattr(s, "generate_pdf", pdf_conversion)
+    monkeypatch.setattr(s, "merge_pdfs", pdf_conversion)
     return s
 
 

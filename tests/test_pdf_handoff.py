@@ -88,6 +88,8 @@ def test_explicit_selected_output_preview_and_sort(
     source = _generate(window, monkeypatch, first, second, broken)
     assert cell(source.ui.table_files, 0, 3) == "成功"
     assert cell(source.ui.table_files, 1, 1) == "second_2.pdf"
+    assert cell(source.ui.table_files, 2, 1) == "未生成"
+    assert cell(source.ui.table_files, 2, 0, Qt.ItemDataRole.ToolTipRole) == str(broken)
     assert cell(source.ui.table_files, 2, 3).startswith("失败")
     assert window._pdf_sort_tab is None  # 未点击不构造目标页
     assert not source.ui.btn_open_sort.isEnabled()
@@ -522,6 +524,10 @@ def test_same_name_in_distinct_directories_identifies_each_output(
     table = source.ui.table_files
     outputs = [tmp_path / directory / "same_1.pdf" for directory in ("left", "right")]
     for i, output in enumerate(outputs):
+        assert cell(table, i, 0, Qt.ItemDataRole.ToolTipRole) == str(output.with_name("same.pdf"))
+        assert cell(table, i, 0, Qt.ItemDataRole.AccessibleTextRole) == str(
+            output.with_name("same.pdf")
+        )
         assert cell(table, i, 1) == "same_1.pdf"
         assert cell(table, i, 1, Qt.ItemDataRole.ToolTipRole) == str(output)
     _pick(source, 0).click()
@@ -550,6 +556,54 @@ def test_extensionless_merge_keeps_name_and_explains_unavailable_handoff(
     assert not source.ui.label_sort_hint.isHidden()
     assert ".pdf" in source.ui.label_sort_hint.text()
     assert window._pdf_sort_tab is None
+
+
+@pytest.mark.parametrize(
+    ("cancel", "edit_before_scan"), [(False, False), (True, False), (True, True)]
+)
+def test_append_duplicates_keeps_edited_output_name(
+    window, monkeypatch, make_text_pdf, tmp_path, cancel, edit_before_scan
+):
+    (tmp_path / "归档").mkdir()
+    original = make_text_pdf("归档/扫描.pdf", ["original"])
+    source = window._pdf_tab
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *args: ([str(original)], ""))
+    source.ui.btn_select_files.click()
+    wait_page(source)
+    assert cell(source.ui.table_files, 0, 1) == original.name
+    run = FileScanWorker.run
+    release = Event()
+
+    def slow_scan(worker):
+        assert release.wait(5)
+        run(worker)
+
+    monkeypatch.setattr(FileScanWorker, "run", slow_scan)
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(original.parent))
+    QMessageBox.question.return_value = QMessageBox.StandardButton.Yes
+
+    def edit_name():
+        source.ui.radio_merge.click()
+        source.ui.edit_merge_filename.setText("本月合订.pdf")
+
+    if edit_before_scan:
+        edit_name()
+    source.ui.btn_select_folder.click()
+    try:
+        assert source._task.busy
+        if edit_before_scan:
+            source._preview_timer.dispatch()  # 在扫描期间触发此前排队的预览
+        else:
+            edit_name()
+        if cancel:
+            source.ui.btn_cancel.click()
+    finally:
+        release.set()
+        wait_page(source)
+    assert source.selected_files == [original]
+    assert cell(source.ui.table_files, 0, 1) == "本月合订.pdf"
+    assert cell(source.ui.table_files, 0, 3) == "待转换"
+    assert list(original.parent.iterdir()) == [original]
 
 
 def test_cancel_append_before_any_files_preserves_success(window, monkeypatch, make_text_pdf):
@@ -764,3 +818,67 @@ def test_target_construction_failure_keeps_source_selection(window, monkeypatch,
     monkeypatch.setattr(mw_mod, "create_tab", original_factory)
     action.click()
     assert window._current_tool_id == "pdf_sort"
+
+
+def test_recursive_import_excludes_another_batch_still_writing_its_pdf(
+    window, tmp_path, monkeypatch, make_text_pdf
+):
+    from file_toolbox.core.batch_pdf import PDFGeneratorService
+
+    folder = tmp_path / "归档"
+    (folder / ".file-toolbox-pdf-另一批").mkdir(parents=True)
+    real = make_text_pdf("归档/.file-toolbox-pdf-另一批/扫描.pdf", ["previous"])
+    source = make_text_pdf("扫描.pdf", ["current"])
+    tab = window._pdf_tab
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(folder))
+    QMessageBox.question.return_value = QMessageBox.StandardButton.Yes
+    service = PDFGeneratorService()
+    convert = service.generate_pdf
+
+    def scan_during_export(path, destination, config):
+        result = convert(path, destination, config)
+        assert result[0] and destination.is_file()
+        assert not tab._is_file_supported(destination)
+        tab.ui.btn_select_folder.click()
+        wait_page(tab)
+        return result
+
+    monkeypatch.setattr(service, "generate_pdf", scan_during_export)
+    try:
+        row = service.batch_generate([source], {"same_as_source": False, "output_dir": folder})[0]
+    finally:
+        service.close(strict=True)
+    assert row["success"] and row["output"] == folder / "扫描.pdf"
+    assert tab.selected_files == [real]
+    tab.ui.btn_select_folder.click()
+    wait_page(tab)
+    assert set(tab.selected_files) == {real, row["output"]}
+
+
+def test_immediate_reimport_keeps_each_source_path_before_and_after_generation(
+    window, monkeypatch, make_text_pdf, tmp_path
+):
+    paths = []
+    for department in ("东区", "西区"):
+        (tmp_path / department).mkdir()
+        paths.append(make_text_pdf(f"{department}/签收.pdf", ["No: 1"]))
+    source = window._pdf_tab
+    table = source.ui.table_files
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *args: (list(map(str, paths)), ""))
+
+    def check_sources():
+        for i, path in enumerate(paths):
+            assert cell(table, i, 0, Qt.ItemDataRole.ToolTipRole) == str(path)
+            assert cell(table, i, 0, Qt.ItemDataRole.AccessibleTextRole) == str(path)
+
+    source.ui.btn_select_files.click()
+    wait_page(source)
+    check_sources()
+    source.ui.btn_clear_files.click()
+    source.ui.btn_select_files.click()
+    wait_page(source)
+    check_sources()
+    source.ui.btn_generate.click()
+    wait_page(source)
+    assert all(cell(table, i, 3) == "成功" for i in range(2))
+    check_sources()

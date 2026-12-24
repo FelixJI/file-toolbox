@@ -196,13 +196,13 @@ def test_generate_pdf_editable_excel_image_dispatch(svc_stubbable, tmp_path, mon
 # ---------------------------------------------------------------------------
 
 
-def test_batch_generate_merge_mode_success(tmp_path, monkeypatch):
+def test_batch_generate_merge_mode_success(tmp_path, monkeypatch, pdf_conversion):
     svc = PDFGeneratorService()
     files = [tmp_path / "a.docx", tmp_path / "b.docx"]
     for f in files:
         f.write_bytes(b"stub")
-    monkeypatch.setattr(svc, "generate_pdf", lambda src, out, cfg: (True, ""))
-    monkeypatch.setattr(svc, "merge_pdfs", lambda pdfs, out, mode, **kwargs: (True, ""))
+    monkeypatch.setattr(svc, "generate_pdf", pdf_conversion)
+    monkeypatch.setattr(svc, "merge_pdfs", pdf_conversion)
 
     config = {
         "output_mode": OUTPUT_MERGE,
@@ -218,11 +218,11 @@ def test_batch_generate_merge_mode_success(tmp_path, monkeypatch):
     assert progress  # 进度回调被调用
 
 
-def test_batch_generate_merge_failure_marks_inputs_failed(tmp_path, monkeypatch):
+def test_batch_generate_merge_failure_marks_inputs_failed(tmp_path, monkeypatch, pdf_conversion):
     svc = PDFGeneratorService()
     files = [tmp_path / "a.docx"]
     files[0].write_bytes(b"stub")
-    monkeypatch.setattr(svc, "generate_pdf", lambda src, out, cfg: (True, ""))
+    monkeypatch.setattr(svc, "generate_pdf", pdf_conversion)
     monkeypatch.setattr(svc, "merge_pdfs", lambda pdfs, out, mode, **kwargs: (False, "merge broke"))
 
     config = {"output_mode": OUTPUT_MERGE, "same_as_source": True, "merge_filename": "M.pdf"}
@@ -236,40 +236,42 @@ def test_batch_generate_merge_failure_marks_inputs_failed(tmp_path, monkeypatch)
     assert results[-1]["error"] == "merge broke"
 
 
-def test_batch_generate_merge_output_dir_collision(tmp_path, monkeypatch):
+def test_batch_generate_merge_output_dir_collision(tmp_path, monkeypatch, pdf_conversion):
     """合并输出文件已存在 → 自动加序号。"""
     svc = PDFGeneratorService()
     files = [tmp_path / "a.docx"]
     files[0].write_bytes(b"stub")
     (tmp_path / "Merged.pdf").write_bytes(b"existing")  # 制造冲突
-    monkeypatch.setattr(svc, "generate_pdf", lambda src, out, cfg: (True, ""))
+    monkeypatch.setattr(svc, "generate_pdf", pdf_conversion)
 
     captured = {}
 
     def fake_merge(pdfs, out, mode, **kwargs):
         captured["out"] = out
-        return True, ""
+        return pdf_conversion(pdfs, out, mode)
 
     monkeypatch.setattr(svc, "merge_pdfs", fake_merge)
     config = {"output_mode": OUTPUT_MERGE, "same_as_source": True, "merge_filename": "Merged.pdf"}
-    svc.batch_generate(files, config)
-    assert captured["out"].name == "Merged_1.pdf"
+    results = svc.batch_generate(files, config)
+    assert results[0]["success"] and results[0]["output"] == tmp_path / "Merged_1.pdf"
+    assert results[0]["output"].is_file() and not captured["out"].exists()
+    assert (tmp_path / "Merged.pdf").read_bytes() == b"existing"
 
 
-def test_batch_generate_merge_explicit_output_dir(tmp_path, monkeypatch):
+def test_batch_generate_merge_explicit_output_dir(tmp_path, monkeypatch, pdf_conversion):
     """same_as_source=False → 合并输出到指定 output_dir。"""
     svc = PDFGeneratorService()
     files = [tmp_path / "a.docx"]
     files[0].write_bytes(b"stub")
     out_dir = tmp_path / "outdir"
     out_dir.mkdir()
-    monkeypatch.setattr(svc, "generate_pdf", lambda src, out, cfg: (True, ""))
+    monkeypatch.setattr(svc, "generate_pdf", pdf_conversion)
 
     captured = {}
 
     def fake_merge(pdfs, out, mode, **kwargs):
         captured["out"] = out
-        return True, ""
+        return pdf_conversion(pdfs, out, mode)
 
     monkeypatch.setattr(svc, "merge_pdfs", fake_merge)
     config = {
@@ -278,22 +280,24 @@ def test_batch_generate_merge_explicit_output_dir(tmp_path, monkeypatch):
         "output_dir": out_dir,
         "merge_filename": "X.pdf",
     }
-    svc.batch_generate(files, config)
-    assert captured["out"] == out_dir / "X.pdf"
+    results = svc.batch_generate(files, config)
+    assert results[0]["success"] and results[0]["output"] == out_dir / "X.pdf"
+    assert results[0]["output"].is_file()
+    assert captured["out"].parent.parent == out_dir and not captured["out"].exists()
 
 
-def test_batch_generate_merge_passes_paper_config(tmp_path, monkeypatch):
+def test_batch_generate_merge_passes_paper_config(tmp_path, monkeypatch, pdf_conversion):
     """合并调用透传 paper_size/orientation/scale_mode(修核心 bug 的接线契约)。"""
     svc = PDFGeneratorService()
     files = [tmp_path / "a.docx"]
     files[0].write_bytes(b"stub")
-    monkeypatch.setattr(svc, "generate_pdf", lambda src, out, cfg: (True, ""))
+    monkeypatch.setattr(svc, "generate_pdf", pdf_conversion)
 
     captured = {}
 
     def fake_merge(pdfs, out, mode, **kwargs):
         captured.update(kwargs, mode=mode)
-        return True, ""
+        return pdf_conversion(pdfs, out, mode)
 
     monkeypatch.setattr(svc, "merge_pdfs", fake_merge)
     config = {
@@ -314,18 +318,18 @@ def test_batch_generate_merge_passes_paper_config(tmp_path, monkeypatch):
     assert captured["scale_mode"] == "fit_margin"
 
 
-def test_batch_generate_merge_default_paper_auto(tmp_path, monkeypatch):
+def test_batch_generate_merge_default_paper_auto(tmp_path, monkeypatch, pdf_conversion):
     """未配置纸张时合并仍以 auto(保持原样)调用,不改变默认行为。"""
     svc = PDFGeneratorService()
     files = [tmp_path / "a.docx"]
     files[0].write_bytes(b"stub")
-    monkeypatch.setattr(svc, "generate_pdf", lambda src, out, cfg: (True, ""))
+    monkeypatch.setattr(svc, "generate_pdf", pdf_conversion)
 
     captured = {}
 
     def fake_merge(pdfs, out, mode, **kwargs):
         captured.update(kwargs)
-        return True, ""
+        return pdf_conversion(pdfs, out, mode)
 
     monkeypatch.setattr(svc, "merge_pdfs", fake_merge)
     svc.batch_generate(files, {"output_mode": OUTPUT_MERGE, "same_as_source": True})
@@ -387,12 +391,12 @@ def test_generate_pdf_input_editable_auto_copies_unchanged(make_text_pdf, tmp_pa
     assert out.read_bytes() == src.read_bytes()
 
 
-def test_batch_generate_separate_progress_callback(tmp_path, monkeypatch):
+def test_batch_generate_separate_progress_callback(tmp_path, monkeypatch, pdf_conversion):
     svc = PDFGeneratorService()
     files = [tmp_path / "a.docx", tmp_path / "b.docx"]
     for f in files:
         f.write_bytes(b"stub")
-    monkeypatch.setattr(svc, "generate_pdf", lambda src, out, cfg: (True, ""))
+    monkeypatch.setattr(svc, "generate_pdf", pdf_conversion)
     calls = []
     svc.batch_generate(
         files,

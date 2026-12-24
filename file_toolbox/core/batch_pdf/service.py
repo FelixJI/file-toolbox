@@ -1,14 +1,18 @@
 """批量生成 PDF 核心逻辑:多格式转 PDF、合并、图片型、纸张/方向控制。"""
 
 import contextlib
+import os
 import shutil
+import stat
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from file_toolbox.common.file_utils import PDF_STAGING_PREFIX
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.operation_errors import preserve_history_result
+from file_toolbox.core.output_file import commit_numbered_output
 
 from .constants import (
     DPI_DEFAULT,
@@ -31,6 +35,16 @@ from .engine_manager import EngineManager
 # 注意:pdf_utils(顶层导入 pypdfium2/pypdf,连带 PIL)不在模块顶层导入——构造
 # 服务/打开生成 PDF 页只需轻量对象组装,该链冷导入合计可达数百 ms;合并、
 # 图片型转换、文件信息等能力在首次调用时按需导入(Issue #124 首切响应预算)。
+
+
+def available_pdf_path(requested: Path, reserved: set[Path] | None = None) -> Path:
+    """预览和执行共用的候选名。最终写入仍需排他提交。"""
+    candidate = requested
+    number = 0
+    while os.path.lexists(candidate) or (reserved and candidate.resolve() in reserved):
+        number += 1
+        candidate = requested.with_name(f"{requested.stem}_{number}.pdf")
+    return candidate
 
 
 class PDFGeneratorService:
@@ -80,18 +94,7 @@ class PDFGeneratorService:
         if output_dir is None:
             output_dir = source_path.parent
 
-        output_path = output_dir / f"{source_path.stem}.pdf"
-
-        # 如果文件已存在，添加序号
-        if output_path.exists():
-            counter = 1
-            while True:
-                output_path = output_dir / f"{source_path.stem}_{counter}.pdf"
-                if not output_path.exists():
-                    break
-                counter += 1
-
-        return output_path
+        return available_pdf_path(output_dir / f"{source_path.stem}.pdf")
 
     def get_engine_info(self, use_cache: bool = True) -> str:
         """获取当前引擎信息"""
@@ -257,6 +260,8 @@ class PDFGeneratorService:
         orientation: str = "auto",
         scale_mode: str = SCALE_DEFAULT,
         rotate: str = ROTATE_DEFAULT,
+        *,
+        on_input_error: Callable[[Path, str], None] | None = None,
     ) -> tuple[bool, str]:
         """
         合并多个PDF为一个
@@ -283,7 +288,71 @@ class PDFGeneratorService:
             orientation=orientation,
             scale_mode=scale_mode,
             rotate=rotate,
+            skip_missing=False,
+            on_input_error=on_input_error,
         )
+
+    @staticmethod
+    def _check_product(
+        path: Path, result: tuple[bool, str], *, allow_protected_copy: bool = False
+    ) -> tuple[bool, str]:
+        """不能把没有生成文件的输入计入成品或交给会跳过缺失文件的合并器。"""
+        if not result[0]:
+            return result
+        try:
+            info = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            return False, "转换器未生成 PDF 文件"
+        if not stat.S_ISREG(info.st_mode) or not info.st_size:
+            return False, "转换器未生成有效的 PDF 文件"
+        # 只在实际转换时加载解析器，避免拖慢桌面首屏和命令行预览。
+        from pypdf.errors import FileNotDecryptedError
+
+        from .pdf_utils import read_checked_pdf
+
+        try:
+            with path.open("rb") as stream:
+                reader = read_checked_pdf(stream, allow_protected_copy=allow_protected_copy)
+                if reader.is_encrypted and allow_protected_copy:
+                    return result
+                if not reader.pages:
+                    return False, "PDF 没有可用页面，请打开源文件核对后重新导出。"
+                # 受保护的 PDF 可能暴露页数但不允许读取页面。
+                if reader.is_encrypted:
+                    reader.pages[0]
+        except FileNotDecryptedError:
+            return False, "PDF 需要密码，请使用可正常打开的副本后单独生成。"
+        except Exception as error:
+            return False, f"无法打开生成的 PDF，请检查源文件或重新导出。({error})"
+        return result
+
+    def _write_output(
+        self,
+        target: Path,
+        write: Callable[[Path], tuple[bool, str]],
+        *,
+        allow_protected_copy: bool = False,
+    ) -> tuple[Path, bool, str]:
+        """Office 等转换器要求路径。先在目标目录内独占暂存，再提交已关闭的成品。"""
+        staging: Path | None = None
+        moved = False
+        try:
+            # 图片转换器默认以文件名写入文档标题，不能暴露通用暂存名。
+            name = target.name if target.suffix.lower() == ".pdf" else "result.pdf"
+            staging = self._new_temp_pdf(name, directory=target.parent)
+            success, error = self._check_product(
+                staging, write(staging), allow_protected_copy=allow_protected_copy
+            )
+            if not success:
+                return target, False, error
+            actual = commit_numbered_output(staging, target, numbered_suffix=".pdf")
+            moved = True
+            return actual, True, ""
+        except OSError as error:
+            return target, False, f"无法写入 PDF {target}：{error}"
+        finally:
+            if staging is not None:
+                self._cleanup_temp_pdf(staging, moved=moved)
 
     def batch_generate(
         self,
@@ -314,7 +383,11 @@ class PDFGeneratorService:
         output_dir = config.get("output_dir")
         same_as_source = config.get("same_as_source", True)
 
-        temp_pdfs = []  # 用于合并模式
+        merge_rows: dict[Path, int] = {}
+        merge_output: Path | None = None
+        if output_mode == OUTPUT_MERGE and files:
+            folder = files[0].parent if same_as_source else output_dir
+            merge_output = folder / config.get("merge_filename", "合并文档.pdf")
 
         for idx, file_path in enumerate(files):
             # 取消检查:在处理下一个文件前判断(已完成的文件照常计入 results)
@@ -324,18 +397,32 @@ class PDFGeneratorService:
             if progress_callback:
                 progress_callback(idx, total, f"正在处理: {file_path.name}")
 
-            # 确定输出目录
-            out_dir = file_path.parent if same_as_source else output_dir
-
-            # 确定输出文件名
-            if output_mode == OUTPUT_MERGE:
-                # 合并模式：先输出到临时目录
-                output_path = self._new_temp_pdf(f"{file_path.stem}_{idx}.pdf")
+            if merge_output is not None:
+                output_path = merge_output
+                try:
+                    temp = self._new_temp_pdf(f"{file_path.stem}_{idx}.pdf")
+                    success, error = self._check_product(
+                        temp, self.generate_pdf(file_path, temp, config)
+                    )
+                except OSError as exc:
+                    success, error = False, f"无法转换 {file_path}：{exc}"
+                if success:
+                    merge_rows[temp] = idx
             else:
-                output_path = self.get_output_filename(file_path, out_dir)
+                folder = file_path.parent if same_as_source or output_dir is None else output_dir
+                target = folder / f"{file_path.stem}.pdf"
 
-            # 生成PDF
-            success, error = self.generate_pdf(file_path, output_path, config)
+                def convert(destination: Path, source: Path = file_path) -> tuple[bool, str]:
+                    return self.generate_pdf(source, destination, config)
+
+                copy_pdf = (
+                    file_path.suffix.lower() == ".pdf"
+                    and config.get("pdf_type", PDF_TYPE_EDITABLE) == PDF_TYPE_EDITABLE
+                    and config.get("paper_size", "auto") not in PAPER_SIZES
+                )
+                output_path, success, error = self._write_output(
+                    target, convert, allow_protected_copy=copy_pdf
+                )
 
             result = {
                 "source": file_path,
@@ -345,39 +432,30 @@ class PDFGeneratorService:
             }
             results.append(result)
 
-            if success:
-                if output_mode == OUTPUT_MERGE:
-                    temp_pdfs.append(output_path)
-                elif on_output is not None:
-                    on_output(output_path, (idx,))
+            if success and merge_output is None and on_output is not None:
+                on_output(output_path, (idx,))
 
-        # 合并模式：合并所有PDF
-        if output_mode == OUTPUT_MERGE and temp_pdfs:
+        if merge_output is not None and merge_rows:
             if progress_callback:
                 progress_callback(total, total, "正在合并PDF...")
 
-            merge_filename = config.get("merge_filename", "合并文档.pdf")
-            if same_as_source and files:
-                merge_output = files[0].parent / merge_filename
-            else:
-                merge_output = output_dir / merge_filename
+            def fail_input(path: Path, message: str) -> None:
+                row = results[merge_rows[path]]
+                row["success"] = False
+                row["error"] = message
 
-            # 确保输出路径不存在
-            if merge_output.exists():
-                counter = 1
-                stem = merge_output.stem
-                while merge_output.exists():
-                    merge_output = merge_output.parent / f"{stem}_{counter}.pdf"
-                    counter += 1
-
-            success, error = self.merge_pdfs(
-                temp_pdfs,
+            merge_output, success, error = self._write_output(
                 merge_output,
-                config.get("print_mode", PRINT_MODE_SINGLE),
-                paper_size=config.get("paper_size", "auto"),
-                orientation=config.get("orientation", "auto"),
-                scale_mode=config.get("scale_mode", SCALE_DEFAULT),
-                rotate=config.get("rotate", ROTATE_DEFAULT),
+                lambda path: self.merge_pdfs(
+                    list(merge_rows),
+                    path,
+                    config.get("print_mode", PRINT_MODE_SINGLE),
+                    paper_size=config.get("paper_size", "auto"),
+                    orientation=config.get("orientation", "auto"),
+                    scale_mode=config.get("scale_mode", SCALE_DEFAULT),
+                    rotate=config.get("rotate", ROTATE_DEFAULT),
+                    on_input_error=fail_input,
+                ),
             )
 
             if success and on_output is not None:
@@ -385,8 +463,8 @@ class PDFGeneratorService:
 
             # 每个输入的成功状态表示最终产物,不能指向即将删除的中间文件。
             for result in results:
+                result["output"] = merge_output
                 if result["success"]:
-                    result["output"] = merge_output
                     result["success"] = success
                     result["error"] = error
 
@@ -434,20 +512,39 @@ class PDFGeneratorService:
 
         return get_file_info(file_path, SUPPORTED_FORMATS)
 
-    def _new_temp_pdf(self, name: str) -> Path:
-        # 每个中间文件拥有独立目录,不覆盖或清理其他调用的临时文件。
-        path = Path(tempfile.mkdtemp(prefix="file-toolbox-pdf-")) / name
+    def _new_temp_pdf(self, name: str, *, directory: Path | None = None) -> Path:
+        # 合并中间文件使用系统临时目录。最终写入与目标同卷，支持排他移动。
+        folder = tempfile.mkdtemp(prefix=PDF_STAGING_PREFIX, suffix=".tmp", dir=directory)
+        path = Path(folder) / name
         self.temp_files.append(path)
         return path
 
-    def _cleanup_temp_pdf(self, path: Path) -> None:
+    @staticmethod
+    def _remove_temp_file(path: Path) -> None:
         try:
             path.unlink(missing_ok=True)
+        except PermissionError:
+            # Windows 上 copy2 继承源文件的只读属性。只处理私有目录内未提交的
+            # 单链接普通副本，不跟随链接、不改原件或已提交成品的权限。
+            if os.name != "nt":
+                raise
+            info = path.stat(follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & stat.S_IWRITE:
+                raise
+            path.chmod(info.st_mode | stat.S_IWRITE, follow_symlinks=False)
+            path.unlink()
+
+    def _cleanup_temp_pdf(self, path: Path, *, moved: bool = False) -> None:
+        if moved:
+            # 暂存文件已移走，不能让 close 重试删除此后可能出现的同名文件。
+            self.temp_files.remove(path)
+        try:
+            if not moved:
+                self._remove_temp_file(path)
+                self.temp_files.remove(path)
             path.parent.rmdir()
         except Exception as error:
             self._cleanup_errors.append(error)
-        else:
-            self.temp_files.remove(path)
 
     def close(self, _from_del: bool = False, *, strict: bool = False) -> None:
         """释放本次临时文件和 Office;析构时不触发文件清理或嵌套 GC。"""

@@ -710,8 +710,7 @@ def test_convert_pdf_to_image_pdf_non_rgb_converted(tmp_path, monkeypatch):
 
     gray_img = Image.new("L", (5, 5), 128)
 
-    src = tmp_path / "a.pdf"
-    src.write_bytes(b"fake")
+    src = _make_pdf(tmp_path / "a.pdf", pages=1)
     out = tmp_path / "out.pdf"
 
     fake_bitmap = MagicMock()

@@ -54,6 +54,16 @@ def _mock_kinds(monkeypatch, available, engine="office", *, verified=False):
 # ---------- 下拉框填充 ----------
 
 
+def test_visible_defaults_match_the_first_generation(dlg):
+    config = dlg._build_config()
+    assert dlg.ui.radio_type_editable.isChecked() and config["pdf_type"] == "editable"
+    assert dlg.ui.radio_engine_auto.isChecked() and config["engine"] == "auto"
+    assert dlg.ui.radio_separate.isChecked() and config["output_mode"] == "separate"
+    assert dlg.ui.radio_same_dir.isChecked() and config["same_as_source"]
+    dlg.ui.radio_merge.click()
+    assert dlg.ui.radio_print_single.isChecked() and dlg._build_config()["print_mode"] == "single"
+
+
 def test_dpi_combo_populated(dlg):
     items = [dlg.ui.combo_dpi.itemText(i) for i in range(dlg.ui.combo_dpi.count())]
     assert items == ["150", "300", "600"]
@@ -262,6 +272,27 @@ def test_do_refresh_preview_merge_mode_uses_merge_filename(dlg, tmp_path):
     wait_page(dlg)
 
     assert cell(dlg.ui.table_files, 0, 1) == "合并文档.pdf"
+
+
+def test_change_output_mode_after_adding_files_refreshes_preview(dlg, tmp_path):
+    """先导入后选合并，修改名称、切回单独生成，预览都应跟随操作。"""
+    source = tmp_path / "scan.png"
+    source.touch()
+    dlg.selected_files = [source]
+    dlg._do_refresh_preview()
+    wait_page(dlg)
+    table = dlg.ui.table_files
+    assert cell(table, 0, 1) == "scan.pdf"
+
+    dlg.ui.radio_merge.click()
+    wait_page(dlg)
+    assert cell(table, 0, 1) == "合并文档.pdf"
+    dlg.ui.edit_merge_filename.setText("汇总.pdf")
+    wait_page(dlg)
+    assert cell(table, 0, 1) == "汇总.pdf"
+    dlg.ui.radio_separate.click()
+    wait_page(dlg)
+    assert cell(table, 0, 1) == "scan.pdf"
 
 
 def test_do_refresh_preview_empty_files_clears_table(dlg):

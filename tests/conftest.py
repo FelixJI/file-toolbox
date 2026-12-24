@@ -668,6 +668,17 @@ def make_text_pdf(tmp_path):
 
 
 @pytest.fixture
+def pdf_conversion(make_text_pdf):
+    """模拟按路径导出的转换器，成功时实际关闭并交付一份可读取的 PDF。"""
+
+    def convert(source, output, *args, **kwargs):
+        make_text_pdf(str(output.absolute()), ["sample"])
+        return True, ""
+
+    return convert
+
+
+@pytest.fixture
 def store_lock_probe(monkeypatch):
     """观察真实线程锁拒绝即时获取,不用 sleep 猜测竞争者是否已经执行。"""
     from file_toolbox.common import store_lock
