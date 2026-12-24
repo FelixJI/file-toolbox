@@ -109,7 +109,6 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         self.ui.setupUi(self)
         self._pdf_preview_pending = False
         self._pdf_metadata_rows: dict[Path, int] = {}
-        self._pdf_display_files: list[Path] = []
         self._sort_outputs: dict[int, tuple[Path, PdfFileVersion | None]] = {}
         self._sort_selection_revision = 0
         self._sort_batch = object()
@@ -503,6 +502,8 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
             else:
                 self._pdf_preview_pending = True
         elif not self._task.busy:
+            # 扫描可能在防抖结束前开始并取消，行名仍须跟随刚才的选择。
+            self._pdf_preview_pending = True
             self._refresh_preview()
 
     def _pdf_preview_rows(self, paths: list[Path]) -> list[tuple[list[str], None]]:
@@ -527,9 +528,8 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
             # 新输入已实际提交，旧结果不再有效；但未新增任何输入的扫描取消不清结果。
             self._reset_preview_rows()
             return
-        table_model(self.ui.table_files).append_rows(
-            self._pdf_preview_rows([i.path for i in batch])
-        )
+        paths = [item.path for item in batch]
+        table_model(self.ui.table_files).append_rows(self._pdf_preview_rows(paths), paths=paths)
 
     def _after_import(self) -> None:
         # 首批已带元数据；队列全部完成后同步消费配置变更和旧结果状态。
@@ -545,14 +545,16 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         self._pdf_preview_pending = False
 
     def _reset_preview_rows(self) -> None:
+        self._pdf_preview_pending = False
         self._invalidate_sort_outputs()
         model = table_model(self.ui.table_files)
         rows = self._pdf_preview_rows(self.selected_files)
-        if self._pdf_display_files == self.selected_files and model.rowCount() == len(rows):
+        if model.rowCount() == len(rows) and all(
+            model.source_path(i) == path for i, path in enumerate(self.selected_files)
+        ):
             model.update_rows(rows)
         else:
             model.replace_rows(rows, paths=self.selected_files)
-            self._pdf_display_files = list(self.selected_files)
 
     def _do_refresh_preview(self) -> None:
         self._preview_timer.stop()

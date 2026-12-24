@@ -58,7 +58,7 @@ class FileTableModel(QAbstractTableModel):
         super().__init__(parent)
         self.headers = headers
         self.rows: list[tuple[list[str], QColor | None]] = []
-        self._source_paths: tuple[Path, ...] = ()
+        self._source_paths: list[Path] = []
         self._emphasized: frozenset[int] = frozenset()
         self._bold = QFont()
         self._bold.setBold(True)
@@ -113,15 +113,21 @@ class FileTableModel(QAbstractTableModel):
         if paths is not None and len(paths) != len(rows):
             raise ValueError("预览行与源文件数量不一致")
         self.beginResetModel()
-        self._source_paths = tuple(paths) if paths is not None else ()
+        self._source_paths = list(paths) if paths is not None else []
         self._emphasized = frozenset(emphasized)
         self.rows = list(rows)
         self.endResetModel()
 
-    def append_rows(self, rows: Sequence[tuple[list[str], QColor | None]]) -> None:
+    def append_rows(
+        self, rows: Sequence[tuple[list[str], QColor | None]], *, paths: Sequence[Path]
+    ) -> None:
+        """导入批次的来源与行同时发布，取消或重导不依赖整表刷新。"""
+        if len(paths) != len(rows) or len(self._source_paths) != len(self.rows):
+            raise ValueError("预览行与源文件数量不一致")
         if rows:
             start = len(self.rows)
             self.beginInsertRows(QModelIndex(), start, start + len(rows) - 1)
+            self._source_paths.extend(paths)
             self.rows.extend(rows)
             self.endInsertRows()
 

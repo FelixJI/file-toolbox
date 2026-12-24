@@ -558,9 +558,11 @@ def test_extensionless_merge_keeps_name_and_explains_unavailable_handoff(
     assert window._pdf_sort_tab is None
 
 
-@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize(
+    ("cancel", "edit_before_scan"), [(False, False), (True, False), (True, True)]
+)
 def test_append_duplicates_keeps_edited_output_name(
-    window, monkeypatch, make_text_pdf, tmp_path, cancel
+    window, monkeypatch, make_text_pdf, tmp_path, cancel, edit_before_scan
 ):
     (tmp_path / "归档").mkdir()
     original = make_text_pdf("归档/扫描.pdf", ["original"])
@@ -579,11 +581,20 @@ def test_append_duplicates_keeps_edited_output_name(
     monkeypatch.setattr(FileScanWorker, "run", slow_scan)
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(original.parent))
     QMessageBox.question.return_value = QMessageBox.StandardButton.Yes
+
+    def edit_name():
+        source.ui.radio_merge.click()
+        source.ui.edit_merge_filename.setText("本月合订.pdf")
+
+    if edit_before_scan:
+        edit_name()
     source.ui.btn_select_folder.click()
     try:
         assert source._task.busy
-        source.ui.radio_merge.click()
-        source.ui.edit_merge_filename.setText("本月合订.pdf")
+        if edit_before_scan:
+            source._preview_timer.dispatch()  # 在扫描期间触发此前排队的预览
+        else:
+            edit_name()
         if cancel:
             source.ui.btn_cancel.click()
     finally:
@@ -842,3 +853,32 @@ def test_recursive_import_excludes_another_batch_still_writing_its_pdf(
     tab.ui.btn_select_folder.click()
     wait_page(tab)
     assert set(tab.selected_files) == {real, row["output"]}
+
+
+def test_immediate_reimport_keeps_each_source_path_before_and_after_generation(
+    window, monkeypatch, make_text_pdf, tmp_path
+):
+    paths = []
+    for department in ("东区", "西区"):
+        (tmp_path / department).mkdir()
+        paths.append(make_text_pdf(f"{department}/签收.pdf", ["No: 1"]))
+    source = window._pdf_tab
+    table = source.ui.table_files
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *args: (list(map(str, paths)), ""))
+
+    def check_sources():
+        for i, path in enumerate(paths):
+            assert cell(table, i, 0, Qt.ItemDataRole.ToolTipRole) == str(path)
+            assert cell(table, i, 0, Qt.ItemDataRole.AccessibleTextRole) == str(path)
+
+    source.ui.btn_select_files.click()
+    wait_page(source)
+    check_sources()
+    source.ui.btn_clear_files.click()
+    source.ui.btn_select_files.click()
+    wait_page(source)
+    check_sources()
+    source.ui.btn_generate.click()
+    wait_page(source)
+    assert all(cell(table, i, 3) == "成功" for i in range(2))
+    check_sources()
