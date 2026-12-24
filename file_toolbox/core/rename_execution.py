@@ -5,13 +5,13 @@ import errno
 import os
 import stat
 import sys
-from collections.abc import Callable, Mapping, MutableMapping
+from collections.abc import Callable, Iterable, Mapping, MutableMapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from file_toolbox.common.file_utils import verify_file_version
+from file_toolbox.common.file_utils import path_spelling, verify_file_version
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.path_map import PathMap
 
@@ -71,16 +71,49 @@ def _same_parent(source: Path, target: Path) -> bool:
         return False
 
 
+def conflicting_paths(
+    paths: Iterable[Path], cancel_check: Callable[[], bool] | None = None
+) -> dict[str, str] | None:
+    """只对同名候选核对实际父目录。返回各输入拼写的冲突原因，取消时返回 None。"""
+    groups: dict[str, list[Path]] = {}
+    for path in paths:
+        if cancel_check and cancel_check():
+            return None
+        groups.setdefault(os.path.normcase(path.name), []).append(path)
+
+    conflicts: dict[str, str] = {}
+    folders: dict[str, str] = {}
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        # 目标通常尚不存在。只解析目录，避免将目标位置已有的链接当成目标本身。
+        seen: dict[str, str] = {}
+        for path in group:
+            if cancel_check and cancel_check():
+                return None
+            parent = path.parent
+            key = str(parent)
+            if key not in folders:
+                try:
+                    folders[key] = path_spelling(str(parent.resolve()))
+                except (OSError, ValueError, RuntimeError) as exc:
+                    conflicts[str(path)] = f"无法核对同名目标的目录（{exc}）"
+                    continue
+            folder = folders[key]
+            if folder in seen:
+                conflicts[seen[folder]] = conflicts[str(path)] = "批内重复目标"
+            else:
+                seen[folder] = str(path)
+    return conflicts
+
+
 def plan_mapping(
     mapping: Mapping[Path, Path], cancel_check: Callable[[], bool] | None = None
 ) -> PathMap[PlanEntry]:
     """只允许原目录内普通文件改名;批内重复目标全部拒绝。"""
-    counts: dict[str, int] = {}
-    for target in mapping.values():
-        if cancel_check and cancel_check():
-            return PathMap()
-        key = path_key(target)
-        counts[key] = counts.get(key, 0) + 1
+    conflicts = conflicting_paths(mapping.values(), cancel_check)
+    if conflicts is None:
+        return PathMap()
     result = PathMap[PlanEntry]()
     for source, target in mapping.items():
         if cancel_check and cancel_check():
@@ -103,9 +136,10 @@ def plan_mapping(
             or not stat.S_ISREG(info.st_mode)
         ):
             state, detail = PlanState.INVALID, "仅支持同目录内普通文件的有效文件名"
-        elif counts[path_key(target)] > 1 or os.path.lexists(target):
-            state = PlanState.CONFLICT
-            detail = "批内重复目标" if counts[path_key(target)] > 1 else "目标已存在"
+        elif str(target) in conflicts:
+            state, detail = PlanState.CONFLICT, conflicts[str(target)]
+        elif os.path.lexists(target):
+            state, detail = PlanState.CONFLICT, "目标已存在"
         else:
             state = PlanState.READY
         result[source] = PlanEntry(target, state, detail, info)
@@ -233,7 +267,8 @@ def undo_record(store: JsonHistoryStore, record_id: int) -> RenameResult:
             or any(not isinstance(k, str) or not isinstance(v, str) for k, v in mapping.items())
             or any(not isinstance(k, str) or k not in mapping for k in remaining)
             or len(set(remaining)) != len(remaining)
-            or len({path_key(Path(v)) for v in mapping.values()}) != len(mapping)
+            or conflicting_paths(Path(v) for v in mapping.values())
+            or conflicting_paths(Path(k) for k in mapping)
         ):
             result.errors.append("撤销记录不完整或有重复目标,未执行文件操作。")
             return result

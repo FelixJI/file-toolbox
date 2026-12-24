@@ -408,3 +408,81 @@ def test_batch_spelling_limits_directory_reads_and_falls_back_to_files(tmp_path,
         assert all(item.state == PlanState.READY for item in plan.values())
         assert len(seen) == (0 if mode == "denied" else len(chosen))
     assert not list(tmp_path.glob("P_*"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 扩展路径和真实大小写")
+@pytest.mark.parametrize("reverse", [False, True])
+def test_rename_previews_alias_directory_collision_before_moving(tmp_path, reverse):
+    from pathlib import Path
+
+    first, second, last = (tmp_path / name for name in ("A-1.txt", "A-2.txt", "Y.txt"))
+    first.write_bytes(b"alpha")
+    second.write_bytes(b"beta")
+    last.write_bytes(b"good")
+    sources = [tmp_path / "a-1.txt", Path("\\\\?\\" + str(second)), last]
+    if reverse:
+        sources.reverse()
+    store = JsonHistoryStore(tmp_path / "history")
+    svc = FileRenameService(store)
+    plan = svc.plan_operations(
+        sources,
+        [
+            {"type": "regex_replace", "params": {"pattern": "^A-[12]$", "replace": "X"}},
+            {"type": "regex_replace", "params": {"pattern": "^Y$", "replace": "Z"}},
+        ],
+    )
+    assert [p.state for source, p in plan.items() if source != last] == [PlanState.CONFLICT] * 2
+    assert plan[last].state == PlanState.READY
+    assert all(path.exists() for path in (first, second, last))
+    result = svc.execute_rename_result({p: row.target for p, row in plan.items()})
+    assert result.count == 1 and len(result.errors) == 2
+    assert first.read_bytes() == b"alpha" and second.read_bytes() == b"beta"
+    assert not (tmp_path / "X.txt").exists()
+    assert (tmp_path / "Z.txt").read_bytes() == b"good"
+    (record,) = store.get_records("rename")
+    assert record["data"]["rename_map"] == {str(last): str(tmp_path / "Z.txt")}
+
+
+def test_undo_rejects_two_paths_back_to_one_original(tmp_path):
+    source = tmp_path / "原件.txt"
+    alias = tmp_path / "子目录" / ".." / source.name
+    (tmp_path / "子目录").mkdir()
+    first, second = tmp_path / "甲.txt", tmp_path / "乙.txt"
+    first.write_bytes(b"alpha")
+    second.write_bytes(b"beta")
+    store = JsonHistoryStore(tmp_path / "history")
+    record = store.add_record(
+        "rename",
+        {
+            "schema_version": 2,
+            "rename_map": {str(source): str(first), str(alias): str(second)},
+            "file_ids": {
+                str(source): rename_execution.file_id(first),
+                str(alias): rename_execution.file_id(second),
+            },
+        },
+    )
+    result = FileRenameService(store).undo_record(record)
+    assert result.count == 0 and result.errors
+    assert not source.exists()
+    assert first.read_bytes() == b"alpha" and second.read_bytes() == b"beta"
+    assert "undo_remaining" not in store.get_record("rename", record)["data"]
+
+
+def test_multiple_targets_in_independent_folders_keep_same_output_name(tmp_path):
+    from file_toolbox.common.path_map import PathMap
+
+    left, right = _similar_parents(tmp_path)
+    pairs = PathMap()
+    for folder, data in [(left, b"alpha"), (right, b"beta")]:
+        old = folder / "A.txt"
+        old.write_bytes(data)
+        pairs[old] = folder / "X.txt"
+    store = JsonHistoryStore(tmp_path / "history")
+    service = FileRenameService(store)
+    result = service.execute_rename_result(pairs)
+    assert result.count == 2 and not result.errors
+    assert [(d / "X.txt").read_bytes() for d in (left, right)] == [b"alpha", b"beta"]
+    (record,) = store.get_records("rename")
+    assert service.undo_record(record["id"]).count == 2
+    assert [(d / "A.txt").read_bytes() for d in (left, right)] == [b"alpha", b"beta"]
