@@ -5,7 +5,9 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from PIL import Image
 from pypdf import PdfReader, PdfWriter
+from pypdf.generic import ArrayObject, NameObject, NullObject, NumberObject
 from typer.testing import CliRunner
 
 from file_toolbox.cli.main import app
@@ -382,3 +384,56 @@ def test_disappearing_page_during_final_merge_is_not_silently_skipped(
     assert len(rows) == 2 and all(not row["success"] and "丢失" in row["error"] for row in rows)
     assert not notified and set(tmp_path.iterdir()) == set(sources)
     assert [pages(path) for path in sources] == [["red"], ["blue"]]
+
+
+@pytest.mark.parametrize("kind", ["annotation", "duplex"])
+def test_late_bad_pdf_does_not_change_other_pages_or_finish_as_a_success(
+    kind, make_text_pdf, tmp_path, monkeypatch
+):
+    """读页树正常，追加批注或计算双面补白时才暴露的异常。"""
+    monkeypatch.chdir(tmp_path)
+    first = make_text_pdf("east.pdf", ["east"])
+    last = make_text_pdf("west.pdf", ["west"])
+    bad = tmp_path / "内容有误.pdf"
+    writer = PdfWriter()
+    try:
+        page = writer.add_blank_page(width=72, height=72)
+        if kind == "annotation":
+            page[NameObject("/Annots")] = ArrayObject([NullObject()])
+        else:
+            page[NameObject("/MediaBox")] = ArrayObject([NumberObject(i) for i in (0, 0, 72)])
+        writer.write(bad)
+    finally:
+        writer.close()
+    ready = []
+    history = JsonHistoryStore()
+    service = PDFGeneratorService(history)
+    try:
+        rows = service.batch_generate(
+            [first, bad, last],
+            {"output_mode": "merge", "print_mode": "duplex" if kind == "duplex" else "single"},
+            on_output=lambda path, ids: ready.append((path, ids)),
+        )
+    finally:
+        service.close(strict=True)
+    assert [row["success"] for row in rows] == [True, False, True]
+    assert rows[1]["source"] == bad and "PDF" in rows[1]["error"]
+    output = rows[0]["output"]
+    assert ready == [(output, (0, 2))]
+    assert pages(output) == (["east", "", "west", ""] if kind == "duplex" else ["east", "west"])
+    data = history.get_records("pdf")[-1]["data"]
+    assert (data["success"], data["failed"]) == (2, 1)
+
+
+def test_image_document_title_does_not_expose_the_staging_name(tmp_path):
+    source = tmp_path / "签收记录.png"
+    with Image.new("RGB", (160, 210), "red") as image:
+        image.save(source)
+    service = PDFGeneratorService()
+    try:
+        row = service.batch_generate([source], {})[0]
+    finally:
+        service.close(strict=True)
+    assert row["success"]
+    with row["output"].open("rb") as stream:
+        assert PdfReader(stream).metadata.title == source.stem

@@ -523,7 +523,6 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         )
 
     def _after_import(self) -> None:
-        self._pdf_display_files = list(self.selected_files)
         # 首批已带元数据；队列全部完成后同步消费配置变更和旧结果状态。
         if self._import_changed or self._pdf_preview_pending:
             self._pdf_preview_pending = False
@@ -540,7 +539,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         if self._pdf_display_files == self.selected_files and model.rowCount() == len(rows):
             model.update_rows(rows)
         else:
-            model.replace_rows(rows)
+            model.replace_rows(rows, paths=self.selected_files)
             self._pdf_display_files = list(self.selected_files)
 
     def _do_refresh_preview(self) -> None:

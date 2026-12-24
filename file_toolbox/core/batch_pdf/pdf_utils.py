@@ -4,6 +4,7 @@ PDF工具函数
 包含PDF合并、PDF转图片型PDF、页面重排到指定纸张等功能
 """
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -399,6 +400,7 @@ def merge_pdfs(
     rotate: str = ROTATE_DEFAULT,
     *,
     skip_missing: bool = True,
+    on_input_error: Callable[[Path, str], None] | None = None,
 ) -> tuple[bool, str]:
     """
     合并多个PDF为一个
@@ -406,6 +408,7 @@ def merge_pdfs(
     Args:
         pdf_files: PDF文件列表
         skip_missing: 是否允许略过缺失文件。批量生成的中间页必须齐全。
+        on_input_error: 批量生成时报告无法拼接的输入，仅保留其他文档。
         output_path: 输出路径
         print_mode: 打印模式 ('single'单面, 'duplex'双面)
         paper_size: 纸张尺寸 ("auto"保持原样, 或 "A3"/"A4"/"A5"/"Letter"/"Legal");
@@ -425,28 +428,55 @@ def merge_pdfs(
             return False, "合并PDF失败: 没有可合并的PDF文件"
 
         repaper = paper_size in PAPER_SIZES
+
+        def append_document(writer: PdfWriter, pdf_file: Path) -> None:
+            with pdf_file.open("rb") as stream:
+                reader = PdfReader(stream)
+                start = len(writer.pages)
+                writer.append(reader)
+
+                if repaper:
+                    for idx in range(start, len(writer.pages)):
+                        _repaper_page(
+                            writer.pages[idx], paper_size, orientation, scale_mode, rotate
+                        )
+
+                if print_mode == PRINT_MODE_DUPLEX and len(reader.pages) % 2 == 1:
+                    # 补白页与前一页重排后的最终尺寸一致
+                    last_page = writer.pages[len(writer.pages) - 1]
+                    writer.add_blank_page(
+                        width=float(last_page.mediabox.width),
+                        height=float(last_page.mediabox.height),
+                    )
+
+        included: list[Path] = []
+        rebuild = False
         writer = PdfWriter()
         try:
             for pdf_file in existing_files:
-                with pdf_file.open("rb") as stream:
-                    reader = PdfReader(stream)
-                    start = len(writer.pages)
-                    writer.append(reader)
+                try:
+                    append_document(writer, pdf_file)
+                except (MemoryError, OSError):
+                    raise
+                except Exception as error:
+                    if on_input_error is None:
+                        raise
+                    on_input_error(pdf_file, f"此 PDF 无法合并，请重新导出后补做。({error})")
+                    # append 可能已写入部分页、批注或书签。丢弃整个写入器，继续核对余项。
+                    writer.close()
+                    writer = PdfWriter()
+                    rebuild = bool(included)
+                else:
+                    included.append(pdf_file)
 
-                    if repaper:
-                        for idx in range(start, len(writer.pages)):
-                            _repaper_page(
-                                writer.pages[idx], paper_size, orientation, scale_mode, rotate
-                            )
-
-                    if print_mode == PRINT_MODE_DUPLEX and len(reader.pages) % 2 == 1:
-                        # 补白页与前一页重排后的最终尺寸一致
-                        last_page = writer.pages[len(writer.pages) - 1]
-                        writer.add_blank_page(
-                            width=float(last_page.mediabox.width),
-                            height=float(last_page.mediabox.height),
-                        )
-
+            if not included:
+                return False, "没有可合并的 PDF 文件"
+            if rebuild:
+                # 仅在丢弃过有效页时按原序重建一次。再次失败则整批报错，不交付残件。
+                writer.close()
+                writer = PdfWriter()
+                for pdf_file in included:
+                    append_document(writer, pdf_file)
             writer.write(output_path)
         finally:
             writer.close()

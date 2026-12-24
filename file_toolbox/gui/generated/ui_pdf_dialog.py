@@ -54,11 +54,16 @@ class PdfResultTableModel(FileTableModel):
     ) -> object:
         if (
             index.isValid()
-            and index.column() == 1
+            and index.column() in (0, 1)
             and role in (Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.AccessibleTextRole)
-            and (path := self.output_paths.get(index.row())) is not None
         ):
-            return str(path)
+            path = (
+                self.source_path(index.row())
+                if index.column() == 0
+                else self.output_paths.get(index.row())
+            )
+            if path is not None:
+                return str(path)
         return super().data(index, role)
 
 

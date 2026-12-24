@@ -89,6 +89,7 @@ def test_explicit_selected_output_preview_and_sort(
     assert cell(source.ui.table_files, 0, 3) == "成功"
     assert cell(source.ui.table_files, 1, 1) == "second_2.pdf"
     assert cell(source.ui.table_files, 2, 1) == "未生成"
+    assert cell(source.ui.table_files, 2, 0, Qt.ItemDataRole.ToolTipRole) == str(broken)
     assert cell(source.ui.table_files, 2, 3).startswith("失败")
     assert window._pdf_sort_tab is None  # 未点击不构造目标页
     assert not source.ui.btn_open_sort.isEnabled()
@@ -523,6 +524,10 @@ def test_same_name_in_distinct_directories_identifies_each_output(
     table = source.ui.table_files
     outputs = [tmp_path / directory / "same_1.pdf" for directory in ("left", "right")]
     for i, output in enumerate(outputs):
+        assert cell(table, i, 0, Qt.ItemDataRole.ToolTipRole) == str(output.with_name("same.pdf"))
+        assert cell(table, i, 0, Qt.ItemDataRole.AccessibleTextRole) == str(
+            output.with_name("same.pdf")
+        )
         assert cell(table, i, 1) == "same_1.pdf"
         assert cell(table, i, 1, Qt.ItemDataRole.ToolTipRole) == str(output)
     _pick(source, 0).click()

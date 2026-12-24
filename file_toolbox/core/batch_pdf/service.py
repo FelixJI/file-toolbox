@@ -259,6 +259,8 @@ class PDFGeneratorService:
         orientation: str = "auto",
         scale_mode: str = SCALE_DEFAULT,
         rotate: str = ROTATE_DEFAULT,
+        *,
+        on_input_error: Callable[[Path, str], None] | None = None,
     ) -> tuple[bool, str]:
         """
         合并多个PDF为一个
@@ -286,6 +288,7 @@ class PDFGeneratorService:
             scale_mode=scale_mode,
             rotate=rotate,
             skip_missing=False,
+            on_input_error=on_input_error,
         )
 
     @staticmethod
@@ -332,7 +335,9 @@ class PDFGeneratorService:
         staging: Path | None = None
         moved = False
         try:
-            staging = self._new_temp_pdf("result.pdf", directory=target.parent)
+            # 图片转换器默认以文件名写入文档标题，不能暴露通用暂存名。
+            name = target.name if target.suffix.lower() == ".pdf" else "result.pdf"
+            staging = self._new_temp_pdf(name, directory=target.parent)
             success, error = self._check_product(
                 staging, write(staging), allow_protected_copy=allow_protected_copy
             )
@@ -376,7 +381,7 @@ class PDFGeneratorService:
         output_dir = config.get("output_dir")
         same_as_source = config.get("same_as_source", True)
 
-        temp_pdfs: list[Path] = []
+        merge_rows: dict[Path, int] = {}
         merge_output: Path | None = None
         if output_mode == OUTPUT_MERGE and files:
             folder = files[0].parent if same_as_source else output_dir
@@ -400,7 +405,7 @@ class PDFGeneratorService:
                 except OSError as exc:
                     success, error = False, f"无法转换 {file_path}：{exc}"
                 if success:
-                    temp_pdfs.append(temp)
+                    merge_rows[temp] = idx
             else:
                 folder = file_path.parent if same_as_source or output_dir is None else output_dir
                 target = folder / f"{file_path.stem}.pdf"
@@ -428,20 +433,26 @@ class PDFGeneratorService:
             if success and merge_output is None and on_output is not None:
                 on_output(output_path, (idx,))
 
-        if merge_output is not None and temp_pdfs:
+        if merge_output is not None and merge_rows:
             if progress_callback:
                 progress_callback(total, total, "正在合并PDF...")
+
+            def fail_input(path: Path, message: str) -> None:
+                row = results[merge_rows[path]]
+                row["success"] = False
+                row["error"] = message
 
             merge_output, success, error = self._write_output(
                 merge_output,
                 lambda path: self.merge_pdfs(
-                    temp_pdfs,
+                    list(merge_rows),
                     path,
                     config.get("print_mode", PRINT_MODE_SINGLE),
                     paper_size=config.get("paper_size", "auto"),
                     orientation=config.get("orientation", "auto"),
                     scale_mode=config.get("scale_mode", SCALE_DEFAULT),
                     rotate=config.get("rotate", ROTATE_DEFAULT),
+                    on_input_error=fail_input,
                 ),
             )
 
