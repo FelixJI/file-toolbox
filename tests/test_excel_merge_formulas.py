@@ -5,6 +5,7 @@
 """
 
 import re
+from contextlib import closing
 
 import pytest
 from openpyxl import Workbook, load_workbook
@@ -402,6 +403,7 @@ def test_plan_notes_how_many_formulas_change_per_sheet(make_xlsx):
     ("formula", "reason"),
     [
         ("=INDIRECT(A1)", "引用了单元格 A1"),
+        ("=SUM(C1:INDIRECT(A1))", "引用了单元格 A1"),
         ('=INDIRECT("明细"&A1)', "引用了单元格 A1"),
         ('=INDIRECT(ADDRESS(1,1,1,TRUE,"明细"))', "由函数 ADDRESS 动态生成"),
     ],
@@ -653,3 +655,52 @@ def test_line_breaks_and_literal_error_labels_are_not_operators():
     formula = "=\"明细!A1\n第二行\"&\n明细!A1\n&'备注#REF!'!A1"
     expected = "=\"明细!A1\n第二行\"&\n'明细~2'!A1\n&'已改'!A1"
     assert redirector.redirect(formula, "汇总!A1") == expected
+
+
+def test_expanded_formula_rejected_before_copy_and_shorter_name_can_retry(make_xlsx, tmp_path):
+    """原式只有 5500 字符，但带前缀达 34100，写入后会无声丢掉 43 项。"""
+    original = "=" + "+".join(["A!A1"] * 1100)
+    src = make_xlsx("a" * 23 + ".xlsx", {"汇总": [[original]], "A": [[1]]})
+    svc = ExcelMergeService()
+    plans, failed = svc.plan_sheets([src], FORMULAS)
+    result = svc.merge([src], tmp_path / "monthly.xlsx", FORMULAS)
+    assert not plans and not result.output and not (tmp_path / "monthly.xlsx").exists()
+    assert len(failed) == 1 and failed == result.failed
+    assert "汇总!A1" in failed[0].error and "8192" in failed[0].error
+    retry = svc.merge(
+        [src], tmp_path / "monthly.xlsx", MergeOptions(naming=NAMING_KEEP, mode=MODE_FORMULAS)
+    )
+    assert retry.success
+    with closing(load_workbook(retry.output)) as merged:
+        assert merged["汇总"]["A1"].value == original
+
+
+def test_excel_formula_limit_applies_before_openpyxl_truncation():
+    redirector = FormulaRedirector({"表": "新表"})
+    base = "=表!B2" + "+0" * 4093
+    assert len(redirector.redirect(base, "C1")) == 8192
+    with pytest.raises(FormulaRedirectError, match="8192"):
+        redirector.redirect(base + "+0", "C1")
+
+
+@pytest.mark.parametrize(
+    "coordinate", ["XFE1", "A1048577", "A0", "A1:$XFE$3", "$XFE:XFF", "$1:1048577"]
+)
+def test_out_of_bounds_sheet_local_names_are_not_redirected_as_cells(coordinate):
+    redirector = FormulaRedirector({"明细": "本月明细"})
+    with pytest.raises(FormulaRedirectError, match="定义名称"):
+        redirector.redirect(f"=明细!{coordinate}", "B1")
+    assert redirector.redirect("=明细!$XFD$1048576", "B1") == "=本月明细!$XFD$1048576"
+
+
+def test_failure_identifies_source_directory_if_filenames_match(make_xlsx, tmp_path):
+    for area in ("东区", "西区"):
+        (tmp_path / area).mkdir()
+    ok = make_xlsx("东区/月报.xlsx", {"汇总": [["=明细!A1"]], "明细": [[120]]})
+    bad = make_xlsx("西区/月报.xlsx", {"汇总": [["=明细!A1"]]}, {"明细": "hidden"})
+    svc = ExcelMergeService()
+    plans, failed = svc.plan_sheets([ok, bad], FORMULAS)
+    result = svc.merge([ok, bad], tmp_path / "归档.xlsx", FORMULAS)
+    assert [row.file for row in plans] == [row.file for row in result.sheets] == [str(ok)] * 2
+    assert len(failed) == 1 and failed == result.failed
+    assert failed[0].file == str(bad) and "汇总!A1" in failed[0].error

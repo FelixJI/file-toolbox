@@ -11,6 +11,7 @@ formulas 模式下,同一文件内的直接跨工作表引用改到合并后实�
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from copy import copy, deepcopy
@@ -41,6 +42,12 @@ if TYPE_CHECKING:
 
 ProgressCallback = Callable[[int, int, str], None]
 CancelCheck = Callable[[], bool]
+
+
+def _source_labels(files: list[Path]) -> dict[Path, str]:
+    """跨目录同名时展示输入路径，用户可据此只补做失败的那一份。"""
+    counts = Counter(path.name.casefold() for path in files)
+    return {path: str(path) if counts[path.name.casefold()] > 1 else path.name for path in files}
 
 
 class _SheetEntry(NamedTuple):
@@ -86,10 +93,11 @@ class ExcelMergeService(LoggableMixin):
         plans: list[SheetPlan] = []
         failed: list[FailedSource] = []
         namer = SheetNamer()
+        labels = _source_labels(files)
         total = len(files)
         for idx, path in enumerate(files, start=1):
             if progress_callback is not None:
-                progress_callback(idx, total, f"读取 {path.name}")
+                progress_callback(idx, total, f"读取 {labels[path]}")
             next_namer = deepcopy(namer)
             source_plans: list[SheetPlan] = []
             stage = "无法读取"
@@ -101,7 +109,7 @@ class ExcelMergeService(LoggableMixin):
                     rewrites = self._formula_rewrites(entries, options)
                     source_plans = [
                         SheetPlan(
-                            path.name,
+                            labels[path],
                             entry.title,
                             entry.target,
                             entry.ws is not None,
@@ -112,7 +120,7 @@ class ExcelMergeService(LoggableMixin):
             except MemoryError:
                 raise
             except Exception as error:
-                failed.append(FailedSource(path.name, f"{stage}: {error}"))
+                failed.append(FailedSource(labels[path], f"{stage}: {error}"))
                 self.logger.warning("源文件预览失败,跳过: %s (%s)", path, error)
                 continue
             plans.extend(source_plans)
@@ -172,6 +180,7 @@ class ExcelMergeService(LoggableMixin):
         merged: list[MergedSheet] = []
         failed: list[FailedSource] = []
         cancelled = False
+        labels = _source_labels(files)
         total = len(files)
 
         for idx, path in enumerate(files, start=1):
@@ -180,7 +189,7 @@ class ExcelMergeService(LoggableMixin):
                 self.logger.info("Excel 合并被取消,已处理 %d/%d 个文件", idx - 1, total)
                 break
             if progress_callback is not None:
-                progress_callback(idx, total, f"合并 {path.name}")
+                progress_callback(idx, total, f"合并 {labels[path]}")
             next_namer = deepcopy(namer)
             source_sheets: list[MergedSheet] = []
             previous_count = len(dest.worksheets)
@@ -198,7 +207,7 @@ class ExcelMergeService(LoggableMixin):
                             continue
                         dst = self._copy_worksheet(entry.ws, dest, entry.target)
                         self._apply_formula_rewrites(dst, rewrites.get(entry.title, {}))
-                        source_sheets.append(MergedSheet(path.name, entry.title, entry.target))
+                        source_sheets.append(MergedSheet(labels[path], entry.title, entry.target))
             except MemoryError:
                 raise
             except Exception as error:
@@ -209,7 +218,7 @@ class ExcelMergeService(LoggableMixin):
                 except Exception as cleanup_error:
                     self.logger.exception("撤回失败源工作表失败,终止合并: %s", path)
                     raise error from cleanup_error
-                failed.append(FailedSource(path.name, f"{stage}: {error}"))
+                failed.append(FailedSource(labels[path], f"{stage}: {error}"))
                 continue
             merged.extend(source_sheets)
             namer = next_namer

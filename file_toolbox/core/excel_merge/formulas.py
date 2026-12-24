@@ -22,12 +22,14 @@ _PLAIN_NAME = re.compile(r"(?:[^\W\d_]|_)\w*\Z")
 # 形似单元格地址或 R1C1 的列标,必须加引号
 _CELL_LIKE = re.compile(r"(?:[A-Za-z]{1,3}[0-9]+|[RC])\Z")
 # 直接的单元格引用:A1、$B$2、A1:B2、整列 B:B、整行 2:2(单独的 JPY、123 是定义名)
-_CELL = r"\$?[A-Za-z]{1,3}\$?\d+"
+_CELL = r"\$?[A-Za-z]{1,3}\$?[0-9]+"
 _DIRECT_REF = re.compile(
-    rf"(?:{_CELL}(?::{_CELL})?|\$?[A-Za-z]{{1,3}}:\$?[A-Za-z]{{1,3}}|\$?\d+:\$?\d+)\Z"
+    rf"(?:{_CELL}(?::{_CELL})?|\$?[A-Za-z]{{1,3}}:\$?[A-Za-z]{{1,3}}|\$?[0-9]+:\$?[0-9]+)\Z"
 )
 # INDIRECT 参数里只允许嵌套这些函数:它们只返回数字,不可能带出工作表名
 _NUMERIC_FUNCTIONS = frozenset({"row", "column"})
+# Microsoft Excel 的公式字符和工作表坐标上限。
+_MAX_FORMULA_LENGTH = 8192
 _EXCERPT_LEN = 80
 _VALUES = "或改用 values 模式"
 _INDIRECT_CALL = re.compile(r"indirect\s*\(", re.IGNORECASE)
@@ -151,6 +153,17 @@ class FormulaRedirector:
 
     def redirect(self, formula: str, cell: str) -> str:
         """返回改到输出表名的公式文本;不能安全重定向时抛 FormulaRedirectError。"""
+        result = self._redirect(formula, cell)
+        if len(result) > _MAX_FORMULA_LENGTH:
+            raise _fail(
+                cell,
+                formula,
+                f"输出公式长 {len(result)} 个字符，超出 Excel 的 {_MAX_FORMULA_LENGTH} 字符限制。"
+                f"请缩短表名、尝试保留原名(CLI 用 --naming keep){_VALUES}",
+            )
+        return result
+
+    def _redirect(self, formula: str, cell: str) -> str:
         if not formula.startswith("="):
             return formula
         if "!" not in formula and (
@@ -202,7 +215,9 @@ class FormulaRedirector:
             if token.subtype == Token.OPEN:
                 if "!" in token.value:
                     raise _fail(cell, formula, _UNPARSABLE)
-                name = token.value[:-1].lstrip("@").casefold().removeprefix("_xlfn.")
+                # Tokenizer 会把 A1:INDIRECT( 的区间起点也合在函数名里。
+                head = token.value[:-1].rsplit(":", 1)[-1]
+                name = head.lstrip("@").casefold().removeprefix("_xlfn.")
                 if "indirect" in functions and name not in _NUMERIC_FUNCTIONS:
                     raise _fail(cell, formula, self._indirect(f"由函数 {name.upper()} 动态生成"))
                 functions.append(name)
@@ -264,8 +279,16 @@ class FormulaRedirector:
     @staticmethod
     def _require_direct(rest: str, ref: str, cell: str, formula: str) -> None:
         """引用的单元格部分必须是直接坐标:A1、$B$2、A1:B2、B:B、2:2。"""
-        if not _DIRECT_REF.match(rest):
+        if not _DIRECT_REF.fullmatch(rest):
             raise _fail(cell, formula, _NOT_DIRECT.format(ref=ref, rest=rest))
+        # 超出表格范围的 XFE1 等可以是定义名称，不可当成有效的单元格重写。
+        for endpoint in rest.replace("$", "").upper().split(":"):
+            column = endpoint.rstrip("0123456789")
+            row = endpoint[len(column) :]
+            if (len(column) == 3 and column > "XFD") or (
+                row and (len(row) > 7 or not 1 <= int(row) <= 1_048_576)
+            ):
+                raise _fail(cell, formula, _NOT_DIRECT.format(ref=ref, rest=rest))
 
     def _resolve(self, text: str, ref: str, cell: str, formula: str) -> tuple[str, str]:
         """把引用中的工作表名部分换成输出名,返回 (输出工作表名, 新的工作表名部分)。"""
