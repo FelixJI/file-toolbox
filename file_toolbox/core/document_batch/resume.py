@@ -3,6 +3,7 @@
 import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
+from itertools import pairwise
 from pathlib import Path, PurePosixPath
 
 from .comparison import InputVersion, number_and_title
@@ -19,7 +20,7 @@ from .decisions import (
 from .models import SourceRef, validate_native_parts
 from .review import ReviewReport
 from .rules import NamingRule, NamingRules, _array, _object, _string
-from .scanner import DOCUMENT_SUFFIXES, check_cancel
+from .scanner import DOCUMENT_SUFFIXES, _skip_reason, check_cancel
 
 
 @dataclass(frozen=True)
@@ -78,7 +79,10 @@ def _previous_inputs(
         source = _source_ref(row.get("source"))
         if source.relative_path == ".":
             raise ValueError("原决定把根目录列成了文件，请检查原决定中的来源")
-        validate_native_parts(source.relative_path.split("/"))
+        parts = source.relative_path.split("/")
+        validate_native_parts(parts)
+        if any(_skip_reason(part) for part in parts):
+            raise ValueError("原决定含扫描时必会跳过的临时或内部来源，不能续审")
         suffix = PurePosixPath(source.relative_path).suffix.lower()
         digest = _string(row, "sha256")
         if (
@@ -96,6 +100,13 @@ def _previous_inputs(
         if _canonical(row) != _canonical(asdict(recorded)):
             raise ValueError("原决定的材料格式、状态或命名字段不符，不能续审")
         previous[source] = recorded
+    if not naming.manual.keys() <= previous.keys():
+        raise ValueError("原决定的人工命名指向不存在的材料，不能续审")
+    # 按根和路径段排序后，若同一来源兼作父目录，它与首个子项必然相邻。
+    paths = sorted((src.root_id, *src.relative_path.split("/")) for src in previous)
+    for parent, child in pairwise(paths):
+        if child[: len(parent)] == parent:
+            raise ValueError("原决定把同一来源同时列为文件和目录，不能续审")
     return previous
 
 

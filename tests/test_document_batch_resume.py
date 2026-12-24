@@ -293,3 +293,36 @@ def test_missing_members_must_have_fields_from_the_same_rules(tmp_path):
     path.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(ValueError, match="命名字段"):
         resume_decisions(path, fresh)
+
+
+@pytest.mark.parametrize("name", ["~$假.txt", ".file_toolbox/假.txt", "order.txt/假.txt"])
+def test_unscannable_old_representative_cannot_reset_a_real_group(tmp_path, name):
+    roots, path, _ = _batch(tmp_path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    fake = {"root_id": "a", "relative_path": name}
+    docs = data["binding"]["documents"]
+    docs.insert(0, {**docs[0], "source": fake})
+    group = data["groups"][0]
+    group["members"].append(fake)
+    group["representative"] = fake
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="原决定"):
+        resume_decisions(path, ReviewSession().build(roots))
+
+
+def test_manual_naming_override_requires_an_old_document(tmp_path):
+    roots, _, original = _batch(tmp_path)
+    report = ReviewSession().build(roots, rules=NamingRules(manual={C: {"title": "教师培训"}}))
+    path = tmp_path / "含人工命名.json"
+    chosen = replace(original, binding=report.binding)
+    write_decisions(path, report, chosen)
+    assert resume_decisions(path, report).decisions == chosen
+
+    data = json.loads(path.read_text(encoding="utf-8"))
+    binding = data["binding"]
+    source = binding["naming_overrides"][0]["source"]
+    binding["documents"] = [doc for doc in binding["documents"] if doc["source"] != source]
+    del data["groups"][1]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="人工命名"):
+        resume_decisions(path, report)
