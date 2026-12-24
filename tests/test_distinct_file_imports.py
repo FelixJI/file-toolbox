@@ -684,3 +684,125 @@ def test_short_name_recovery_does_not_report_a_discarded_source(tmp_path, monkey
     assert sorted(events) == sorted(
         [(str(other), str(other)), (str(source), str(alias)), (str(source.absolute()), str(alias))]
     )
+
+
+@pytest.mark.parametrize("other_first", [True, False])
+def test_recovered_folder_does_not_repeat_amount_alongside_another_same_name(
+    tmp_path, monkeypatch, other_first
+):
+    monkeypatch.chdir(tmp_path)
+    source = Path("月报") / "甲.xlsx"
+    independent = Path("独立") / source.name
+    for path, amount in ((source, b"740"), (independent, b"230")):
+        path.parent.mkdir()
+        path.write_bytes(amount)
+    alias = Path("入口") / source.name
+    restored = False
+    realpath, stat = os.path.realpath, Path.stat
+
+    # 只模拟入口联接的恢复。磁盘中确有两份独立的同名资料。
+    def resolve(path, **kwargs):
+        if Path(path) == alias and restored:
+            path = source
+        return realpath(path, **kwargs)
+
+    def read(path, *args, **kwargs):
+        return stat(source if path == alias and restored else path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", resolve)
+    monkeypatch.setattr(Path, "stat", read)
+    events = []
+
+    def report(path, first):
+        nonlocal restored
+        events.append((str(path), str(first)))
+        if path == independent:
+            restored = True
+
+    pairs = [[independent, independent], [source, source.absolute()]]
+    if not other_first:
+        pairs.reverse()
+    result = expand_files([alias, *pairs[0], *pairs[1]], None, False, on_duplicate=report)
+    assert result == [alias, independent]
+    assert sum(int(p.resolve().read_bytes()) for p in result) == 970
+    assert sorted(events) == sorted(
+        [
+            (str(independent), str(independent)),
+            (str(source), str(alias)),
+            (str(source.absolute()), str(alias)),
+        ]
+    )
+
+
+def test_cancel_returns_only_first_of_just_resolved_aliases(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    source = Path("Combo.txt")
+    alias = Path("入口") / ".." / source
+    Path("入口").mkdir()
+    checks = 0
+    realpath = os.path.realpath
+    late_reads = []
+
+    def resolve(path, **kwargs):
+        if checks >= 5:
+            late_reads.append(str(path))
+        return realpath(path, **kwargs)
+
+    def stop():
+        nonlocal checks
+        checks += 1
+        if checks == 3:
+            source.write_bytes(b"740")
+        return checks >= 5
+
+    monkeypatch.setattr(os.path, "realpath", resolve)
+    assert list(unique_paths([alias, source], stop)) == [alias]
+    assert checks == 5
+    assert not late_reads
+
+
+@pytest.mark.parametrize("restored_group", [0, 1])
+def test_confirmed_duplicates_follow_final_owner_in_either_folder(
+    tmp_path, monkeypatch, restored_group
+):
+    from file_toolbox.common.file_utils import DuplicateInputs
+
+    monkeypatch.chdir(tmp_path)
+    a, b = Path("北区/甲.xlsx"), Path("南区/甲.xlsx")
+    for source, amount in ((a, b"740"), (b, b"230")):
+        source.parent.mkdir()
+        source.write_bytes(amount)
+    alias = Path("入口/甲.xlsx")
+    delivered, independent = ((a, b), (b, a))[restored_group]
+    restored = False
+    realpath, stat = os.path.realpath, Path.stat
+
+    def resolve(path, **kwargs):
+        return realpath(delivered if Path(path) == alias and restored else path, **kwargs)
+
+    def read(path, *args, **kwargs):
+        return stat(delivered if path == alias and restored else path, *args, **kwargs)
+
+    monkeypatch.setattr(os.path, "realpath", resolve)
+    monkeypatch.setattr(Path, "stat", read)
+    duplicates = DuplicateInputs()
+
+    def report(path, first):
+        nonlocal restored
+        duplicates.record(path, first)
+        if path == independent.absolute():
+            restored = True
+
+    result = expand_files(
+        [alias, a, a.absolute(), b, b.absolute()], None, False, on_duplicate=report
+    )
+
+    assert result == [alias, independent]
+    assert sum(int(p.resolve().read_bytes()) for p in result) == 970
+    assert sorted((str(p), str(first)) for p, first in duplicates) == sorted(
+        [
+            (str(independent.absolute()), str(independent)),
+            (str(delivered), str(alias)),
+            (str(delivered.absolute()), str(alias)),
+        ]
+    )

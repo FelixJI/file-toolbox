@@ -184,6 +184,18 @@ class InputPaths:
         self._resolved: dict[str, Path] = {}
         self._candidates: dict[str, list[tuple[Path, bool]]] = {}
 
+    def already_scanned(
+        self, pending: Iterable[tuple[Path, str | None, Path | None]]
+    ) -> Iterator[tuple[Path, str | None]]:
+        """取消后仅凭初选及已取得的复核结果交付，不再探测磁盘或网络目录。"""
+        known = set(self._resolved)
+        for path, key, first in pending:
+            if first is not None or (key is not None and key in known):
+                continue
+            if key is not None:
+                known.add(key)
+            yield path, key
+
     def first(self, key: str) -> Path | None:
         return self._resolved.get(self._aliases.key(key, register=False))
 
@@ -236,25 +248,35 @@ class InputPaths:
         return None
 
 
+class DuplicateInputs:
+    """收集扫描期间的合并，交付后才把重复项关联到最终保留的首次输入。"""
+
+    def __init__(self) -> None:
+        self._pairs: list[tuple[Path, Path]] = []
+
+    def record(self, path: Path, first: Path) -> None:
+        self._pairs.append((path, first))
+
+    def __iter__(self) -> Iterator[tuple[Path, Path]]:
+        # 例如已知 B 的绝对路径属于 B，随后入口 A 恢复，B 又归入 A。
+        # 后发生的合并先展开，用户看到的两条提示均指向 A。
+        original: dict[str, Path] = {}
+        for path, first in reversed(self._pairs):
+            if str(path) != str(first):
+                original[str(path)] = original.get(str(first), first)
+        for path, first in self._pairs:
+            yield path, original.get(str(first), first)
+
+
 def unique_paths(
     paths: Iterable[Path],
     cancel_check: Callable[[], bool] | None = None,
     *,
     on_duplicate: Callable[[Path, Path], None] | None = None,
 ) -> Iterator[Path]:
-    """保留首次输入。可选回调依次收到重复项及其首次路径，无法解析的交由逐文件检查。"""
+    """保留首次输入。回调传递逐次合并，展示时用 DuplicateInputs 展开最终归属。"""
     for path, _ in unique_inputs(paths, cancel_check, on_duplicate=on_duplicate):
         yield path
-
-
-def _short_name(key: str) -> str | None:
-    """Windows 的可选短名只用于推迟不确定的通知，不作为文件去重依据。"""
-    import win32api
-
-    try:
-        return _fold_name(Path(win32api.GetShortPathName(key)).name)
-    except win32api.error:
-        return None
 
 
 def unique_inputs(
@@ -269,7 +291,7 @@ def unique_inputs(
     scanned = InputPaths() if cancel_check else None
     for path in paths:
         if cancel_check and cancel_check():
-            yield from _already_scanned(pending)
+            yield from seen.already_scanned(pending)
             return
         key = _try_resolve(path)
         if key is not None and not pending:
@@ -284,61 +306,54 @@ def unique_inputs(
         first = scanned.remember(path, key, prefix=seen) if scanned is not None else None
         pending.append((path, key, first))
 
+    def refresh_missing() -> bool:
+        for index, (item, key, prior) in enumerate(pending):
+            if key is None:
+                if cancel_check and cancel_check():
+                    return False
+                pending[index] = item, _try_resolve(item), prior
+        return True
+
     # 末项复核也可能补回前面的文件。全部复核结束后才按原顺序交付这一段。
-    for index, (path, key, first) in enumerate(pending):
-        if key is None:
-            if cancel_check and cancel_check():
-                yield from _already_scanned(pending)
-                return
-            pending[index] = path, _try_resolve(path), first
+    if not refresh_missing():
+        yield from seen.already_scanned(pending)
+        return
 
     reported: set[int] = set()
-    if on_duplicate and any(key is None for _, key, _ in pending):
-        # 通知其它文件的重复项时用户也可能补件。涉及未确认路径的提示留到交付时。
-        provisional = InputPaths()
-        uncertain: set[str] = set()
-        short_names: dict[str, str | None] = {}
-        for index, (path, key, _) in enumerate(pending):
-            if cancel_check and cancel_check():
-                yield from _already_scanned(pending)
-                return
-            if key is None:
-                uncertain.add(_fold_name(path.name))
-                continue
-            first = provisional.remember(path, key, prefix=seen)
-            if first is None:
-                continue
-            # 目录恢复会改变同名文件的首次来源。近似拼写只推迟提示，不决定去重。
-            if not uncertain.isdisjoint(_fold_name(p.name) for p in (first, path, Path(key))):
-                continue
-            if uncertain and sys.platform == "win32":
-                if key not in short_names:
-                    short_names[key] = _short_name(key)
-                if short_names[key] is None or short_names[key] in uncertain:
+    if on_duplicate:
+        # 缺件尚未补回时，先处理可读路径的直接复选，再处理不同拼写。
+        # 不在回调期间交付代表行。提示若使入口恢复，按原顺序把该组再归到早先入口。
+        for direct_only in (True, False):
+            if not any(key is None for _, key, _ in pending):
+                break
+            provisional = InputPaths()
+            previous = len(reported)
+            for index, (path, key, _) in enumerate(pending):
+                if index in reported:
                     continue
-            on_duplicate(path, first)
-            reported.add(index)
+                if cancel_check and cancel_check():
+                    yield from seen.already_scanned(pending)
+                    return
+                first = provisional.remember(path, key, prefix=seen)
+                if key is None or first is None or (direct_only and str(path) != str(first)):
+                    continue
+                on_duplicate(path, first)
+                reported.add(index)
+            if len(reported) != previous and not refresh_missing():
+                yield from seen.already_scanned(pending)
+                return
 
     for index, (path, key, _) in enumerate(pending):
         if index in reported:
             continue
         if cancel_check and cancel_check():
-            yield from _already_scanned(pending[index:])
+            yield from seen.already_scanned(pending[index:])
             return
         first = seen.remember(path, key)
         if first is None:
             yield path, key
         elif on_duplicate is not None:
             on_duplicate(path, first)
-
-
-def _already_scanned(
-    pending: Iterable[tuple[Path, str | None, Path | None]],
-) -> Iterator[tuple[Path, str | None]]:
-    """取消只返回已登记的首次输入，不再探测磁盘或网络目录。"""
-    for path, key, first in pending:
-        if first is None:
-            yield path, key
 
 
 def _try_resolve(path: Path) -> str | None:

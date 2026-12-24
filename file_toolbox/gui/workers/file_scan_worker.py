@@ -13,6 +13,7 @@ from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QWidget
 
 from file_toolbox.common.file_utils import (
+    DuplicateInputs,
     InputPaths,
     format_file_size,
     is_pdf_staging_dir,
@@ -69,14 +70,9 @@ class SourceWorker(QThread):
     def _recheck_sources(self, cancel_check: Callable[[], bool] | None = None) -> None:
         if len(self._files) < 2:
             return
-        example: tuple[Path, Path] | None = None
-
-        def repeated(path: Path, first: Path) -> None:
-            nonlocal example
-            if example is None:
-                example = path, first
-
-        kept = list(unique_paths(self._files, cancel_check, on_duplicate=repeated))
+        duplicates = DuplicateInputs()
+        kept = list(unique_paths(self._files, cancel_check, on_duplicate=duplicates.record))
+        example = next(iter(duplicates), None)
         if example is not None and not (cancel_check and cancel_check()):
             self.rejoined = RejoinedSources(self._files, kept, example)
             self._files = kept
