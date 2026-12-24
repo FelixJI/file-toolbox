@@ -18,6 +18,8 @@ from file_toolbox.core.document_batch import (
     write_decisions,
     write_review,
 )
+from file_toolbox.core.document_batch.decisions import check_new_json
+from file_toolbox.core.document_batch.resume import ResumePlan, resume_decisions
 
 
 def visible_json(value: object) -> str:
@@ -81,6 +83,28 @@ def _summary(report: ReviewReport) -> None:
                 typer.echo(f"{side} 提取提示: " + ", ".join(coverage.issues))
 
 
+def _resume_summary(plan: ResumePlan) -> None:
+    representatives = sum(
+        group.state == "reviewed" and group.representative is not None
+        for group in plan.decisions.groups
+    )
+    supplements = sum(group.state == "supplement" for group in plan.decisions.groups)
+    typer.echo(
+        f"续审草稿：保留原分组 {plan.retained_groups} 组，其中已选代表 {representatives} 组，"
+        f"另有独立保留的补充协议 {supplements} 组；"
+        f"当前共 {plan.pending_groups} 组待定，撤下人工确认 {plan.cleared_reviews} 条"
+    )
+    for change in plan.changes:
+        ref = change.source
+        typer.echo(f"  {ref.root_id}:{visible_json(ref.relative_path)}  {change.reason}")
+    for old, new in plan.weak_matches:
+        typer.echo(
+            f"  仅文本线索，保留原选择，建议核对：{old.root_id}:{visible_json(old.relative_path)}"
+            f" ↔ {new.root_id}:{visible_json(new.relative_path)}"
+        )
+    typer.echo("仅按本次扫描发现的候选判断关联。请复核待定组后另行导出。")
+
+
 def run_review(
     roots: RootMap,
     *,
@@ -89,6 +113,7 @@ def run_review(
     output: Path | None,
     decision_output: Path | None,
     decision_input: Path | None,
+    resume_input: Path | None = None,
     requested: list[str],
     yes: bool,
 ) -> None:
@@ -96,13 +121,19 @@ def run_review(
         raise ValueError("报告和人工决定请分次写入；只指定一种输出路径")
     if yes and output is None and decision_output is None:
         raise ValueError("审阅 --yes 须同时指定 --output 或 --decision-output")
+    if resume_input is not None and decision_output is not None:
+        check_new_json(decision_output)
     pair = _sources(requested) if requested else None
     session = ReviewSession()
     report = session.build(roots, rules=rules, exclude=exclude)
     if pair is not None:
         report = replace(report, requested_comparison=session.compare_sources(roots, report, *pair))
     decisions = load_decisions(decision_input, report) if decision_input is not None else None
-    if decisions is not None:
+    if resume_input is not None:
+        plan = resume_decisions(resume_input, report)
+        _resume_summary(plan)
+        decisions = plan.decisions
+    elif decisions is not None:
         typer.echo(
             f"人工决定已校验：{len(decisions.groups)} 组，{len(decisions.manual_reviews)} 条人工确认"
         )
