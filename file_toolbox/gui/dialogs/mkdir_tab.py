@@ -234,7 +234,7 @@ class BatchFolderCreatorDialog(QDialog):
             parent.setToolTip(1, item.notice or f"点击定位到第 {item.line} 行")
             if item.notice:
                 parent.setForeground(1, Qt.GlobalColor.darkRed)
-            elif item.exists or item.after_blocker:
+            elif item.exists or item.stop_line is not None:
                 parent.setForeground(1, Qt.GlobalColor.darkGray)
         for key, count in repeats.items():
             node = nodes[key]

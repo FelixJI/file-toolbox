@@ -168,3 +168,28 @@ def test_input_errors_explain_the_correction_without_partial_creation(arguments,
     result = invoke("--root", "本月", *arguments, "--yes")
     assert result.exit_code != 0 and message in result.output
     assert not Path("本月").exists() and not Path(".file_toolbox").exists()
+
+
+def test_parent_created_by_earlier_row_even_when_later_row_is_not_reached(tmp_path):
+    (tmp_path / "票据").write_text("原件", encoding="utf-8")
+    args = ["--root", ".", "--levels", "财务/发票", "--levels", "票据", "--levels", "财务"]
+    preview = invoke(*args)
+    assert preview.exit_code == 1 and not Path("财务").exists()
+    assert "第 3 行 [随第 1 行创建]" in preview.output
+
+    result = invoke(*args, "--yes")
+    assert result.exit_code == 1 and "未处理 1 行" in result.output
+    assert Path("财务/发票").is_dir() and (tmp_path / "票据").is_file()
+
+
+def test_only_first_blocker_stops_execution_and_repeated_targets_keep_their_origin(tmp_path):
+    for name in ("票据", "表单"):
+        (tmp_path / name).write_text("原件", encoding="utf-8")
+    names = ("票据/一月", "票据/一月", "财务/发票", "财务", "表单")
+    args = [arg for name in names for arg in ("--levels", name)]
+    result = invoke("--root", ".", *args, "--yes")
+    assert result.exit_code == 1 and not Path("财务").exists()
+    assert "第 2 行 [重复，见第 1 行]" in result.output
+    assert "第 4 行 [暂不创建]" in result.output
+    assert "第 5 行 [文件占位]" in result.output
+    assert result.output.count("执行将在此停止") == 1 and "未处理 4 行" in result.output

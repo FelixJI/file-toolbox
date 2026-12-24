@@ -32,28 +32,34 @@ class FolderStructureItem:
     blocked_by: Path | None = None  # 普通文件占位，按实际执行顺序处理
     duplicate_of: int | None = None
     destination: Path | None = None  # 预览时核对过的实际去向
-    after_blocker: bool = False  # 前面的文件占位会阻止执行到这一行
+    stop_line: int | None = None  # 在本行之前遇到的第一个文件占位
+    created_with: int | None = None  # 前面创建子目录时已包含该目标
 
     @property
     def status(self) -> str:
         """两种入口共用的行状态。"""
         if self.issue:
             return "需更正"
-        if self.blocked_by is not None:
-            return "文件占位"
         if self.duplicate_of is not None:
             return f"重复，见第 {self.duplicate_of} 行"
+        if self.blocked_by is not None:
+            return "文件占位"
+        if self.created_with is not None:
+            return f"随第 {self.created_with} 行创建"
         if self.exists:
             return "已存在"
-        return "暂不创建" if self.after_blocker else "新建"
+        return "暂不创建" if self.stop_line is not None else "新建"
 
     @property
     def notice(self) -> str:
         if self.issue:
             return f"第 {self.line} 行，{self.issue}"
-        if self.blocked_by is not None:
-            return f"第 {self.line} 行，文件占位「{self.blocked_by}」。执行将在此停止，后续行不处理。请先改名。"
-        return ""
+        if self.blocked_by is None or self.duplicate_of is not None:
+            return ""
+        detail = f"第 {self.line} 行，文件占位「{self.blocked_by}」。"
+        if self.stop_line is not None:
+            return detail + f"执行会先在第 {self.stop_line} 行停止，本行不处理。"
+        return detail + "执行将在此停止，后续行不处理。请先改名。"
 
 
 @dataclass
@@ -246,14 +252,15 @@ class FolderCreatorService(LoggableMixin):
             anchor = None
             root_issue = f"无法核对根目录 {root_path}，请检查路径和权限。({exc})"
 
-        after_blocker = False
+        stop_line: int | None = None
+        planned_parents: dict[Path, int] = {}
         for index, original in enumerate(folder_structure):
             line = line_numbers[index] if line_numbers else index + 1
             levels = tuple(transform(s) for s in original) if transform else original
             problem = self._level_problem(levels)
             # 非法绝对路径不能覆盖选定根目录，也不应触发对根外目标的读取。
             path = root_path if problem else root_path.joinpath(*levels)
-            item = FolderStructureItem(path, levels, line=line, after_blocker=after_blocker)
+            item = FolderStructureItem(path, levels, line=line, stop_line=stop_line)
             items.append(item)
             if problem or anchor is None:
                 item.issue = problem or root_issue
@@ -273,6 +280,13 @@ class FolderCreatorService(LoggableMixin):
                             )
                             break
                         checked[current] = resolved, exists, block
+                        if (
+                            depth < len(levels)
+                            and stop_line is None
+                            and not exists
+                            and block is None
+                        ):
+                            planned_parents[resolved] = line
                     target, exists, item.blocked_by = checked[current]
                     source = original[:depth]
                     owner, previous = prefixes.setdefault(target, (line, source))
@@ -287,7 +301,9 @@ class FolderCreatorService(LoggableMixin):
                     item.destination = target
                     item.duplicate_of = first_line.get(target)
                     first_line.setdefault(target, line)
-                    after_blocker = after_blocker or item.blocked_by is not None
+                    item.created_with = planned_parents.get(target)
+                    if stop_line is None and item.blocked_by is not None:
+                        stop_line = line
             except (OSError, ValueError) as exc:
                 item.issue = f"无法核对「{current}」，请检查目录和权限。({exc})"
 
