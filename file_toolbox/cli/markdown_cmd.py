@@ -6,7 +6,7 @@ from pathlib import Path
 import typer
 
 from file_toolbox.cli.resources import run_reported
-from file_toolbox.common.file_utils import expand_files
+from file_toolbox.common.file_utils import DuplicateInputs, expand_files
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.core.markdown_convert import (
     EXCEL_MODE_TABLES,
@@ -53,17 +53,27 @@ def markdown_convert(
                 )
                 raise typer.Exit(1)
 
+    ignored = 0
+
+    def supported(path: Path) -> bool:
+        nonlocal ignored
+        if path.suffix.lower() in SUPPORTED_SUFFIXES:
+            return True
+        ignored += 1
+        return False
+
     unresolved: set[str] = set()
-
-    def duplicate(path: Path, first: Path) -> None:
-        if first.suffix.lower() in SUPPORTED_SUFFIXES:
-            typer.secho(f"重复输入: {path}（首次: {first}，只处理一次）", fg=typer.colors.YELLOW)
-
-    all_files = expand_files(
-        files or [], directory, recursive, on_duplicate=duplicate, unresolved=unresolved
+    duplicates = DuplicateInputs()
+    sources = expand_files(
+        files or [],
+        directory,
+        recursive,
+        include=supported,
+        on_duplicate=duplicates.record,
+        unresolved=unresolved,
     )
-    sources = [p for p in all_files if p.suffix.lower() in SUPPORTED_SUFFIXES]
-    ignored = len(all_files) - len(sources)
+    for path, first in duplicates:
+        typer.secho(f"重复输入: {path}（首次: {first}，只处理一次）", fg=typer.colors.YELLOW)
     if ignored:
         typer.secho(
             f"已忽略 {ignored} 个不支持的文件(仅支持 {'/'.join(SUPPORTED_SUFFIXES)})",

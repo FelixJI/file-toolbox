@@ -329,3 +329,37 @@ def test_output_directory_cannot_be_an_existing_file_or_its_child(tmp_path, monk
     assert not new.parent.exists()
     assert runner.invoke(app, [*args, "--yes"]).exit_code == 0
     assert (new / "日报.xlsx").is_file()
+
+
+def test_unsupported_alias_cannot_hide_first_supported_source(tmp_path, monkeypatch):
+    from file_toolbox.common import file_utils
+
+    monkeypatch.chdir(tmp_path)
+    report = _md(tmp_path, "日报.md")
+    other = _md(tmp_path, "其他.md")
+    alias = _md(tmp_path, "别名.txt")
+    resolve = file_utils.resolved_input
+    # 只模拟文件链接的解析。Windows 普通账户不一定能创建文件符号链接。
+    monkeypatch.setattr(
+        file_utils, "resolved_input", lambda p: resolve(report if p == alias else p)
+    )
+    for i, files in enumerate(([alias, report, other], [report, alias, other])):
+        output = tmp_path / f"交接{i}"
+        args = [
+            "markdown-convert",
+            *map(str, files),
+            str(report),
+            "--to",
+            "xlsx",
+            "--output-dir",
+            str(output),
+        ]
+        preview = runner.invoke(app, args)
+        assert preview.exit_code == 0 and not output.exists()
+        assert f"首次: {report}" in preview.output
+        assert "已忽略 1 个不支持的文件" in preview.output
+        assert f"{report} -> {output / '日报.xlsx'}" in preview.output
+        assert preview.output.index("日报.xlsx") < preview.output.index("其他.xlsx")
+        done = runner.invoke(app, [*args, "--yes"])
+        assert done.exit_code == 0
+        assert sorted(p.name for p in output.iterdir()) == ["其他.xlsx", "日报.xlsx"]
