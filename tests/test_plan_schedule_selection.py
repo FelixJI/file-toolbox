@@ -251,3 +251,30 @@ def test_output_must_name_a_file_and_have_a_usable_parent(tmp_path, monkeypatch,
         assert result.exit_code == 1 and "输出" in result.output and "文件" in result.output
         assert set(tmp_path.rglob("*")) == before
     assert (tmp_path / "原件").read_text(encoding="utf-8") == "保留"
+
+
+def test_directory_occupying_an_automatic_filename_keeps_numbered_delivery(
+    tmp_path, make_xlsx, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    src = make_xlsx("清单.xlsx", {"安排": [HEADER, ["南线", FIRST, LAST]]})
+    reserved = tmp_path / "计划排布.xlsx"
+    reserved.mkdir()
+    old = reserved / "交接单.txt"
+    old.write_text("旧件", encoding="utf-8")
+    args = ["plan-schedule", str(src)]
+    explicit = runner.invoke(app, [*args, "--yes", "-o", str(reserved)])
+    assert explicit.exit_code == 1 and "文件名" in explicit.output
+    preview = runner.invoke(app, args)
+    expected = tmp_path / "计划排布_1.xlsx"
+    assert preview.exit_code == 0 and expected.name in preview.output
+    assert not expected.exists()
+    done = runner.invoke(app, [*args, "--yes"])
+    assert done.exit_code == 0 and expected.name in done.output
+    with closing(load_workbook(expected)) as book:
+        assert book.active["A3"].value == "南线"
+    svc = PlanScheduleService()
+    assert svc.generate(src, reserved).output == tmp_path / "计划排布_2.xlsx"
+    assert svc.write_template(reserved) == tmp_path / "计划排布_3.xlsx"
+    assert old.read_text(encoding="utf-8") == "旧件"
+    assert list(reserved.iterdir()) == [old]

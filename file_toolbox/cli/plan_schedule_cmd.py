@@ -63,6 +63,11 @@ def plan_schedule(
 
     if output is None:
         output = input_path.parent / DEFAULT_OUTPUT_NAME
+    elif output.is_dir():
+        typer.secho(
+            f"请为输出指定文件名，如 {output / DEFAULT_OUTPUT_NAME}", fg=typer.colors.RED, err=True
+        )
+        raise typer.Exit(1)
 
     options = ScheduleOptions(
         default_year=year,

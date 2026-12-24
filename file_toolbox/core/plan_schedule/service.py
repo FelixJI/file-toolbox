@@ -438,7 +438,12 @@ class PlanScheduleService(LoggableMixin):
     @staticmethod
     def _normalize_output(output: Path) -> Path:
         """输出统一为 .xlsx。目录不能被改成与它并列的文件。"""
-        if not output.name or output.name == ".." or output.is_dir():
+        # 桌面与未传 -o 的 CLI 会自动拼出文件名。其同名目录和普通文件一样占号。
+        if (
+            not output.name
+            or output.name == ".."
+            or (output.suffix.lower() != ".xlsx" and output.is_dir())
+        ):
             raise ValueError(f"请为输出指定文件名，如 {output / '排布.xlsx'}")
         target = output if output.suffix.lower() == ".xlsx" else output.with_suffix(".xlsx")
         for parent in target.parents:
