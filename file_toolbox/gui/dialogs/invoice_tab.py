@@ -1,6 +1,6 @@
 """发票识别 Tab:选文件 -> 解析 -> 表格预览 -> 导出。
 
-标色:重复行黄底,PDF 弱解析行灰底。嵌入主窗口作为第 5 个 Tab。
+标色:重复行黄底,待核对或失败行橙底,PDF 弱解析行灰底。嵌入主窗口作为第 5 个 Tab。
 UI 布局由 generated/ui_invoice_dialog.py 的 Ui_InvoiceDialog(setupUi) 构建,
 本类只做信号连接 + 业务编排(与其他 Tab 一致)。
 """
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import QFileDialog, QMessageBox, QPushButton, QWidget
 from file_toolbox.common import settings
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.operation_errors import OperationResultError
+from file_toolbox.core.invoice.dedupe import MARK
 from file_toolbox.core.invoice.service import InvoiceService
 from file_toolbox.core.invoice.types import ParseResult
 from file_toolbox.gui.batch_mixin import FileImportMixin
@@ -25,7 +26,8 @@ from file_toolbox.gui.generated.ui_invoice_dialog import Ui_InvoiceDialog
 from file_toolbox.gui.task_lifecycle import TaskLifecycle, cancellation_observed
 from file_toolbox.gui.workers.invoice_worker import InvoiceParseWorker
 
-_DUP_COLOR = QColor(255, 242, 204)  # 浅黄(重复)
+_DUP_COLOR = QColor(255, 242, 204)  # 浅黄(明确重复)
+_REVIEW_COLOR = QColor(252, 228, 214)  # 浅橙(待核对:缺票号或同号字段冲突)
 _PDF_COLOR = QColor(230, 230, 230)  # 浅灰(PDF 弱解析)
 _INVOICE_EXTS = (".zip", ".xml", ".ofd", ".pdf")
 # 上次导出目录的 settings key:输出框留空时默认复用,避免每次落到程序目录
@@ -174,15 +176,16 @@ class InvoiceTab(QWidget, FileImportMixin):
         if not self._task.accepts(self.sender()):
             return
         dup = sum(1 for i in result.invoices if i.is_duplicate)
+        pending = len(result.pending)
         summary = self._controller.format_status(
-            len(result.invoices), dup, len(result.duplicates), len(result.failed)
+            len(result.invoices), dup, len(result.duplicates), len(result.failed), pending
         )
         cancelled = cancellation_observed(self.sender())
         self._task.report_result(
             self.sender(),
             summary,
             success=bool(result.invoices),
-            partial=bool(result.failed),
+            partial=bool(result.failed) or pending > 0,
             cancelled=cancelled,
         )
         if not self._accept_business_result():
@@ -193,6 +196,15 @@ class InvoiceTab(QWidget, FileImportMixin):
         self._populate_table()
         self.ui.btn_export.setEnabled(bool(result.invoices))
         self.ui.lbl_status.setText(f"已取消；{summary}" if cancelled else summary)
+        if result.pending and not self._task.close_pending:
+            action = (
+                "仅标记模式会把待核对票据保留在汇总内。"
+                if batch.dedupe_strategy == MARK
+                else "去重模式下，待核对票据不计入汇总。"
+            )
+            QMessageBox.warning(
+                self, "待核对", f"{action}\n{self._controller.pending_notice(result.pending)}"
+            )
 
     def _on_parse_failed(self, msg: str) -> None:
         self._task.report_result(self.sender(), msg, success=False)
@@ -229,8 +241,19 @@ class InvoiceTab(QWidget, FileImportMixin):
 
     def _populate_table(self) -> None:
         assert self._result is not None
-        table_model(self.ui.table).replace_rows(
-            [
+        result = self._result
+        # mark 下待核对仍在 invoices 内;dedupe 下不在,补列在汇总行之后,不重复计入
+        listed = {id(inv) for inv in result.invoices}
+        rows: list[tuple[list[str], QColor | None]] = []
+        for inv in [*result.invoices, *(p for p in result.pending if id(p) not in listed)]:
+            color: QColor | None
+            if inv.review_reason:
+                color, status = _REVIEW_COLOR, "待核对"
+            elif inv.is_duplicate:
+                color, status = _DUP_COLOR, "重复"
+            else:
+                color, status = (_PDF_COLOR if inv.parse_method == "pdf" else None), ""
+            rows.append(
                 (
                     [
                         inv.invoice_number,
@@ -241,16 +264,16 @@ class InvoiceTab(QWidget, FileImportMixin):
                         inv.amount_with_tax,
                         inv.source_file,
                         inv.parse_method,
+                        status,
+                        inv.review_reason,
                     ],
-                    _DUP_COLOR
-                    if inv.is_duplicate
-                    else _PDF_COLOR
-                    if inv.parse_method == "pdf"
-                    else None,
+                    color,
                 )
-                for inv in self._result.invoices
-            ]
-        )
+            )
+        for failure in result.failed:
+            row = ["", "", "", "", "", "", failure.file, "", "失败", failure.reason]
+            rows.append((row, _REVIEW_COLOR))
+        table_model(self.ui.table).replace_rows(rows)
 
     # --- 导出 ---
     def _resolve_outdir(self) -> Path:
@@ -296,10 +319,14 @@ class InvoiceTab(QWidget, FileImportMixin):
             QMessageBox.critical(self, "导出失败", str(error))
             return
         summary = "已导出：\n" + "\n".join(str(w) for w in written)
+        pending = len(result.pending)
+        if pending:
+            scope = "仍在汇总内" if batch.dedupe_strategy == MARK else "未计入汇总"
+            summary += f"\n\n另有 {pending} 条待核对，{scope}。请按待核对清单检查原件。"
         try:
             settings.set(_LAST_OUTDIR_KEY, str(outdir_path))
         except Exception as error:
             _logger.warning("发票导出目录偏好保存失败: %s", error)
             QMessageBox.warning(self, "导出提醒", f"{summary}\n\n无法记住导出目录：{error}")
             return
-        QMessageBox.information(self, "完成", summary)
+        QMessageBox.information(self, "导出提醒" if pending else "完成", summary)

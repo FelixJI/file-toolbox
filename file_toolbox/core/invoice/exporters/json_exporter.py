@@ -1,6 +1,11 @@
-"""格式化 JSON 导出。中文明文(ensure_ascii=False),缩进 2。"""
+"""格式化 JSON 导出。中文明文(ensure_ascii=False),缩进 2。
+
+仅存在待核对(缺票号或同号字段冲突)时追加顶层 ``pending`` 列表,逐票带来源与原因;
+正常结果的结构不变。
+"""
 
 import json
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -62,8 +67,9 @@ def export_json(
     failed: list[FailedFile] | None = None,
     *,
     paired: bool = False,
+    pending: Sequence[Invoice] = (),
 ) -> Path:
-    """导出格式化 JSON。返回输出路径。"""
+    """导出格式化 JSON;有待核对时追加 ``pending`` 列表。返回输出路径。"""
     output_path = Path(output_path)
     payload = {
         "exported_at": datetime.now().isoformat(timespec="seconds"),
@@ -71,6 +77,10 @@ def export_json(
         "invoices": [_invoice_to_dict(inv) for inv in invoices],
         "failed": [{"file": f.file, "reason": f.reason} for f in (failed or [])],
     }
+    if pending:
+        payload["pending"] = [
+            {**_invoice_to_dict(inv), "review_reason": inv.review_reason} for inv in pending
+        ]
     if output_path.is_dir():
         raise IsADirectoryError("同名文件夹已存在，请换一个导出位置。")
     data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")

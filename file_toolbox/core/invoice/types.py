@@ -45,7 +45,8 @@ class Invoice:
     items: list[LineItem] = field(default_factory=list)
     source_file: str = ""  # 来源文件名(溯源)
     parse_method: str = ""  # xml | ofd | pdf
-    is_duplicate: bool = False  # mark 策略下,同号第 2 条及以后置 True
+    is_duplicate: bool = False  # mark 策略下,明确重复的同号第 2 条及以后置 True
+    review_reason: str = ""  # 非空 = 待核对:去重/mark 时整组无法确认是否同一张票的原因
 
 
 @dataclass
@@ -63,3 +64,6 @@ class ParseResult:
     invoices: list[Invoice]  # 保留的(keep_all/mark 为全部,dedupe 为去重后)
     duplicates: list[Invoice] = field(default_factory=list)  # 被去掉的
     failed: list[FailedFile] = field(default_factory=list)
+    # 待核对:缺票号或同号字段冲突的整组。dedupe 不混入 invoices 也不计入 duplicates;
+    # mark 按保留全部仍在 invoices 内,但不标重复。
+    pending: list[Invoice] = field(default_factory=list)

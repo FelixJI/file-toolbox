@@ -7,10 +7,11 @@ import typer
 from file_toolbox.cli.resources import run_reported
 from file_toolbox.common.file_utils import expand_files
 from file_toolbox.common.history import JsonHistoryStore
-from file_toolbox.core.invoice.dedupe import KEEP_ALL
+from file_toolbox.core.invoice.dedupe import KEEP_ALL, MARK
 from file_toolbox.core.invoice.service import InvoiceService, plan_exports
 
 _DEFAULT_OUTPUT = "发票结果.xlsx"
+_YELLOW = typer.colors.YELLOW
 
 
 def invoice(
@@ -48,8 +49,9 @@ def invoice(
 
     svc = InvoiceService(history_store=JsonHistoryStore() if yes else None)
     result = svc.parse_files(all_files, dedupe_strategy=dedupe)
+    marked = sum(1 for inv in result.invoices if inv.is_duplicate)
 
-    # 预览输出
+    # 预览输出:写入前区分 可导出 / 已标记或拟移除 / 待核对 / 解析失败
     typer.echo("预览:")
     for inv in result.invoices:
         mark = " [重复]" if inv.is_duplicate else ""
@@ -61,17 +63,33 @@ def invoice(
         typer.echo(f"\n去重移除 {len(result.duplicates)} 条:")
         for d in result.duplicates:
             typer.echo(f"  {d.invoice_number} | {d.parse_method} | {d.source_file}")
+    if result.pending:
+        scope = "仅标记，仍在汇总内" if dedupe == MARK else "去重时不计入汇总"
+        typer.secho(f"\n待核对 {len(result.pending)} 条（{scope}，请核对原件）:", fg=_YELLOW)
+        for p in result.pending:
+            typer.secho(
+                f"  {p.invoice_number or '无票号'} | {p.amount_with_tax} | {p.parse_method} | "
+                f"{p.source_file} | {p.review_reason}",
+                fg=_YELLOW,
+            )
     if result.failed:
         typer.echo(f"\n失败 {len(result.failed)} 条:")
         for f in result.failed:
-            typer.secho(f"  {f.file}: {f.reason}", fg=typer.colors.YELLOW)
+            typer.secho(f"  {f.file}: {f.reason}", fg=_YELLOW)
     typer.echo(
-        f"\n共 {len(all_files)} 个文件: 成功 {len(result.invoices)}, "
-        f"重复 {len(result.duplicates)}, 失败 {len(result.failed)}"
+        f"\n共 {len(all_files)} 个文件: 可导出 {len(result.invoices)}, 重复标记 {marked}, "
+        f"去重移除 {len(result.duplicates)}, 待核对 {len(result.pending)}, 失败 {len(result.failed)}"
     )
 
     if not result.invoices:
-        typer.secho("没有可导出的发票，请检查解析失败的文件。未生成汇总。", fg=typer.colors.YELLOW)
+        if result.pending:
+            typer.secho(
+                f"去重未全部完成：{len(result.pending)} 条待核对未按重复处理，"
+                "没有可导出的发票，未生成汇总。",
+                fg=_YELLOW,
+            )
+        else:
+            typer.secho("没有可导出的发票，请检查解析失败的文件。未生成汇总。", fg=_YELLOW)
         if yes:
             raise typer.Exit(1)
         return
@@ -83,7 +101,7 @@ def invoice(
             raise typer.Exit(1) from error
         for path in targets:
             if path.is_dir():
-                typer.secho(f"无法导出，目标为目录: {path}", fg=typer.colors.YELLOW)
+                typer.secho(f"无法导出，目标为目录: {path}", fg=_YELLOW)
                 break
             typer.echo(f"  预计导出到 {path}")
         typer.echo("(预览模式，加 --yes 导出。重名自动编号，不覆盖已有文件，以实际导出路径为准)")
@@ -102,11 +120,16 @@ def invoice(
         )
     except KeyboardInterrupt as interrupt:
         for note in getattr(interrupt, "__notes__", ()):
-            typer.secho(note, fg=typer.colors.YELLOW, err=True)
+            typer.secho(note, fg=_YELLOW, err=True)
         raise
     typer.secho(f"\n已导出 {len(written)} 个文件:", fg=typer.colors.GREEN)
     for w in written:
         typer.echo(f"  {w}")
 
-    if result.failed or export_failed:
+    if result.pending:
+        typer.secho(
+            f"\n核对未全部完成：{len(result.pending)} 条待核对，请按待核对清单检查原件。",
+            fg=_YELLOW,
+        )
+    if result.failed or export_failed or result.pending:
         raise typer.Exit(1)

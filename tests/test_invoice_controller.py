@@ -44,10 +44,10 @@ def test_format_from_radios():
 
 
 def test_format_status():
-    """状态串应含各计数值及原措辞分隔符。"""
+    """状态串应含各计数值及原措辞分隔符;可导出 = 可写入汇总的条数。"""
     c = InvoiceController()
     status = c.format_status(invoice_count=12, duplicate_marked=3, dedupe_removed=2, failed=1)
-    assert status == "成功 12 | 重复标记 3 | 去重移除 2 | 失败 1"
+    assert status == "可导出 12 | 重复标记 3 | 去重移除 2 | 失败 1"
     # 关键数字逐一可见
     for n in ("12", "3", "2", "1"):
         assert n in status

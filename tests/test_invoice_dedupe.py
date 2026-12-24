@@ -1,4 +1,10 @@
-from file_toolbox.core.invoice.dedupe import DEDUPE, KEEP_ALL, MARK, dedupe_invoices
+from file_toolbox.core.invoice.dedupe import (
+    DEDUPE,
+    KEEP_ALL,
+    MARK,
+    MISSING_NUMBER_REASON,
+    dedupe_invoices,
+)
 from file_toolbox.core.invoice.types import Invoice
 
 
@@ -84,16 +90,17 @@ def test_dedupe_same_priority_tie_keeps_first():
     assert kept[0] is invs[0]  # 首个
 
 
-def test_dedupe_empty_invoice_numbers_currently_collapse():
-    """两张**不同**发票但 invoice_number 都为空(提取失败)→ 当前被误并为同组去重。
+def test_dedupe_empty_invoice_numbers_never_collapse():
+    """两张发票 invoice_number 都为空(提取失败)→ 不再误并为同组去重。
 
-    锁定当前行为(已知风险):空号分组键相同,dedupe 会丢弃其一 → 不同发票被静默合并。
-    未来若修复(如空号不去重),该测试应变红提醒有意更新。
+    旧实现把它们折叠成一组、dedupe 静默丢弃其一;现整组待核对:全部保留、不移除,
+    每张都带缺号原因,由人工核对原件。
     """
     invs = [_make("", "pdf"), _make("", "pdf")]
     kept, dups = dedupe_invoices(invs, DEDUPE)
-    assert len(kept) == 1  # 当前:误并,只剩 1 张
-    assert len(dups) == 1
+    assert [i is inv for i, inv in zip(kept, invs, strict=True)] == [True, True]
+    assert len(dups) == 0
+    assert all(i.review_reason == MISSING_NUMBER_REASON and not i.is_duplicate for i in kept)
 
 
 def test_dedupe_unknown_strategy_falls_back_to_keep_all():
