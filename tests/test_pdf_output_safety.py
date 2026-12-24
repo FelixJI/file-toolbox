@@ -437,3 +437,35 @@ def test_image_document_title_does_not_expose_the_staging_name(tmp_path):
     assert row["success"]
     with row["output"].open("rb") as stream:
         assert PdfReader(stream).metadata.title == source.stem
+
+
+@pytest.mark.parametrize("empty_index", [0, 1])
+def test_empty_intermediate_at_append_time_is_not_counted_as_a_page(
+    tmp_path, make_text_pdf, monkeypatch, empty_index
+):
+    inputs = [make_text_pdf(name + ".pdf", [name]) for name in ("east", "west")]
+    service = PDFGeneratorService()
+    merge = service.merge_pdfs
+    ready = []
+
+    def lose_pages(pdfs, *args, **kwargs):
+        assert pdfs[empty_index] in service.temp_files
+        empty = PdfWriter()
+        try:
+            empty.write(pdfs[empty_index])
+        finally:
+            empty.close()
+        return merge(pdfs, *args, **kwargs)
+
+    monkeypatch.setattr(service, "merge_pdfs", lose_pages)
+    try:
+        rows = service.batch_generate(
+            inputs, {"output_mode": "merge"}, on_output=lambda p, ids: ready.append((p, ids))
+        )
+    finally:
+        service.close(strict=True)
+    keep = 1 - empty_index
+    assert not rows[empty_index]["success"] and "页面" in rows[empty_index]["error"]
+    assert rows[keep]["success"] and ready == [(rows[keep]["output"], (keep,))]
+    assert pages(rows[keep]["output"]) == [inputs[keep].stem]
+    assert [pages(p) for p in inputs] == [["east"], ["west"]]

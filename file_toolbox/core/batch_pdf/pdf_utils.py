@@ -432,8 +432,13 @@ def merge_pdfs(
         def append_document(writer: PdfWriter, pdf_file: Path) -> None:
             with pdf_file.open("rb") as stream:
                 reader = PdfReader(stream)
+                count = len(reader.pages)
+                if count == 0:
+                    raise ValueError("未找到可合并的页面")
                 start = len(writer.pages)
                 writer.append(reader)
+                if len(writer.pages) - start != count:
+                    raise ValueError("实际追加的页面数量与输入不符")
 
                 if repaper:
                     for idx in range(start, len(writer.pages)):
@@ -441,7 +446,7 @@ def merge_pdfs(
                             writer.pages[idx], paper_size, orientation, scale_mode, rotate
                         )
 
-                if print_mode == PRINT_MODE_DUPLEX and len(reader.pages) % 2 == 1:
+                if print_mode == PRINT_MODE_DUPLEX and count % 2 == 1:
                     # 补白页与前一页重排后的最终尺寸一致
                     last_page = writer.pages[len(writer.pages) - 1]
                     writer.add_blank_page(
