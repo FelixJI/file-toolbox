@@ -16,9 +16,10 @@ from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.path_map import PathMap
 from file_toolbox.core.batch_rename import FileRenameService, OperationType
 from file_toolbox.core.rename_execution import PlanEntry, PlanState, RenameResult
+from file_toolbox.core.rename_retry import RenameRemainder
 from file_toolbox.core.rename_template import RenameTemplateService
 from file_toolbox.gui.controllers.rename_controller import RenameController
-from file_toolbox.gui.dialogs.operation_dialog import OperationDialog
+from file_toolbox.gui.dialogs.operation_dialog import OperationDialog, _Inputs
 from file_toolbox.gui.generated.ui_rename_dialog import Ui_FileRenamerDialog
 from file_toolbox.gui.rename_undo import UndoSelection, match_selection, restored_selection
 from file_toolbox.gui.task_lifecycle import cancellation_observed
@@ -39,6 +40,10 @@ class FileRenamerDialog(OperationDialog):
         self.ui.setupUi(self)
         self._preview_plan: Mapping[Path, PlanEntry] = {}
         self._reselect_after_undo: set[str] = set()
+        self._attempt: tuple[_Inputs, Mapping[Path, PlanEntry]] | None = None
+        self._remainder: RenameRemainder | None = None
+        self._retry_inputs: _Inputs | None = None
+        self._changed: list[Path] = []
         self._ready_count = 0
 
         self._controller = RenameController()
@@ -74,6 +79,7 @@ class FileRenamerDialog(OperationDialog):
             lambda: self._add_operation(OperationType.ADD_DATE.value)
         )
         self.ui.btn_execute.clicked.connect(self._execute)
+        self.ui.btn_replan.clicked.connect(self._replan_all)
         self.ui.btn_cancel.clicked.connect(self._on_cancel)
         self.ui.btn_show_history.clicked.connect(self._show_history)
         self.ui.btn_load_template.clicked.connect(self._load_template)
@@ -82,12 +88,57 @@ class FileRenamerDialog(OperationDialog):
     def _can_execute(self) -> bool:
         return self._preview_snapshot is not None and self._ready_count > 0
 
+    def _replan_all(self) -> None:
+        if self._task.busy:
+            return
+        self._remainder = None
+        self._retry_inputs = None
+        self._do_refresh_preview()
+
+    def _retry_summary(self) -> str:
+        batch = self._remainder
+        if batch is None:
+            return ""
+        summary = f"已完成 {len(batch.completed)} 个"
+        if batch.unchanged:
+            summary += f"，无变化 {len(batch.unchanged)} 个"
+        return summary + f"，未完成 {len(batch.pending)} 个"
+
+    def _can_resume(self) -> bool:
+        return bool(
+            self._remainder and self._remainder.pending and self._matches_inputs(self._retry_inputs)
+        )
+
     def _clear_preview(self) -> None:
         if self._reselect_after_undo:
             self._reselect_after_undo.intersection_update(str(p) for p in self.selected_files)
         self._preview_plan = {}
         self._ready_count = 0
+        self._changed = []
+        if not self.selected_files:
+            self._remainder = None
+            self._retry_inputs = None
         super()._clear_preview()
+        batch = self._remainder
+        self.ui.btn_replan.setVisible(batch is not None)
+        self.ui.btn_refresh_preview.setText("核对未完成" if batch else "刷新预览")
+        self.ui.btn_execute.setText("补做未完成" if batch else "执行重命名")
+        if batch is not None:
+            if not batch.pending:
+                message = "本批已完成。要继续改名，请重新规划整批。"
+            elif not self._matches_inputs(self._retry_inputs):
+                message = "文件或规则已变化，补做已暂停。恢复原选择和规则，或重新规划整批。"
+            else:
+                message = self._retry_summary() + "。点击“核对未完成”检查原定文件名。"
+            self.ui.preview_hint.setText(message)
+
+    def _update_status(self) -> None:
+        super()._update_status()
+        self.ui.btn_replan.setEnabled(
+            not self._task.busy and bool(self.selected_files and self.operations)
+        )
+        if self._remainder is not None and not self._can_resume():
+            self.ui.btn_refresh_preview.setEnabled(False)
 
     def _refresh_preview(self) -> None:
         self._clear_preview()
@@ -101,13 +152,20 @@ class FileRenamerDialog(OperationDialog):
         self._clear_preview()
         if not self.selected_files or not self.operations:
             return
+        if self._remainder is not None and not self._can_resume():
+            return
         if self._task.busy:
             self._preview_pending = True
             return
         self._preview_pending = False
         snapshot = self._inputs()
         worker = RenamePreviewWorker(
-            self._svc, *snapshot, self._file_metadata, self, reselect=self._reselect_after_undo
+            self._svc,
+            *snapshot,
+            self._file_metadata,
+            self,
+            self._remainder,
+            reselect=self._reselect_after_undo,
         )
         self._requested_snapshot = snapshot
         worker.preview_ok.connect(self._on_preview_ok)
@@ -164,6 +222,15 @@ class FileRenamerDialog(OperationDialog):
             parts.append(f"已保留首次选择，合并 {removed} 个重复项")
         if invalid:
             parts.append(f"冲突或错误 {invalid} 个")
+        if self._remainder is not None:
+            parts.insert(0, self._retry_summary())
+            if isinstance(sender, RenamePreviewWorker):
+                self._changed = sender.changed
+                if self._changed:
+                    parts.append(f"来源变化 {len(self._changed)} 个")
+                    changed = {str(path) for path in self._changed}
+                    issues.extend(i for i, path in enumerate(plan) if str(path) in changed)
+                    issues.sort()
         self.ui.preview_hint.setText("   ·   ".join(parts))
         self._preview_plan = plan
         if isinstance(self.worker, RenamePreviewWorker):
@@ -188,13 +255,24 @@ class FileRenamerDialog(OperationDialog):
             QMessageBox.warning(self, "无可执行", "没有就绪的文件(可能全部冲突或无变化)。")
             return
         snapshot = self._preview_snapshot
-        skipped = len(self.selected_files) - len(ready)
+        skipped = len(self._preview_plan) - len(ready)
         message = f"将按预览重命名 {len(ready)} 个文件。"
+        if self._remainder is not None:
+            message = f"仅补做未完成的 {len(ready)} 个文件，沿用原批次的序号。"
+            if self._changed:
+                message += (
+                    f"\n有 {len(self._changed)} 个来源已变化或恢复，请确认当前文件仍对应原计划。"
+                )
+                message += "\n" + "\n".join(str(path) for path in self._changed[:3])
+                if len(self._changed) > 3:
+                    message += "\n其余变化请在预览中核对。"
+                message += "\n"
         if skipped:
             message += f"另有 {skipped} 个无变化、冲突或无效的文件会跳过。"
         if not self._confirm_execution("确认重命名", message + "\n是否继续？", snapshot):
             return
         self._preview_timer.stop()
+        self._attempt = snapshot, self._preview_plan
         self._preview_snapshot = None
         observed = PathMap(
             (path, info)
@@ -214,11 +292,23 @@ class FileRenamerDialog(OperationDialog):
         if self.sender() is not self.worker:
             return
         self.ui.btn_cancel.setEnabled(False)
+        if self._attempt is None:
+            return
+        (files, operations), plan = self._attempt
+        self._attempt = None
+        cancelled = outcome.cancelled or bool(self.worker and self.worker.isInterruptionRequested())
+        batch = RenameRemainder.after_attempt(plan, outcome, self._remainder)
+        if self._remainder is not None or batch.pending or cancelled:
+            self._remainder = batch
+            updated = [outcome.successful.get(path, path) for path in files]
+            self._retry_inputs = updated, operations
         self._sync_selected_paths_after_rename(outcome.successful)
-        self._preview_pending = not (
-            outcome.cancelled or bool(self.worker and self.worker.isInterruptionRequested())
-        )
+        self._preview_pending = not cancelled and (self._remainder is None or self._can_resume())
         summary = f"已重命名 {outcome.count} 个文件。"
+        if self._remainder is not None:
+            summary += "\n本批" + self._retry_summary() + "。"
+            if batch.pending:
+                summary += "\n处理冲突或错误后，点击“核对未完成”再补做。"
         if outcome.messages:
             summary += "\n" + "\n".join(outcome.messages)
         self._task.report_result(
@@ -236,6 +326,7 @@ class FileRenamerDialog(OperationDialog):
     def _on_worker_failed(self, message: str) -> None:
         if self.sender() is not self.worker:
             return
+        self._attempt = None
         self._task.report_result(self.sender(), message, success=False)
         self.ui.btn_cancel.setEnabled(False)
         if self._task.close_pending:
@@ -267,6 +358,7 @@ class FileRenamerDialog(OperationDialog):
     def _set_busy(self, busy: bool, executing: bool = False) -> None:
         self.ui.btn_execute.setEnabled(not busy and self._can_execute())
         self.ui.btn_refresh_preview.setEnabled(not busy)
+        self.ui.btn_replan.setEnabled(not busy)
         self.ui.btn_cancel.setVisible(busy)
         self.ui.btn_cancel.setEnabled(busy)
         self.ui.btn_next_issue.setEnabled(not executing)

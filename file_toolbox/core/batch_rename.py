@@ -23,6 +23,7 @@ from file_toolbox.core.rename_execution import (
     source_spelling,
     undo_record,
 )
+from file_toolbox.core.rename_retry import RenameRemainder
 
 # 文件名本身受文件系统长度限制，先限制补零宽度，避免在检查结果前分配巨大的字符串。
 MAX_NUMBER_DIGITS = 255
@@ -213,17 +214,29 @@ class FileRenameService(BaseOperationService):
         cancel_check: Callable[[], bool] | None = None,
         *,
         unresolved: set[str] | None = None,
+        remainder: RenameRemainder | None = None,
     ) -> PathMap[PlanEntry]:
         """核心计划状态决定可执行项,中文消息只用于展示。"""
+        blocked = remainder.overlapping_sources(cancel_check) if remainder else set()
+        total = len(files)
+        if remainder:
+            files = list(remainder.pending)
         available = [p for p in files if str(p) not in unresolved] if unresolved else files
         confirmed = _confirmed_spellings(available, cancel_check)
 
         def destination(idx: int, file_path: Path) -> tuple[Path, Path]:
+            if str(file_path) in blocked:
+                raise ValueError("与本批其他文件指向同一来源，请核对后重新规划")
             original = file_path if str(file_path) in confirmed else source_spelling(file_path)
+            if remainder:
+                reserved = remainder.pending[file_path]
+                if reserved.target is not None:
+                    return reserved.target, original
+                idx = reserved.index
             name = original.stem
             for operation in operations:
                 name = self._apply_single_operation(
-                    name, original.suffix, operation, idx, len(files), file_path
+                    name, original.suffix, operation, idx, total, file_path
                 )
             if not name or any(c in name for c in "\\/\x00"):
                 raise ValueError("输出必须是非空文件名,不能包含路径")
