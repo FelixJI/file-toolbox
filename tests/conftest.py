@@ -2,6 +2,7 @@
 
 import io
 import os
+import sys
 import threading
 import zipfile
 from pathlib import Path
@@ -35,29 +36,27 @@ def app():
 
 @pytest.fixture(autouse=True)
 def _qt_widget_gc():
-    """每个测试后清理残留 Qt 顶层 widget,防止跨测试累积导致原生库崩溃。
+    """按用例清理临时顶层窗口，保留上层 fixture 已持有的窗口。"""
 
-    根因:GUI 测试(各 test_*_gui.py)每例新建 QWidget/对话框,Qt 不会立即释放已关闭
-    的顶层 widget(由 GC 时机决定 deleteLater 落地)。会话内 widget 实例跨测试累积,
-    在 Windows 无桌面 CI 环境下越过临界点后触发 access violation(0xC0000005),
-    固定崩在后续 GUI 测试的 show()/processEvents()。本 fixture 在每例结束后主动
-    deleteLater 所有非父级顶层 widget 并 flush 事件,把累积量压回零,治本。
-    """
-    yield
-    try:
+    def windows():
+        if "PySide6.QtWidgets" not in sys.modules:
+            return set()
         from PySide6.QtWidgets import QApplication
 
-        app = QApplication.instance()
-        if app is None:
-            return
-        for w in app.topLevelWidgets():
-            # 仅清理无父 widget 的顶层窗口(测试内临时对话框/窗口),
-            # 不动主窗口等被 fixture 持有的对象(它们有引用,不会被误删)。
-            if w.parent() is None:
-                w.deleteLater()
-        app.processEvents()
-    except Exception:
-        pass
+        if QApplication.instance() is None:
+            return set()
+        return {w for w in QApplication.topLevelWidgets() if w.parent() is None}
+
+    existing = windows()
+    yield
+    if "PySide6.QtCore" not in sys.modules:
+        return
+    from PySide6.QtCore import QCoreApplication
+
+    if QCoreApplication.instance() is not None:
+        from gui_model_helpers import dispose_test_windows
+
+        dispose_test_windows(windows() - existing)
 
 
 @pytest.fixture(autouse=True)
