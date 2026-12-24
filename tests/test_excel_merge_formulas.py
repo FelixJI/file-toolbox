@@ -870,3 +870,64 @@ def test_unused_name_cannot_shadow_a_builtin_sum_call_in_an_imported_workbook(tm
     with closing(load_workbook(result.output)) as merged:
         assert merged.active["A1"].value == "=SUM('分部-明细'!B2:B3)"
         assert merged.active["A2"].value == "=SUM(B2:INDEX(B:B,3))"
+
+
+@pytest.mark.parametrize("naming", [NAMING_KEEP, "prefix"])
+def test_sheet_name_and_link_target_follow_each_source_without_changing_labels(
+    make_xlsx, tmp_path, naming
+):
+    def source(region, amount):
+        return make_xlsx(
+            region + ".xlsx",
+            {
+                "汇总": [
+                    ['=IF(_xlfn.SHEET("明细")=_xlfn.SHEET(明细!B2),明细!B2,0)'],
+                    ['=HYPERLINK("#明细!B2",明细!B2)'],
+                    ['=HYPERLINK( "https://example.org/#明细!B2", "#明细!B2")'],
+                    ['=HYPERLINK("#B2","本表")'],
+                    ['=_xlfn.SHEET("明细")'],
+                    ["=HYPERLINK(\"#'O''Brien!'!B2\",\"明细!B2\")"],
+                ],
+                "明细": _detail(amount),
+                "O'Brien!": _detail(amount),
+            },
+        )
+
+    files = [source("东", 120), source("西", 980)]
+    options = MergeOptions(naming=naming, mode=MODE_FORMULAS)
+    service = ExcelMergeService()
+    plans, failed = service.plan_sheets(files, options)
+    result = service.merge(files, tmp_path / "月度.xlsx", options)
+    assert not failed and result.success
+    assert [plan.target_name for plan in plans] == [s.target_name for s in result.sheets]
+    with closing(load_workbook(result.output)) as merged:
+        for group, amount in enumerate((120, 980)):
+            ws, detail, other = merged.worksheets[3 * group : 3 * group + 3]
+            name = detail.title
+            direct = name if name == "明细" else f"'{name}'"
+            escaped = other.title.replace("'", "''")
+            assert ws["A1"].value == (
+                f'=IF(_xlfn.SHEET("{name}")=_xlfn.SHEET({direct}!B2),{direct}!B2,0)'
+            )
+            assert ws["A2"].value == f'=HYPERLINK("#{direct}!B2",{direct}!B2)'
+            assert ws["A3"].value == '=HYPERLINK( "https://example.org/#明细!B2", "#明细!B2")'
+            assert ws["A4"].value == '=HYPERLINK("#B2","本表")'
+            assert ws["A5"].value == f'=_xlfn.SHEET("{name}")'
+            assert ws["A6"].value == f'=HYPERLINK("#\'{escaped}\'!B2","明细!B2")'
+            assert detail["B2"].value == other["B2"].value == amount
+
+
+@pytest.mark.parametrize(
+    "formula",
+    [
+        '=_xlfn.SHEET("未收到")',
+        '=HYPERLINK("#缺少!B2","查看")',
+        '=HYPERLINK("#"&A2,"跳转")',
+        '=_xlfn.SHEET("明"&"细")',
+    ],
+)
+def test_missing_or_ambiguous_function_target_is_located_before_writing(make_xlsx, formula):
+    src = make_xlsx("月报.xlsx", {"汇总": [[formula], ["明细!B2"]], "明细": _detail(120)})
+    plans, failed = ExcelMergeService().plan_sheets([src], FORMULAS)
+    assert not plans and len(failed) == 1
+    assert "汇总!A1" in failed[0].error and "values" in failed[0].error

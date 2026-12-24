@@ -34,6 +34,7 @@ _MAX_FORMULA_LENGTH = 8192
 _EXCERPT_LEN = 80
 _VALUES = "或改用 values 模式"
 _INDIRECT_CALL = re.compile(r"indirect\s*\(", re.IGNORECASE)
+_REFERENCE_CALL = re.compile(r"(?:indirect|sheet|hyperlink)\s*\(", re.IGNORECASE)
 # 引号内的换行属于文字或工作表名，不能转换为空格。
 _QUOTED = r""""(?:[^"]|"")*"|'(?:[^']|'')*'"""
 _LITERALS = re.compile(_QUOTED)
@@ -182,8 +183,8 @@ class FormulaRedirector:
             and "[" not in formula
             and "!" not in formula
             and (
-                "indirect" not in formula.lower()
-                or not _INDIRECT_CALL.search(_LITERALS.sub("", formula))
+                not _REFERENCE_CALL.search(formula)
+                or not _REFERENCE_CALL.search(_LITERALS.sub("", formula))
             )
         ):
             return formula
@@ -194,10 +195,17 @@ class FormulaRedirector:
             expression = _LITERALS.sub("", formula)
             if _INDIRECT_CALL.search(expression):
                 raise _fail(cell, formula, self._indirect("无法解析")) from None
-            if "!" in expression or "[" in expression or defined_names or self._tables:
+            if (
+                "!" in expression
+                or "[" in expression
+                or defined_names
+                or self._tables
+                or _REFERENCE_CALL.search(expression)
+            ):
                 raise _fail(cell, formula, _UNPARSABLE) from None
             return formula
         pieces: list[str] = []
+        arguments: dict[int, str] = {}
         cursor = 1  # 跳过开头的 =
         indirect_start: int | None = None
         functions: list[str] = []  # 当前所在的函数名(casefold),用于识别 INDIRECT 的参数
@@ -214,12 +222,15 @@ class FormulaRedirector:
                 self._check_name(token, defined_names, cell, formula)
                 new_text = self._token_text(token, index, tokens, functions, cell, formula)
                 if token.type == Token.FUNC:
-                    if token.subtype == Token.OPEN and functions[-1] == "indirect":
-                        indirect_start = end
+                    if token.subtype == Token.OPEN:
+                        if functions[-1] == "indirect":
+                            indirect_start = end
+                        elif functions[-1] in ("sheet", "hyperlink"):
+                            self._map_target(functions[-1], tokens, index, arguments, cell, formula)
                     elif indirect_start is not None and "indirect" not in functions:
                         self._check_indirect(source[indirect_start:cursor].strip(), cell, formula)
                         indirect_start = None
-                pieces.append(new_text or token.value)
+                pieces.append(arguments.get(index, new_text or token.value))
             cursor = end
         if cursor != len(formula) or indirect_start is not None:
             raise _fail(cell, formula, _UNPARSABLE)
@@ -237,7 +248,7 @@ class FormulaRedirector:
         ref = token.value.removesuffix("(")
         start, _, name = ref.rpartition(":")
         function = name.lstrip("@").upper().removeprefix("_XLFN.")
-        if token.type == Token.FUNC and function in FORMULAE:
+        if token.type == Token.FUNC and (function in FORMULAE or function == "SHEET"):
             # Amount:INDEX( 会合成一个标记。仅豁免函数名，区间起点仍可能丢失。
             if not start:
                 return
@@ -245,6 +256,8 @@ class FormulaRedirector:
         if token.type == Token.OPERAND and function == "INDIRECT":
             # 函数名与括号之间的空白会被解析成分离的操作数，不能跳过安全检查。
             raise _fail(cell, formula, self._indirect("请去除函数名与括号之间的空格后再预览"))
+        if token.type == Token.OPERAND and function in ("SHEET", "HYPERLINK"):
+            raise _fail(cell, formula, f"请去除 {function} 与括号之间的空格{_VALUES}")
         if "!" in ref:
             return  # 带工作表名的引用交由 _redirect_reference 校验。
         if "[" in ref or "]" in ref:
@@ -306,6 +319,46 @@ class FormulaRedirector:
                 if "!" in token.value:
                     return self._redirect_reference(token.value, cell, formula)
         return None
+
+    def _map_target(
+        self,
+        name: str,
+        tokens: Sequence[Token],
+        index: int,
+        arguments: dict[int, str],
+        cell: str,
+        formula: str,
+    ) -> None:
+        """只改 SHEET 的表名或 HYPERLINK 的同簿目标。显示文字仍按普通公式处理。"""
+        following = (i for i in range(index + 1, len(tokens)) if tokens[i].type != Token.WSPACE)
+        first = next(following, None)
+        if first is None:
+            raise _fail(cell, formula, _UNPARSABLE)
+        arg = tokens[first]
+        if name == "sheet" and arg.type == Token.FUNC and arg.subtype == Token.CLOSE:
+            return  # SHEET() 返回当前表序号。
+        end = next(following, None)
+        complete = end is not None and tokens[end].value in (",", ")")
+        if arg.type == Token.OPERAND:
+            if name == "sheet" and complete and arg.subtype == Token.RANGE:
+                return  # 直接引用由常规路径检查和重定向。
+            if arg.subtype == Token.TEXT:
+                value = arg.value[1:-1].replace('""', '"')
+                if name == "hyperlink" and value.strip() and not value.lstrip().startswith("#"):
+                    return  # 外部网址与文件路径，保留片段和查询字符串。
+                if complete and name == "sheet":
+                    quoted = "'" + value.replace("'", "''") + "'"
+                    target = self._resolve(quoted, value, cell, formula)[0]
+                    arguments[first] = '"' + target.replace('"', '""') + '"'
+                    return
+                if complete and value.startswith("#"):
+                    if "!" not in value:
+                        self._require_direct(value[1:], value, cell, formula)
+                        return
+                    target = self._redirect_reference(value[1:], cell, formula)
+                    arguments[first] = '"#' + target.replace('"', '""') + '"'
+                    return
+        raise _fail(cell, formula, f"无法确定 {name.upper()} 目标，请改用明确的表名或地址{_VALUES}")
 
     def _check_indirect(self, argument: str, cell: str, formula: str) -> None:
         # 文字没有 ! 也可能指向丢失的定义名称，例如 INDIRECT("Amount")。
