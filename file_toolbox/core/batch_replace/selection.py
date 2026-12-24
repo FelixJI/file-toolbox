@@ -12,6 +12,7 @@ from file_toolbox.common.file_utils import (
     ResolvedSpellings,
     path_spelling,
     resolve_selection,
+    resolved_entry,
     verify_file_version,
 )
 from file_toolbox.common.path_map import PathMap
@@ -192,6 +193,79 @@ def _originals(sources: list[_Source], cancelled: Callable[[], bool]) -> dict[_S
     return owners
 
 
+class _LinkTargets:
+    """按实际目录项暂存联接的初始指向，大小写、短名和间接引用沿用同一结果。"""
+
+    def __init__(self, cancelled: Callable[[], bool], known: set[str]) -> None:
+        self._cancelled = cancelled
+        self._targets = PathMap[Path]()
+        self._known = known
+
+    def _check(self) -> None:
+        if self._cancelled():
+            raise InterruptedError
+
+    def target(self, path: Path) -> Path | None:
+        if path in self._targets:
+            return self._targets[path]
+        self._check()
+        try:
+            raw = path_spelling(os.readlink(path))
+        except OSError:
+            return None  # 普通目录或暂时离线的入口由后续位置核对处理。
+        self._check()
+        try:
+            slot = resolved_entry(path, self._cancelled)
+        except OSError:
+            slot = None
+        entry = Path(slot) if slot else path
+        return self._targets.setdefault(entry, _absolute(entry.parent / raw))
+
+    def _initial(self, path: Path) -> Path | None:
+        # 联接也可能藏在普通分类目录之上。按目录展开首次目标，完成一个目标后
+        # 再接回余下的相对路径。仅拒绝当前链上的环，允许再次经过已经走完的入口。
+        current = Path(path.anchor)
+        active = {str(path)}
+        stack = [(path, iter(path.parts[1:]))]
+        while stack:
+            prefix, parts = stack[-1]
+            for name in parts:
+                current /= name
+                if str(current) in self._known:
+                    continue
+                target = self.target(current)
+                if target is None:
+                    self._known.add(str(current))
+                    continue
+                if str(target) in active:
+                    return None
+                active.add(str(target))
+                stack.append((target, iter(target.parts[1:])))
+                current = Path(target.anchor)
+                break
+            else:
+                active.remove(str(prefix))
+                stack.pop()
+        return current
+
+    def observe(self, path: Path, *, shared: bool = True) -> Path | None:
+        endpoint = self._initial(path) if shared else path
+        if endpoint is None:
+            return None
+        self._check()
+        try:
+            actual = path.resolve(strict=True)
+        except OSError:
+            actual = None
+        if str(endpoint) == str(path) or str(endpoint) == str(actual):
+            return actual
+        self._check()
+        try:
+            return endpoint.resolve(strict=True)
+        except OSError:
+            return endpoint
+
+
 class SourceSelection:
     """保留写入前必须复核的版本。缺件补回时也要先登记版本，后合并别名。"""
 
@@ -219,20 +293,19 @@ class SourceSelection:
         anchors = PathMap[Path | None]()
         cwd = _absolute(Path.cwd())
         known = {str(part) for part in (cwd, *cwd.parents)}
+        parents: set[str] = set()
         for path in files:
             folder = path.parent
             if folder in folders or self._groups.get(path):
                 continue
             folders[folder] = _Folder()
             parent = _absolute(folder).parent
-            if str(parent) in known or parent in anchors:
-                continue
-            if self._cancelled():
-                raise InterruptedError
-            try:
-                anchors[parent] = parent.resolve(strict=True)
-            except OSError:
+            parents.add(str(parent))
+            if str(parent) not in known:
                 anchors[parent] = None
+        targets = _LinkTargets(self._cancelled, known)
+        for parent in anchors:
+            anchors[parent] = targets.observe(parent, shared=len(parents) > 1)
 
         # 先固定联接最初的目标，再解析实际路径。两个不同的投递口可能都经“本月”
         # 抵达原件；“本月”改指后又可能恰好经过另一个独立选中的入口。
@@ -242,7 +315,7 @@ class SourceSelection:
             parent = anchors.get(absolute.parent) or absolute.parent
             path = parent / absolute.name
             if path not in links:
-                links[path] = self._link_origin(path, anchors)
+                links[path] = self._link_origin(path, anchors, targets)
             observed.link_origin = links[path]
         spellings = ResolvedSpellings(self._cancel_check)
         for folder, observed in folders.items():
@@ -272,24 +345,16 @@ class SourceSelection:
         self._restore_redirected(folders, anchors)
         return folders
 
-    def _link_origin(self, path: Path, anchors: PathMap[Path | None]) -> Path | None:
-        # 入口和被引用的位置都必须沿用第一次登记。同一个“本月”可以同时
-        # 是两条联接的目标，以及第三件的上级目录。
+    def _link_origin(
+        self, path: Path, anchors: PathMap[Path | None], targets: _LinkTargets
+    ) -> Path | None:
         if path in anchors:
             return anchors[path]
-        if self._cancelled():
-            raise InterruptedError
-        try:
-            target = _absolute(path.parent / path_spelling(os.readlink(path)))
-        except OSError:
-            return None  # 普通目录或暂时离线的入口由后续位置核对处理。
+        target = targets.target(path)
+        if target is None:
+            return None
         if target not in anchors:
-            if self._cancelled():
-                raise InterruptedError
-            try:
-                anchors[target] = target.resolve(strict=True)
-            except OSError:
-                anchors[target] = None
+            anchors[target] = targets.observe(target)
         return anchors[target]
 
     def _restore_redirected(self, folders: PathMap[_Folder], anchors: PathMap[Path | None]) -> None:
@@ -380,17 +445,20 @@ class SourceSelection:
                 directory=folder.directory if folder else None,
             )
             if info is None and folder and folder.redirected:
-                # 原目录已下线，不能把改指后的同名件当作刚补齐的缺件。
-                # 非严格解析只合并原入口的重复报告，不作为可写路径。
-                if self._cancelled():
-                    return []
-                try:
-                    row.key = path_spelling(os.path.realpath(source))
-                except OSError:
-                    row.key = str(source)
-                row.error = "选定后目录已变化，无法核对原件，请重新预览"
+                self._lost_source(row, source)
             self._rows[path] = row
         return list(self._rows.values())
+
+    def _lost_source(self, row: _Source, source: Path) -> None:
+        # 原目录已下线，不能把改指后的同名件当作刚补齐的缺件。
+        # 非严格解析只合并原入口的重复报告，不作为可写路径。
+        if self._cancelled():
+            return
+        try:
+            row.key = path_spelling(os.path.realpath(source))
+        except OSError:
+            row.key = str(source)
+        row.error = "选定后目录已变化，无法核对原件，请重新预览"
 
     def _resolve(self, row: _Source, phase: int, late_lookup: Callable[[Path], str] | None) -> None:
         try:
@@ -411,6 +479,18 @@ class SourceSelection:
             row.key = key
             row.error = ""
             if row.selected is None:
+                if row.origin:
+                    # 登记目录到首件读取之间也可能换月。补件须在原位置和入口同时可见。
+                    if self._cancelled():
+                        return
+                    source = row.target or Path(row.origin) / row.path.name
+                    try:
+                        recovered = samestat(source.stat(), current)
+                    except OSError:
+                        recovered = False
+                    if not recovered:
+                        self._lost_source(row, source)
+                        return
                 row.selected = current
                 row.bound_at = phase
             elif not samestat(row.selected, current):

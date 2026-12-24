@@ -670,6 +670,10 @@ def test_shared_month_switch_between_archive_spellings(
     if when == "month_withdrawn":
         assert not left.exists()
         left = a / "旧原始" / report.name
+    _assert_month_replacement(left, right, independent, first, result, history, steps, service)
+
+
+def _assert_month_replacement(left, right, independent, first, result, history, steps, service):
     assert left.read_bytes() == b"old A"
     assert right.read_bytes() == (b"old-new B old-new" if independent else b"old B old")
     assert result[:2] == ((1, 2) if independent else (0, 0))
@@ -680,3 +684,87 @@ def test_shared_month_switch_between_archive_spellings(
     assert [p.read_bytes() for p in service._backup_dir.iterdir()] == (
         [b"old B old"] if independent else []
     )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("independent", [False, True])
+@pytest.mark.parametrize("layout", ["case", "inbox", "nested", "flat", "before_file"])
+def test_shared_month_switch_with_multiple_names(
+    tmp_path, monkeypatch, reverse, independent, layout
+):
+    if layout in {"case", "flat"} and os.name != "nt":
+        pytest.skip("Windows 同一联接的大小写别名")
+    monkeypatch.chdir(tmp_path)
+    entry, next_month = Path("Current"), Path("下月")
+    a, b = Path("四月"), Path("五月")
+    group = Path("财务/本周") if layout == "nested" else Path()
+    for folder in (a / group, b / group):
+        (folder / "原始").mkdir(parents=True)
+        _directory_link(folder / "档案", (folder / "原始").absolute())
+    _directory_link(entry, a.absolute())
+    _directory_link(next_month, b.absolute())
+    if layout in {"inbox", "nested"}:
+        alias = Path("收件")
+        _directory_link(alias, entry.absolute())
+    elif layout == "before_file":
+        alias = entry
+    else:
+        alias = Path("CURRENT")
+    source = Path("日报.txt") if layout == "flat" else group / "原始/日报.txt"
+    other = source if layout == "flat" else group / "档案" / source.name
+    left, right = a / source, b / source
+    left.write_bytes(b"old A")
+    right.write_bytes(b"old B old")
+    files = [entry / other, alias / source]
+    if reverse:
+        files.reverse()
+    first = files[0]
+    if independent:
+        files.append(right)
+
+    def switch():
+        entry.rename("原入口")
+        next_month.rename(entry)
+
+    resolve, readlink, inspect = Path.resolve, os.readlink, Path.stat
+
+    def after_folder(path, *args, **kwargs):
+        directory = resolve(path, *args, **kwargs)
+        if str(path.absolute()) == str(first.parent.parent.absolute()) and next_month.exists():
+            switch()
+        return directory
+
+    def after_link(path, *args, **kwargs):
+        target = readlink(path, *args, **kwargs)
+        if Path(target).name == a.name and next_month.exists():
+            switch()
+        return target
+
+    def before_file(path, *args, **kwargs):
+        if (
+            path.name == source.name
+            and not kwargs.get("follow_symlinks", True)
+            and next_month.exists()
+        ):
+            switch()
+            left.parent.rename(a / "旧原始")
+        return inspect(path, *args, **kwargs)
+
+    history = Mock()
+    service = ContentReplaceService(history)
+    steps = []
+    with monkeypatch.context() as patch:
+        if layout == "flat":
+            patch.setattr(os, "readlink", after_link)
+        elif layout == "before_file":
+            patch.setattr(Path, "stat", before_file)
+        else:
+            patch.setattr(Path, "resolve", after_folder)
+        result = service.execute_replace(
+            files, _RULES, progress_callback=lambda *n: steps.append(n)
+        )
+    assert not next_month.exists()
+    if layout == "before_file":
+        assert not left.exists()
+        left = a / "旧原始" / source.name
+    _assert_month_replacement(left, right, independent, first, result, history, steps, service)
