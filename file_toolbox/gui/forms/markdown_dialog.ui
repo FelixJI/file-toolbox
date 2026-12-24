@@ -139,6 +139,19 @@
       </widget>
      </item>
      <item>
+      <widget class="QPushButton" name="btn_retry">
+       <property name="enabled">
+        <bool>false</bool>
+       </property>
+       <property name="text">
+        <string>补做未完成项</string>
+       </property>
+       <property name="toolTip">
+        <string>在原位置修好文件后，只处理失败和因取消未完成的文件。更改输入或设置后需要重新转换。</string>
+       </property>
+      </widget>
+     </item>
+     <item>
       <widget class="QPushButton" name="btn_cancel">
        <property name="text">
         <string>取消</string>
@@ -149,20 +162,32 @@
       </widget>
      </item>
      <item>
-      <spacer name="horizontalSpacer_status">
-       <property name="orientation">
-        <enum>Qt::Horizontal</enum>
+      <widget class="QCheckBox" name="chk_pending">
+       <property name="enabled">
+        <bool>false</bool>
        </property>
-       <property name="sizeHint" stdset="0">
-        <size>
-         <width>40</width>
-         <height>20</height>
-        </size>
+       <property name="text">
+        <string>只看未完成</string>
        </property>
-      </spacer>
+       <property name="toolTip">
+        <string>在表格中只显示可补做的失败项和取消项。正文没有表格等规则跳过项不在其中。</string>
+       </property>
+      </widget>
      </item>
      <item>
       <widget class="QLabel" name="lbl_status">
+       <property name="sizePolicy">
+        <sizepolicy hsizetype="Expanding" vsizetype="Preferred">
+         <horstretch>1</horstretch>
+         <verstretch>0</verstretch>
+        </sizepolicy>
+       </property>
+       <property name="alignment">
+        <set>Qt::AlignRight|Qt::AlignVCenter</set>
+       </property>
+       <property name="wordWrap">
+        <bool>true</bool>
+       </property>
        <property name="text">
         <string>就绪</string>
        </property>

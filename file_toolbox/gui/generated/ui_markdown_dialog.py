@@ -3,7 +3,7 @@
 ################################################################################
 ## Form generated from reading UI file 'markdown_dialog.ui'
 ##
-## Created by: Qt User Interface Compiler version 6.11.2
+## Created by: Qt User Interface Compiler version 6.12.0
 ##
 ## WARNING! All changes made in this file will be lost when recompiling UI file!
 ################################################################################
@@ -15,10 +15,10 @@ from PySide6.QtGui import (QBrush, QColor, QConicalGradient, QCursor,
     QFont, QFontDatabase, QGradient, QIcon,
     QImage, QKeySequence, QLinearGradient, QPainter,
     QPalette, QPixmap, QRadialGradient, QTransform)
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QListView,
-    QPushButton, QSizePolicy, QSpacerItem, QTableView,
-    QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QListView, QPushButton, QSizePolicy, QSpacerItem,
+    QTableView, QVBoxLayout, QWidget)
 
 class Ui_MarkdownConvertDialog(object):
     def setupUi(self, MarkdownConvertDialog):
@@ -112,18 +112,33 @@ class Ui_MarkdownConvertDialog(object):
 
         self.horizontalLayout_actions.addWidget(self.btn_convert)
 
+        self.btn_retry = QPushButton(MarkdownConvertDialog)
+        self.btn_retry.setObjectName(u"btn_retry")
+        self.btn_retry.setEnabled(False)
+
+        self.horizontalLayout_actions.addWidget(self.btn_retry)
+
         self.btn_cancel = QPushButton(MarkdownConvertDialog)
         self.btn_cancel.setObjectName(u"btn_cancel")
         self.btn_cancel.setEnabled(False)
 
         self.horizontalLayout_actions.addWidget(self.btn_cancel)
 
-        self.horizontalSpacer_status = QSpacerItem(40, 20, QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.chk_pending = QCheckBox(MarkdownConvertDialog)
+        self.chk_pending.setObjectName(u"chk_pending")
+        self.chk_pending.setEnabled(False)
 
-        self.horizontalLayout_actions.addItem(self.horizontalSpacer_status)
+        self.horizontalLayout_actions.addWidget(self.chk_pending)
 
         self.lbl_status = QLabel(MarkdownConvertDialog)
         self.lbl_status.setObjectName(u"lbl_status")
+        sizePolicy = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        sizePolicy.setHorizontalStretch(1)
+        sizePolicy.setVerticalStretch(0)
+        sizePolicy.setHeightForWidth(self.lbl_status.sizePolicy().hasHeightForWidth())
+        self.lbl_status.setSizePolicy(sizePolicy)
+        self.lbl_status.setAlignment(Qt.AlignRight|Qt.AlignVCenter)
+        self.lbl_status.setWordWrap(True)
 
         self.horizontalLayout_actions.addWidget(self.lbl_status)
 
@@ -133,11 +148,11 @@ class Ui_MarkdownConvertDialog(object):
         self.table = QTableView(MarkdownConvertDialog)
         self.table.setObjectName(u"table")
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        sizePolicy = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        sizePolicy.setHorizontalStretch(0)
-        sizePolicy.setVerticalStretch(1)
-        sizePolicy.setHeightForWidth(self.table.sizePolicy().hasHeightForWidth())
-        self.table.setSizePolicy(sizePolicy)
+        sizePolicy1 = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        sizePolicy1.setHorizontalStretch(0)
+        sizePolicy1.setVerticalStretch(1)
+        sizePolicy1.setHeightForWidth(self.table.sizePolicy().hasHeightForWidth())
+        self.table.setSizePolicy(sizePolicy1)
 
         self.verticalLayout_main.addWidget(self.table)
 
@@ -168,7 +183,15 @@ class Ui_MarkdownConvertDialog(object):
 
         self.lbl_hint.setText(QCoreApplication.translate("MarkdownConvertDialog", u"Word \u8f93\u51fa\u7531 Pandoc \u8f6c\u6362:\u4fdd\u7559\u6807\u9898\u3001\u5217\u8868\u3001\u8868\u683c\u3001\u4ee3\u7801\u3001\u94fe\u63a5\u4e0e\u516c\u5f0f;\u4e0d\u52a0\u8f7d\u5916\u90e8\u56fe\u7247\uff0c\u542b\u56fe\u7247\u7684\u6587\u4ef6\u4f1a\u8f6c\u6362\u5931\u8d25\u5e76\u5728\u7ed3\u679c\u4e2d\u62a5\u544a\u3002", None))
         self.btn_convert.setText(QCoreApplication.translate("MarkdownConvertDialog", u"\u5f00\u59cb\u8f6c\u6362", None))
+        self.btn_retry.setText(QCoreApplication.translate("MarkdownConvertDialog", u"\u8865\u505a\u672a\u5b8c\u6210\u9879", None))
+#if QT_CONFIG(tooltip)
+        self.btn_retry.setToolTip(QCoreApplication.translate("MarkdownConvertDialog", u"\u5728\u539f\u4f4d\u7f6e\u4fee\u597d\u6587\u4ef6\u540e\uff0c\u53ea\u5904\u7406\u5931\u8d25\u548c\u56e0\u53d6\u6d88\u672a\u5b8c\u6210\u7684\u6587\u4ef6\u3002\u66f4\u6539\u8f93\u5165\u6216\u8bbe\u7f6e\u540e\u9700\u8981\u91cd\u65b0\u8f6c\u6362\u3002", None))
+#endif // QT_CONFIG(tooltip)
         self.btn_cancel.setText(QCoreApplication.translate("MarkdownConvertDialog", u"\u53d6\u6d88", None))
+        self.chk_pending.setText(QCoreApplication.translate("MarkdownConvertDialog", u"\u53ea\u770b\u672a\u5b8c\u6210", None))
+#if QT_CONFIG(tooltip)
+        self.chk_pending.setToolTip(QCoreApplication.translate("MarkdownConvertDialog", u"\u5728\u8868\u683c\u4e2d\u53ea\u663e\u793a\u53ef\u8865\u505a\u7684\u5931\u8d25\u9879\u548c\u53d6\u6d88\u9879\u3002\u6b63\u6587\u6ca1\u6709\u8868\u683c\u7b49\u89c4\u5219\u8df3\u8fc7\u9879\u4e0d\u5728\u5176\u4e2d\u3002", None))
+#endif // QT_CONFIG(tooltip)
         self.lbl_status.setText(QCoreApplication.translate("MarkdownConvertDialog", u"\u5c31\u7eea", None))
         pass
     # retranslateUi

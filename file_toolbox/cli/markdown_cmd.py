@@ -1,5 +1,6 @@
 """markdown-convert 命令:Markdown 批量转 Word/Excel。默认预览,--yes 执行。"""
 
+import os
 from pathlib import Path
 
 import typer
@@ -16,7 +17,9 @@ from file_toolbox.core.markdown_convert import (
     TARGET_XLSX,
     ConversionResult,
     MarkdownConvertService,
+    markdown_destination,
 )
+from file_toolbox.core.output_file import OutputPreview
 
 
 def markdown_convert(
@@ -36,8 +39,29 @@ def markdown_convert(
     if directory is not None and not directory.is_dir():
         typer.secho(f"错误:--dir 不是目录: {directory}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
+
+    if output_dir is not None:
+        # 允许执行时新建多级目录，但不能把现有文件预览成目录。
+        for folder in (output_dir, *output_dir.parents):
+            if folder.is_dir():
+                break
+            if os.path.lexists(folder):
+                typer.secho(
+                    f"错误: 无法使用输出目录 {output_dir}，{folder} 不是目录。",
+                    fg=typer.colors.RED,
+                    err=True,
+                )
+                raise typer.Exit(1)
+
     unresolved: set[str] = set()
-    all_files = expand_files(files or [], directory, recursive, unresolved=unresolved)
+
+    def duplicate(path: Path, first: Path) -> None:
+        if first.suffix.lower() in SUPPORTED_SUFFIXES:
+            typer.secho(f"重复输入: {path}（首次: {first}，只处理一次）", fg=typer.colors.YELLOW)
+
+    all_files = expand_files(
+        files or [], directory, recursive, on_duplicate=duplicate, unresolved=unresolved
+    )
     sources = [p for p in all_files if p.suffix.lower() in SUPPORTED_SUFFIXES]
     ignored = len(all_files) - len(sources)
     if ignored:
@@ -64,18 +88,20 @@ def markdown_convert(
         raise typer.Exit(1)
 
     if not yes:
-        typer.echo("预览(路径计划,未解析内容):")
+        typer.echo("预计输出（仅检查路径，未读取正文）")
+        preview = OutputPreview()
         for path in sources:
             if str(path) in unresolved:
                 typer.secho(f"  {path} [失败] 无法确认源文件，请核对后再试", fg=typer.colors.YELLOW)
                 continue
-            base = output_dir if output_dir is not None else path.parent
-            typer.echo(f"  {path} -> {base / f'{path.stem}.{to}'}")
+            destination = markdown_destination(path, output_dir, to)
+            typer.echo(f"  {path} -> {preview.reserve(destination)}")
         mode_note = f"(--excel-mode {excel_mode})" if to == TARGET_XLSX else ""
         typer.echo(f"\n共 {len(sources)} 个文件 -> {to}{mode_note}")
         if to == TARGET_XLSX and excel_mode == EXCEL_MODE_TABLES:
-            typer.echo("(tables 模式仅提取表格;没有表格的文件会在执行时跳过)")
-        typer.echo("(预览模式,加 --yes 执行;输出永不覆盖已有文件)")
+            typer.echo("tables 模式仅提取表格，没有表格的文件会在执行时跳过。")
+        typer.echo("已避开已有文件和本批重名。跳过、失败或其他程序写入可能改变实际编号。")
+        typer.echo("预览模式，添加 --yes 执行。已有文件不会被覆盖。")
         return
 
     svc = MarkdownConvertService(history_store=JsonHistoryStore())
@@ -98,19 +124,23 @@ def markdown_convert(
         typer.secho(f"错误:{error}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1) from error
 
-    outputs = [item.output for item in result.items if item.output is not None]
+    outputs = 0
     for item in result.items:
-        if item.output is None:
-            label = "跳过" if item.skipped else "失败"
-            typer.secho(f"  {label}: {item.source.name} - {item.error}", fg=typer.colors.YELLOW)
+        if item.output is not None:
+            outputs += 1
+            typer.echo(f"  {item.source} -> {item.output}")
+            continue
+        label = "取消" if item.cancelled else "跳过" if item.skipped else "失败"
+        typer.secho(
+            f"  {label}: {item.source.name} - {item.error}（来源 {item.source}）",
+            fg=typer.colors.YELLOW,
+        )
     if result.cancelled:
-        typer.secho(f"\n已取消:已完成 {len(outputs)} 个输出", fg=typer.colors.RED, err=True)
+        typer.secho(f"\n已取消:已完成 {outputs} 个输出", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
     if not outputs:
         typer.secho("\n失败:没有写出任何输出", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
-    typer.secho(f"\n完成: {len(outputs)} 个输出", fg=typer.colors.GREEN)
-    for output in outputs:
-        typer.echo(f"  {output}")
+    typer.secho(f"\n完成: {outputs} 个输出", fg=typer.colors.GREEN)
     if any(item.error and not item.skipped for item in result.items) or history_failed:
         raise typer.Exit(1)

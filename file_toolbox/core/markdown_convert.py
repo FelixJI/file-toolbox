@@ -59,6 +59,12 @@ ProgressCallback = Callable[[int, int, str], None]
 CancelCheck = Callable[[], bool]
 
 
+def markdown_destination(path: Path, output_dir: Path | None, target: str) -> Path:
+    """预览和提交共用首选名称，最终编号由提交时的占用情况决定。"""
+    folder = output_dir if output_dir is not None else path.parent
+    return folder / f"{path.stem}.{target}"
+
+
 class _ConversionCancelled(Exception):
     """提交边界取消:内容已生成但尚未提交,由 convert 统一转为 cancelled 状态。"""
 
@@ -67,14 +73,20 @@ class _ConversionCancelled(Exception):
 class ConversionItem:
     """单个源文件的转换结果。
 
-    output 已写出即成功;error 记录失败原因;skipped=True 表示按规则跳过
-    (如 tables 模式无表格、批量取消),不是失败。
+    output 为已写出的成品。skipped 兼容原有计数，包含规则跳过与取消。
+    cancelled 单独标明因取消尚未交付的来源，补做时无需猜测 error 文案。
     """
 
     source: Path
     output: Path | None = None
     error: str = ""
     skipped: bool = False
+    cancelled: bool = False
+
+    @property
+    def retryable(self) -> bool:
+        """仅重试明确失败或因取消未完成的来源。"""
+        return self.output is None and (self.cancelled or (not self.skipped and bool(self.error)))
 
 
 @dataclass
@@ -151,10 +163,6 @@ class MarkdownConvertService(LoggableMixin):
             if unavailable is None or (cancel_check is not None and cancel_check()):
                 cancelled = True
                 self.logger.info("Markdown 转换被取消,已处理 %d/%d 个文件", index - 1, total)
-                for pending in files[index - 1 :]:
-                    items.append(
-                        ConversionItem(source=pending, skipped=True, error="已取消,未处理")
-                    )
                 break
             if progress_callback is not None:
                 progress_callback(index, total, f"转换 {path.name}")
@@ -168,11 +176,11 @@ class MarkdownConvertService(LoggableMixin):
             except _ConversionCancelled:
                 cancelled = True
                 self.logger.info("Markdown 转换在提交前被取消: %s", path)
-                items.append(ConversionItem(source=path, skipped=True, error="已取消,未写出输出"))
-                for pending in files[index:]:
-                    items.append(
-                        ConversionItem(source=pending, skipped=True, error="已取消,未处理")
+                items.append(
+                    ConversionItem(
+                        source=path, skipped=True, cancelled=True, error="已取消,未写出输出"
                     )
+                )
                 break
             except MemoryError:
                 raise
@@ -181,6 +189,11 @@ class MarkdownConvertService(LoggableMixin):
                 items.append(ConversionItem(source=path, error=str(error) or type(error).__name__))
             else:
                 items.append(item)
+        if cancelled:
+            items.extend(
+                ConversionItem(source=path, skipped=True, cancelled=True, error="已取消,未处理")
+                for path in files[len(items) :]
+            )
         result = ConversionResult(items=items, cancelled=cancelled)
         with preserve_history_result(result):
             self._record_history(result, target, excel_mode)
@@ -205,9 +218,7 @@ class MarkdownConvertService(LoggableMixin):
                 error=f"不支持的格式 {path.suffix or '(无后缀)'},仅支持 {'/'.join(SUPPORTED_SUFFIXES)}",
             )
         text = self._read_source(path)
-        destination = (
-            output_dir if output_dir is not None else path.parent
-        ) / f"{path.stem}.{target}"
+        destination = markdown_destination(path, output_dir, target)
         if target == TARGET_DOCX:
             assert pandoc is not None  # convert 已在入口解析
             output = self._write_docx(destination, text, pandoc, cancel_check, numbers)

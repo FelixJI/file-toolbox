@@ -243,3 +243,89 @@ def test_cancel_reports_completed_outputs(tmp_path, monkeypatch):
 
     assert r.exit_code == 1
     assert "已取消:已完成 1 个输出" in r.output
+
+
+def test_preview_identifies_duplicate_and_occupied_outputs_without_reading(tmp_path, monkeypatch):
+    from file_toolbox.core import markdown_convert
+
+    monkeypatch.chdir(tmp_path)
+    out = tmp_path / "归档"
+    out.mkdir()
+    saved = out / "日报.docx"
+    saved.write_bytes(b"existing")
+    first, second = tmp_path / "东区", tmp_path / "西区"
+    first.mkdir()
+    second.mkdir()
+    one, two = _md(first, "日报.md"), _md(second, "日报.markdown")
+    numbered = _md(tmp_path, "日报_1.md")
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("路径预览不能读取正文或启动转换")
+
+    monkeypatch.setattr(markdown_convert.MarkdownConvertService, "_read_source", unexpected)
+    monkeypatch.setattr(markdown_convert, "_locate_pandoc", unexpected)
+    paths = [one.relative_to(tmp_path), two, one, numbered]
+    args = ["markdown-convert", *map(str, paths), "--output-dir", str(out)]
+    result = runner.invoke(app, args)
+
+    assert result.exit_code == 0, result.output
+    assert f"{paths[0]} -> {out / '日报_1.docx'}" in result.output
+    assert f"{two} -> {out / '日报_2.docx'}" in result.output
+    assert f"{numbered} -> {out / '日报_1_1.docx'}" in result.output
+    assert f"重复输入: {one}" in result.output and f"首次: {paths[0]}" in result.output
+    assert "预计" in result.output and "共 3 个文件" in result.output
+    assert list(out.iterdir()) == [saved] and saved.read_bytes() == b"existing"
+    assert not (tmp_path / ".file_toolbox").exists()
+
+
+def test_skips_and_failures_do_not_consume_estimated_markdown_numbers(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    out = tmp_path / "归档"
+    out.mkdir()
+    saved = out / "日报.xlsx"
+    saved.write_bytes(b"existing")
+    inputs = []
+    for area in ("无表", "东区", "坏件", "西区"):
+        folder = tmp_path / area
+        folder.mkdir()
+        inputs.append(_md(folder, "日报.md", "正文" if area == "无表" else MD_TABLE))
+    inputs[2].write_bytes(b"\xff\x81")
+    args = ["markdown-convert", *map(str, inputs), "--to", "xlsx", "--output-dir", str(out)]
+    preview = runner.invoke(app, args)
+    assert preview.exit_code == 0
+    assert f"{inputs[3]} -> {out / '日报_4.xlsx'}" in preview.output
+
+    result = runner.invoke(app, [*args, "--yes"])
+    assert result.exit_code == 1
+    assert f"{inputs[1]} -> {out / '日报_1.xlsx'}" in result.output
+    assert f"{inputs[3]} -> {out / '日报_2.xlsx'}" in result.output
+    lines = result.output.splitlines()
+    assert any(str(inputs[0]) in line and "跳过" in line for line in lines)
+    assert any(str(inputs[2]) in line and "失败" in line for line in lines)
+    assert saved.read_bytes() == b"existing"
+    assert sorted(p.name for p in out.iterdir()) == ["日报.xlsx", "日报_1.xlsx", "日报_2.xlsx"]
+
+
+def test_output_directory_cannot_be_an_existing_file_or_its_child(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    source = _md(tmp_path, "日报.md")
+    saved = tmp_path / "日报.xlsx"
+    saved.write_bytes(b"archived")
+
+    for folder in (saved, saved / "交接"):
+        args = ["markdown-convert", str(source), "--to", "xlsx", "--output-dir", str(folder)]
+        for flags in ([], ["--yes"]):
+            result = runner.invoke(app, [*args, *flags])
+            assert result.exit_code == 1
+            assert "输出目录" in result.output and str(saved) in result.output
+            assert " -> " not in result.output
+    assert saved.read_bytes() == b"archived"
+    assert not (tmp_path / ".file_toolbox").exists()
+
+    new = tmp_path / "待交接" / "一月"
+    args = ["markdown-convert", str(source), "--to", "xlsx", "--output-dir", str(new)]
+    preview = runner.invoke(app, args)
+    assert preview.exit_code == 0 and str(new / "日报.xlsx") in preview.output
+    assert not new.parent.exists()
+    assert runner.invoke(app, [*args, "--yes"]).exit_code == 0
+    assert (new / "日报.xlsx").is_file()

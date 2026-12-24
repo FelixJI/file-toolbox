@@ -207,7 +207,7 @@ def test_convert_passes_contract_args(tab, tmp_path):
     b = _mk(tmp_path, "b.md")
     tab._add_paths([b])
     wait_page(tab)
-    out = tmp_path / "out"
+    out = tmp_path / "归档\u3000"
     tab.ui.edit_outdir.setText(str(out))
     tab._convert()
     _wait_worker_done(tab, QApplication.instance())
@@ -605,3 +605,126 @@ def test_running_markdown_worker_blocks_update_start(app, monkeypatch, tmp_path)
     finally:
         thread.quit()
         assert thread.wait(5000)
+
+
+def _partial_batch(tab, app, tmp_path):
+    early, late = tmp_path / "北区", tmp_path / "南区"
+    early.mkdir()
+    late.mkdir()
+    done, failed = _mk(early, "日报.md"), _mk(late, "日报.md")
+    skipped, cancelled = _mk(tmp_path, "正文.md"), _mk(tmp_path, "账单.md")
+    tab._add_paths([done, skipped, failed, cancelled])
+    wait_page(tab)
+    items = [
+        ConversionItem(done, tmp_path / "日报_1.docx"),
+        ConversionItem(skipped, error="跳过", skipped=True),
+        ConversionItem(failed, error="无法读取"),
+        ConversionItem(cancelled, error="跳过", skipped=True, cancelled=True),
+    ]
+    tab._svc = _FakeService(result=ConversionResult(items, cancelled=True))
+    tab.ui.btn_convert.click()
+    _wait_worker_done(tab, app)
+    return items
+
+
+def test_retry_confirmed_subset_retains_outputs_and_last_unfinished_after_history_error(
+    tab, app, tmp_path, monkeypatch
+):
+    from file_toolbox.common.operation_errors import OperationResultError
+
+    done, skipped, failed, pending = _partial_batch(tab, app, tmp_path)
+    ui = tab.ui
+    assert "北区" in cell(ui.table, 0, 0) and "南区" in cell(ui.table, 2, 0)
+    assert cell(ui.table, 1, 1) == "已跳过" and cell(ui.table, 3, 1) == "未完成"
+    assert ui.btn_retry.isEnabled() and "2" in ui.btn_retry.text()
+    ui.chk_pending.click()
+    assert ui.table.model().rowCount() == 2
+    assert [ui.table.model().source_path(i) for i in (0, 1)] == [failed.source, pending.source]
+    assert "南区" in cell(ui.table, 0, 0)
+    prompts = []
+
+    def answer(parent, title, body, buttons, default):
+        prompts.append((body, default))
+        return (
+            QMessageBox.StandardButton.Cancel
+            if len(prompts) == 1
+            else QMessageBox.StandardButton.Yes
+        )
+
+    monkeypatch.setattr(QMessageBox, "question", answer)
+    ui.btn_retry.click()
+    assert len(tab._svc.calls) == 1 and ui.btn_retry.isEnabled()
+    assert ui.chk_pending.isChecked() and ui.table.model().rowCount() == 2
+    assert "2" in prompts[0][0] and prompts[0][1] == QMessageBox.StandardButton.Cancel
+    recovered = ConversionItem(failed.source, tmp_path / "日报_2.docx")
+    warning = OperationResultError(ConversionResult([recovered, pending], True), "历史保存失败")
+    tab._svc = _FakeService(error=warning)
+    ui.btn_retry.click()
+    assert not ui.btn_retry.isEnabled()
+    ui.btn_retry.click()
+    _wait_worker_done(tab, app)
+    assert [c["files"] for c in tab._svc.calls] == [[failed.source, pending.source]]
+    assert ui.table.model().rowCount() == 4 and "1" in ui.btn_retry.text()
+    assert cell(ui.table, 0, 2) == str(done.output)
+    assert cell(ui.table, 2, 2) == str(recovered.output)
+    assert cell(ui.table, 1, 1) == "已跳过"
+    # 连续补做仍失败，成功过的两份及规则跳过项不回流。
+    remaining = ConversionItem(pending.source, error="内容过长")
+    tab._svc = _FakeService(ConversionResult([remaining]))
+    ui.btn_retry.click()
+    _wait_worker_done(tab, app)
+    assert tab._svc.calls[0]["files"] == [pending.source]
+    final = ConversionItem(pending.source, tmp_path / "账单.docx")
+    tab._svc = _FakeService(ConversionResult([final]))
+    ui.btn_retry.click()
+    _wait_worker_done(tab, app)
+    assert tab._svc.calls[0]["files"] == [pending.source]
+    assert not ui.btn_retry.isEnabled() and ui.btn_convert.isEnabled()
+    assert not ui.chk_pending.isEnabled() and not ui.chk_pending.isChecked()
+    assert [cell(ui.table, n, 1) for n in range(4)] == ["成功", "已跳过", "成功", "成功"]
+    ui.btn_convert.click()
+    _wait_worker_done(tab, app)
+    assert tab._svc.calls[-1]["files"] == [
+        done.source,
+        skipped.source,
+        failed.source,
+        pending.source,
+    ]
+
+
+@pytest.mark.parametrize("change", ["clear", "output", "mode", "target", "files"])
+def test_retry_rechecks_batch_after_confirmation(tab, app, tmp_path, monkeypatch, change):
+    ui = tab.ui
+    ui.cmb_target.setCurrentIndex(1)
+    _partial_batch(tab, app, tmp_path)
+
+    def confirm(*args):
+        if change == "clear":
+            tab._clear()
+        elif change == "output":
+            ui.edit_outdir.setText(str(tmp_path / "交接"))
+            ui.edit_outdir.clear()
+        elif change == "mode":
+            ui.cmb_excel_mode.setCurrentIndex(1)
+        elif change == "target":
+            ui.cmb_target.setCurrentIndex(0)
+        else:
+            tab._add_paths([_mk(tmp_path, "补件.md")])
+            wait_page(tab)
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    ui.btn_retry.click()
+    wait_page(tab)
+    assert len(tab._svc.calls) == 1 and not ui.btn_retry.isEnabled()
+
+
+def test_retry_does_not_guess_missing_results_after_worker_failure(tab, app, tmp_path, monkeypatch):
+    _partial_batch(tab, app, tmp_path)
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    tab._svc = _FakeService(error=OSError("无逐项结果"))
+    tab.ui.btn_retry.click()
+    _wait_worker_done(tab, app)
+    assert not tab.ui.btn_retry.isEnabled()
+    assert tab.ui.table.model().rowCount() == 4
+    assert cell(tab.ui.table, 0, 1) == "成功"
