@@ -150,9 +150,10 @@ class TestCrossProcess:
         proc = ctx.Process(
             target=_child_lock_probe, args=(target, child_saw_timeout, parent_released)
         )
-        proc.start()
         try:
             with _held_lock(target):
+                # 先满足父进程持锁的前提，不依赖 spawn 比父进程取锁更慢。
+                proc.start()
                 assert child_saw_timeout.wait(10), "子进程应在父进程持锁期间超时"
             parent_released.set()
             proc.join(timeout=15)
