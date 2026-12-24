@@ -558,6 +558,43 @@ def test_extensionless_merge_keeps_name_and_explains_unavailable_handoff(
     assert window._pdf_sort_tab is None
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_append_duplicates_keeps_edited_output_name(
+    window, monkeypatch, make_text_pdf, tmp_path, cancel
+):
+    (tmp_path / "归档").mkdir()
+    original = make_text_pdf("归档/扫描.pdf", ["original"])
+    source = window._pdf_tab
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *args: ([str(original)], ""))
+    source.ui.btn_select_files.click()
+    wait_page(source)
+    assert cell(source.ui.table_files, 0, 1) == original.name
+    run = FileScanWorker.run
+    release = Event()
+
+    def slow_scan(worker):
+        assert release.wait(5)
+        run(worker)
+
+    monkeypatch.setattr(FileScanWorker, "run", slow_scan)
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(original.parent))
+    QMessageBox.question.return_value = QMessageBox.StandardButton.Yes
+    source.ui.btn_select_folder.click()
+    try:
+        assert source._task.busy
+        source.ui.radio_merge.click()
+        source.ui.edit_merge_filename.setText("本月合订.pdf")
+        if cancel:
+            source.ui.btn_cancel.click()
+    finally:
+        release.set()
+        wait_page(source)
+    assert source.selected_files == [original]
+    assert cell(source.ui.table_files, 0, 1) == "本月合订.pdf"
+    assert cell(source.ui.table_files, 0, 3) == "待转换"
+    assert list(original.parent.iterdir()) == [original]
+
+
 def test_cancel_append_before_any_files_preserves_success(window, monkeypatch, make_text_pdf):
     source = _generate(window, monkeypatch, make_text_pdf("source.pdf", ["No: 1"]))
     extra = make_text_pdf("extra.pdf", ["No: 1"])

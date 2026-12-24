@@ -493,7 +493,16 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
 
     def _output_name_changed(self) -> None:
         # 已生成的输出仍可选中交给排序。需要新预览时用户可点击刷新。
-        if self.selected_files and not self._task.busy and not self.ui.results_model.output_paths:
+        if not self.selected_files or self.ui.results_model.output_paths:
+            return
+        worker = self._task.worker
+        if isinstance(worker, FileScanWorker):
+            # 扫描可能只遇到重复文件，仍需在队列结束时显示最新名称。
+            if worker.cancel_requested:
+                self._reset_preview_rows()
+            else:
+                self._pdf_preview_pending = True
+        elif not self._task.busy:
             self._refresh_preview()
 
     def _pdf_preview_rows(self, paths: list[Path]) -> list[tuple[list[str], None]]:
@@ -530,6 +539,9 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
 
     def _import_cancelled(self) -> None:
         super()._import_cancelled()
+        if self._pdf_preview_pending and not self.ui.results_model.output_paths:
+            # 只更新已加入的行，取消后不重新扫描元数据。
+            self._reset_preview_rows()
         self._pdf_preview_pending = False
 
     def _reset_preview_rows(self) -> None:

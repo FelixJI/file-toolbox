@@ -96,7 +96,14 @@ def expand_files(files: list[Path], directory: Path | None, recursive: bool) -> 
     result: list[Path] = list(files)
     if directory:
         if recursive:
-            result.extend(p for p in directory.rglob("*") if p.is_file())
+            # 保留 rglob 的原顺序，避免改变顺序编号或合并次序。只过滤自动加入的子目录。
+            depth = len(directory.parts)
+            result.extend(
+                path
+                for path in directory.rglob("*")
+                if not any(is_pdf_staging_dir(part) for part in path.parts[depth:-1])
+                and path.is_file()
+            )
         else:
             result.extend(p for p in directory.iterdir() if p.is_file())
     return list(unique_paths(result))
