@@ -821,3 +821,37 @@ def test_column_range_and_text_are_not_defined_names_or_structured_references(tm
     with closing(load_workbook(result.output)) as merged:
         assert merged.active["A1"].value == "=SUM('数据-明细'!B:B)+SUM(B:B)"
         assert merged.active["A2"].value == '="Sales[Amount]"'
+
+
+@pytest.mark.parametrize("formula", ["=INDIRECT (B1)", '=IFERROR(INDIRECT  ("明细!B2"),0)'])
+def test_space_before_parentheses_cannot_hide_a_dynamic_reference(make_xlsx, formula):
+    src = make_xlsx("分部.xlsx", {"汇总": [[formula, "明细!B2"]], "明细": _detail(120)})
+    plans, failed = ExcelMergeService().plan_sheets([src], FORMULAS)
+    assert not plans and len(failed) == 1
+    assert "汇总!A1" in failed[0].error and "INDIRECT" in failed[0].error
+
+
+def test_table_display_name_is_not_its_internal_key(tmp_path):
+    src = tmp_path / "分部.xlsx"
+    with closing(Workbook()) as source:
+        source.active["A1"] = "=IFERROR(SUM(Sales),0)"
+        data = source.create_sheet("明细")
+        data.append(["Area", "Amount"])
+        data.append(["East", 120])
+        data.add_table(Table(name="Internal", displayName="Sales", ref="A1:B2"))
+        source.save(src)
+    plans, failed = ExcelMergeService().plan_sheets([src], FORMULAS)
+    assert not plans and len(failed) == 1 and "表格" in failed[0].error
+
+
+def test_unused_name_cannot_shadow_a_builtin_sum_call_in_an_imported_workbook(tmp_path):
+    src = tmp_path / "分部.xlsx"
+    with closing(Workbook()) as source:
+        source.active["A1"] = "=SUM(明细!B2:B3)"
+        source.create_sheet("明细")["B2"] = 120
+        source.defined_names.add(DefinedName("SUM", attr_text="'明细'!$B$2"))
+        source.save(src)
+    result = ExcelMergeService().merge([src], tmp_path / "汇总.xlsx", FORMULAS)
+    assert result.success
+    with closing(load_workbook(result.output)) as merged:
+        assert merged.active["A1"].value == "=SUM('分部-明细'!B2:B3)"

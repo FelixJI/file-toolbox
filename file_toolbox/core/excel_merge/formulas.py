@@ -13,6 +13,7 @@ import re
 from collections.abc import Collection, Mapping, Sequence
 
 from openpyxl.formula.tokenizer import Token, Tokenizer, TokenizerError
+from openpyxl.utils import FORMULAE
 from openpyxl.worksheet.formula import ArrayFormula
 
 from file_toolbox.core.excel_merge.types import FormulaRedirectError
@@ -234,6 +235,12 @@ class FormulaRedirector:
         ):
             return
         ref = token.value.removesuffix("(")
+        function = ref.rsplit(":", 1)[-1].lstrip("@").upper().removeprefix("_XLFN.")
+        if token.type == Token.FUNC and function in FORMULAE:
+            return  # 内置函数调用并不引用同名定义。
+        if token.type == Token.OPERAND and function == "INDIRECT":
+            # 函数名与括号之间的空白会被解析成分离的操作数，不能跳过安全检查。
+            raise _fail(cell, formula, self._indirect("请去除函数名与括号之间的空格后再预览"))
         if "!" in ref:
             return  # 带工作表名的引用交由 _redirect_reference 校验。
         if "[" in ref or "]" in ref:
