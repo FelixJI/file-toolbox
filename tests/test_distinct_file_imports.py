@@ -1279,3 +1279,203 @@ def test_replace_redirected_entry_never_writes_either_directory(
     assert steps == [(1, 1)]
     copied = [p.read_bytes() for p in svc._backup_dir.iterdir()]
     assert copied == ([b"old A"] if when == "backup" else [])
+
+
+@pytest.mark.parametrize("when", ["select", "retry", "prepare"])
+@pytest.mark.parametrize("known", [False, True])
+def test_replace_cancelled_while_resolving_never_queries_version(
+    tmp_path, monkeypatch, when, known
+):
+    from unittest.mock import Mock
+
+    from file_toolbox.common import file_utils
+    from file_toolbox.core.batch_replace import service
+
+    monkeypatch.chdir(tmp_path)
+    path = Path("甲.txt")
+    path.write_bytes(b"old")
+    svc = ContentReplaceService(Mock())
+    rules = [{"type": "simple_replace", "params": {"find": "old", "replace": "new"}}]
+    resolve, stat = file_utils.resolved_input, Path.stat
+    calls = 0
+    cancelled = False
+    after = []
+
+    def resolving(item):
+        nonlocal calls, cancelled
+        calls += 1
+        if calls < {"select": 1, "retry": 2, "prepare": 3}[when]:
+            raise FileNotFoundError
+        result = resolve(item)
+        cancelled = True
+        return result
+
+    def observe(item, *args, **kwargs):
+        if cancelled and item.name == path.name:
+            after.append(item)
+        return stat(item, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file_utils, "resolved_input", resolving)
+        patch.setattr(service, "resolved_input", resolving)
+        patch.setattr(Path, "stat", observe)
+        result = svc.execute_replace(
+            [path],
+            rules,
+            cancel_check=lambda: cancelled,
+            preview_stats={path: None} if known else None,
+        )
+    assert cancelled and result == (0, 0, [])
+    assert not after and not list(svc._backup_dir.iterdir())
+    assert path.read_bytes() == b"old"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 联接、上层引用及扩展前缀")
+@pytest.mark.parametrize("spelling", ["case", "extended", "parent"])
+@pytest.mark.parametrize("stable", ["none", "first", "other", "other_first"])
+def test_replace_preview_and_execution_follow_first_entry_after_redirection(
+    tmp_path, monkeypatch, spelling, stable
+):
+    from unittest.mock import Mock
+
+    from test_document_batch_scan import _directory_link
+
+    from file_toolbox.common import file_utils
+
+    monkeypatch.chdir(tmp_path)
+    first = Path("一月/甲.txt")
+    other = Path("二月/甲.txt")
+    first.parent.mkdir()
+    other.parent.mkdir()
+    first.write_bytes(b"old A")
+    other.write_bytes(b"old B old")
+    entry, bridge = Path("入口"), Path("另一入口")
+    _directory_link(entry, first.parent.absolute())
+    _directory_link(bridge, other.parent.absolute())
+    selected = entry / first.name
+    again = {
+        "case": selected.with_suffix(".TXT"),
+        "extended": Path("\\\\?\\" + str(selected.absolute())),
+        "parent": first.parent / ".." / selected,
+    }[spelling]
+    files = [selected, again]
+    expected = [selected]
+    if stable == "first":
+        files.insert(0, first)
+        expected = [first]
+    elif stable == "other":
+        files.append(other)
+        expected.append(other)
+    elif stable == "other_first":
+        files.insert(0, other)
+        expected.insert(0, other)
+
+    resolve = file_utils.resolved_input
+
+    def redirect(path):
+        key = resolve(path)
+        if str(path) == str(selected):
+            entry.rename("原入口")
+            bridge.rename(entry)
+        return key
+
+    monkeypatch.setattr(file_utils, "resolved_input", redirect)
+    rules = [{"type": "simple_replace", "params": {"find": "old", "replace": "old-new"}}]
+    history = Mock()
+    svc = ContentReplaceService(history)
+    count = {"none": 0, "first": 1, "other": 2, "other_first": 2}[stable]
+    preview = svc.preview_replace(files, rules)
+    assert list(map(str, preview)) == list(map(str, expected))
+    assert sum(row["match_count"] for row in preview.values()) == count
+    assert [p for p, row in preview.items() if row["failed"]] == (
+        [] if stable == "first" else [selected]
+    )
+    assert not list(svc._backup_dir.iterdir())
+    assert first.read_bytes() == b"old A" and other.read_bytes() == b"old B old"
+    entry.rename(bridge)
+    Path("原入口").rename(entry)
+    steps = []
+    result = svc.execute_replace(files, rules, progress_callback=lambda *n: steps.append(n))
+    assert result[:2] == (int(count > 0), count)
+    assert len(result[2]) == int(stable != "first")
+    assert first.read_bytes() == (b"old-new A" if count == 1 else b"old A")
+    assert other.read_bytes() == (b"old-new B old-new" if count == 2 else b"old B old")
+    assert history.add_record.call_args.args[1]["files"] == list(map(str, expected))
+    assert steps == [(n + 1, len(expected)) for n in range(len(expected))]
+    backups = [p.read_bytes() for p in svc._backup_dir.iterdir()]
+    assert backups == {0: [], 1: [b"old A"], 2: [b"old B old"]}[count]
+
+
+@pytest.mark.parametrize("when", ["lookup", "resolved", "confirmed"])
+@pytest.mark.parametrize("stable", ["same", "other", "independent"])
+def test_confirmed_replace_does_not_give_a_failed_row_the_new_target(
+    tmp_path, monkeypatch, when, stable
+):
+    from unittest.mock import Mock
+
+    from test_document_batch_scan import _directory_link
+
+    from file_toolbox.common import file_utils
+    from file_toolbox.common.path_map import PathMap
+
+    monkeypatch.chdir(tmp_path)
+    first = Path("一月/甲.txt")
+    other = Path("二月/甲.txt")
+    independent = Path("丙.txt")
+    first.parent.mkdir()
+    other.parent.mkdir()
+    first.write_bytes(b"old A")
+    other.write_bytes(b"old B old")
+    independent.write_bytes(b"old C")
+    entry, bridge = Path("入口"), Path("下一期")
+    _directory_link(entry, first.parent.absolute())
+    _directory_link(bridge, other.parent.absolute())
+    selected = entry / first.name
+    files = [selected]
+    if stable == "same":
+        files.extend([selected.with_suffix(".TXT"), first])
+    files.append(other if stable == "other" else independent)
+    resolve = file_utils.resolved_input
+
+    def switch():
+        entry.rename("原入口")
+        bridge.rename(entry)
+
+    def redirect(path):
+        if str(path) != str(selected) or not bridge.exists():
+            return resolve(path)
+        if when == "lookup":
+            switch()
+        key = resolve(path)
+        if when == "resolved":
+            switch()
+        return key
+
+    history = Mock()
+    svc = ContentReplaceService(history)
+    rules = [{"type": "simple_replace", "params": {"find": "old", "replace": "old-new"}}]
+    with monkeypatch.context() as patch:
+        patch.setattr(file_utils, "resolved_input", redirect)
+        preview = svc.preview_replace(files, rules)
+    if when == "confirmed":
+        switch()
+
+    assert list(map(str, preview)) == [str(selected), str(files[-1])]
+    assert preview[selected]["failed"] == (when != "confirmed")
+    assert preview[selected]["match_count"] == int(when == "confirmed")
+    assert not list(svc._backup_dir.iterdir())
+    versions = PathMap((path, row.get("source_stat")) for path, row in preview.items())
+    steps = []
+    result = svc.execute_replace(
+        list(preview), rules, preview_stats=versions, progress_callback=lambda *n: steps.append(n)
+    )
+    assert result[:2] == (1, 2 if stable == "other" else 1)
+    assert len(result[2]) == 1 and "变化" in result[2][0] and str(selected) in result[2][0]
+    assert steps == [(1, 2), (2, 2)]
+    assert history.add_record.call_args.args[1]["files"] == list(map(str, preview))
+    assert first.read_bytes() == b"old A"
+    assert other.read_bytes() == (b"old-new B old-new" if stable == "other" else b"old B old")
+    assert independent.read_bytes() == (b"old C" if stable == "other" else b"old-new C")
+    assert [p.read_bytes() for p in svc._backup_dir.iterdir()] == [
+        b"old B old" if stable == "other" else b"old C"
+    ]

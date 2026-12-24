@@ -213,7 +213,10 @@ class ResolvedSpellings:
     def key(self, resolved: str, *, register: bool = True) -> str:
         if sys.platform not in {"darwin", "win32"}:
             return resolved
-        name = _fold_name(resolved)
+        # 原始入口也可按同一规则查重。规范化只缩小范围，拼写不同时仍须核实目录项。
+        name = _fold_name(
+            os.path.normpath(path_spelling(resolved)) if sys.platform == "win32" else resolved
+        )
         group = self._groups.get(name, [])
         for known in group:
             if known == resolved:
@@ -283,6 +286,7 @@ class InputPaths:
     def __init__(self, cancel_check: Callable[[], bool] | None = None) -> None:
         self._cancel_check = cancel_check
         self._aliases = ResolvedSpellings(cancel_check)
+        self._references = ResolvedSpellings(cancel_check)
         self._accepted: dict[str, Path] = {}
         self._resolved: dict[str, Path] = {}
         self._candidates: dict[str, list[tuple[Path, bool]]] = {}
@@ -311,13 +315,15 @@ class InputPaths:
 
     def remember_duplicate(self, path: Path, key: str) -> bool:
         """扫描器跳过已知文件的元数据前，仍须记住本次可读的别名。"""
-        if str(path.absolute()) in self._accepted:
+        spelling = str(path.absolute())
+        if known := self._accepted.get(self._references.key(spelling, register=False)):
+            self._accepted[spelling] = known
             return True
         first = self.first(key)
         if first is None:
             return False
         self._resolved[key] = first
-        self._accepted[str(path.absolute())] = first
+        self._accepted[self._references.key(spelling)] = first
         return True
 
     def remember(
@@ -326,11 +332,14 @@ class InputPaths:
         """登记实际接受的路径，返回它之前的首次输入。允许同批中路径重新可读。"""
         spelling = str(path.absolute())
         absolute = path_spelling(spelling)
-        # 只按原拼写认领已经确认过的入口。改指后的新目标仍可作为独立选择。
-        duplicate = self._accepted.get(spelling)
+        # 先认领已选入口的复选，再按解析结果查找其他入口。改指后的新目标仍可单独选择。
+        reference = self._references.key(spelling) if key is not None else spelling
+        duplicate = self._accepted.get(reference)
         if duplicate is None and prefix is not None:
-            duplicate = prefix._accepted.get(spelling)
+            duplicate = prefix._accepted.get(prefix._references.key(spelling, register=False))
         if duplicate is not None:
+            # 取消后只按已有原拼写交付，不能再读盘判断曾经可访问的别名。
+            self._accepted[spelling] = duplicate
             return duplicate
         if key is None:
             try:
@@ -421,9 +430,9 @@ def unique_inputs(
     *,
     on_duplicate: Callable[[Path, Path], None] | None = None,
     follow_file_links: bool = True,
-    on_resolved: Callable[[Path, str], None] | None = None,
+    on_resolved: Callable[[Path, str], str] | None = None,
 ) -> Iterator[tuple[Path, str | None]]:
-    """同时返回首次选择时的解析结果。需在等待缺件前记录版本的调用方可提供 on_resolved。"""
+    """返回首次选择的来源。写入方可核对解析结果并保留改指前的归属。"""
 
     def resolve(item: Path) -> str | None:
         try:
@@ -431,7 +440,7 @@ def unique_inputs(
         except OSError:
             return None
         if resolved is not None and on_resolved is not None:
-            on_resolved(item, resolved)
+            return on_resolved(item, resolved)
         return resolved
 
     seen = InputPaths(cancel_check)

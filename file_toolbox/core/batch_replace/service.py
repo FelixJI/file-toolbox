@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
 from os import stat_result
+from os.path import samestat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, ClassVar
@@ -47,6 +48,10 @@ class _PreviewVersions:
 
     def __init__(self, versions: Mapping[Path, stat_result | None] | None) -> None:
         self._guarded = bool(versions)
+        # 临时核对只属于该入口。复选改指时不能用新件版本覆盖原来的稳定输入。
+        self._selected = PathMap[stat_result]()
+        self._failed: dict[str, str] = {}
+        self._peers: dict[tuple[int, int], list[Path]] | None = None
         # 只有明确列在预览中的失败行能无版本重试。合并别名仍保留所有成功版本。
         self._groups = PathMap[list[stat_result]](
             (path, [info] if info is not None else []) for path, info in (versions or {}).items()
@@ -57,18 +62,86 @@ class _PreviewVersions:
             self._groups.setdefault(first, []).extend(self._groups.pop(path))
 
     def bind(self, path: Path, resolved: str) -> None:
-        """无预览的直接调用和补回的缺件以首次解析到的原件为准。"""
         if self._guarded and path not in self._groups:
             return  # 未经确认的输入仍由 expected 拒绝。
-        if not self._groups.get(path):
-            self._groups[path] = [Path(resolved).stat()]
+        if not self._groups.get(path) and path not in self._selected:
+            self._selected[path] = Path(resolved).stat()
+
+    def select(
+        self, files: list[Path], cancel_check: Callable[[], bool] | None
+    ) -> list[tuple[Path, str | None]]:
+        # 先按接收顺序记录直接提交的原件，避免前面的路径核对推迟后续材料的版本确认。
+        for source in files:
+            if self._guarded:
+                if source not in self._groups:
+                    continue
+                if versions := self._groups[source]:
+                    self._selected[source] = versions[0]
+                    continue
+            if cancel_check and cancel_check():
+                return []
+            with contextlib.suppress(OSError):
+                self.bind(source, str(source))
+
+        # 首次缺件可以在扫描期间补回，此时仍应在交接前记录版本。
+        def bind_source(path: Path, key: str) -> str:
+            if cancel_check and cancel_check():
+                return key
+            try:
+                info = self._selected.get(path)
+                if info is not None and key != str(path.absolute()):
+                    if not samestat(info, Path(key).stat()):
+                        self._failed[str(path)] = "选定后文件已变化，请重新预览"
+                        return self._original_key(path, info, cancel_check)
+                else:
+                    self.bind(path, key)
+            except OSError as exc:
+                self._failed[str(path)] = f"无法核对源文件: {exc}"
+            return key
+
+        return list(
+            unique_inputs(files, cancel_check, on_duplicate=self.merge, on_resolved=bind_source)
+        )
+
+    def _original_key(
+        self, path: Path, info: stat_result, cancel_check: Callable[[], bool] | None
+    ) -> str:
+        """改指的入口不能占用新目标。仅在本批另有可核实的原件时，才与其共用归属。"""
+        fallback = str(path.absolute())
+        if info.st_nlink != 1 or not info.st_ino:
+            return fallback
+        # 只在改指后按同批信息缩小查找范围，不让一批断线入口反复遍历全部文件。
+        if self._peers is None:
+            self._peers = {}
+            for item, saved in self._selected.items():
+                self._peers.setdefault((saved.st_dev, saved.st_ino), []).append(item)
+        for other in self._peers.get((info.st_dev, info.st_ino), ()):
+            if str(other) == str(path):
+                continue
+            if cancel_check and cancel_check():
+                break
+            try:
+                key = resolved_input(other)
+                if cancel_check and cancel_check():
+                    break
+                if samestat(info, Path(key).stat()):
+                    return key
+            except OSError:
+                continue  # 不能把离线或同时改指的入口当成稳定原件。
+        return fallback
+
+    def selected(self, path: Path) -> stat_result | None:
+        """即使预览失败，已确认过的原件版本也须交给执行阶段。"""
+        return self._selected.get(path)
 
     def expected(self, path: Path) -> stat_result | None:
         versions = self._groups.get(path)
         if self._guarded and versions is None:
             raise OSError("文件不在已确认的预览中，请重新预览")
+        if error := self._failed.get(str(path)):
+            raise OSError(error)
         if not versions:
-            return None
+            return self._selected.get(path)
         first = versions[0]
         for other in versions[1:]:
             verify_file_version(first, other)
@@ -156,12 +229,13 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
             office = False
             try:
                 # 读正文之前先确定整批来源，避免预览前一项时补回的入口重复计数。
-                inputs = list(unique_inputs(files, cancel_check))
+                observed = _PreviewVersions(None)
+                inputs = observed.select(files, cancel_check)
                 for path, key in inputs:
                     if cancel_check and cancel_check():
                         break
                     issue = "选定时文件不存在或无法访问，请核对后重新预览" if key is None else ""
-                    result[path] = self._preview_file(path, operations, error or issue)
+                    result[path] = self._preview_file(path, operations, error or issue, observed)
                     office |= result[path]["estimated"]
             finally:
                 if office:
@@ -170,7 +244,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
             return result
 
     def _preview_file(
-        self, path: Path, operations: list[dict[str, Any]], error: str
+        self, path: Path, operations: list[dict[str, Any]], error: str, observed: _PreviewVersions
     ) -> ReplacePreview:
         row = ReplacePreview(
             match_count=0,
@@ -181,6 +255,8 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
             estimated=path.suffix.lower() in OFFICE_FORMATS,
             unchanged=False,
         )
+        if selected := observed.selected(path):
+            row["source_stat"] = selected
         try:
             if error:
                 row["status"] = f"❌ {error}"
@@ -188,6 +264,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
             error = self._source_error(path)
             try:
                 info = path.stat()
+                verify_file_version(observed.expected(path), info, "选定后文件已变化，请重新预览")
                 row["file_size"] = format_file_size(info.st_size)
             except OSError:
                 if not error:
@@ -280,18 +357,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         def is_cancelled() -> bool:
             return bool(cancel_check and cancel_check())
 
-        # 缺件可能推迟整批交付。解析成功时就记录原件，避免后到的文件继承写入。
-        failed: dict[str, str] = {}
-
-        def bind_source(path: Path, key: str) -> None:
-            try:
-                observed.bind(path, key)
-            except OSError as exc:
-                failed[str(path)] = f"无法核对源文件: {exc}"
-
-        inputs = list(
-            unique_inputs(files, cancel_check, on_duplicate=observed.merge, on_resolved=bind_source)
-        )
+        inputs = observed.select(files, cancel_check)
         if not inputs:
             return 0, 0, []  # 首项之前已取消，不生成空历史。
         files = []
@@ -311,7 +377,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         for file_path, _ in inputs:
             if is_cancelled():
                 return 0, 0, errors
-            if error := self._source_error(file_path) or failed.get(str(file_path)):
+            if error := self._source_error(file_path):
                 errors.append(f"{file_path}: {error}")
                 unavailable.add(str(file_path))
 
@@ -327,6 +393,8 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
             if key is None:
                 try:
                     key = resolved_input(file_path)
+                    if is_cancelled():
+                        return 0, 0, errors
                     observed.bind(file_path, key)
                 except OSError as exc:
                     files.append(file_path)
