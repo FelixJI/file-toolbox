@@ -13,6 +13,7 @@ from file_toolbox.core.plan_schedule import (
     InvalidRow,
     PlanScheduleService,
     ScheduleOptions,
+    SchedulePreview,
 )
 
 
@@ -31,6 +32,10 @@ def plan_schedule(
         "--cell",
         help="日期格内容:index=项点内第几天(默认),name=项点名称(如 第x列/批次)",
     ),
+    sheet: str | None = typer.Option(None, "--sheet", help="工作表名，默认读取首个工作表"),
+    name_col: str | None = typer.Option(None, "--name-col", help="项点名称列字母，如 A"),
+    start_col: str | None = typer.Option(None, "--start-col", help="起始日期列字母，如 B"),
+    end_col: str | None = typer.Option(None, "--end-col", help="终止日期列字母，如 C"),
     yes: bool = typer.Option(False, "--yes", help="跳过预览直接生成(默认仅预览)"),
 ) -> None:
     """按项点起止日期生成按月排布表(标记周末、日期格写第几天或项点名称、逐日并行数)。"""
@@ -59,15 +64,27 @@ def plan_schedule(
     if output is None:
         output = input_path.parent / DEFAULT_OUTPUT_NAME
 
-    options = ScheduleOptions(default_year=year, cell_mode=cell)
-    svc = PlanScheduleService(history_store=JsonHistoryStore())
+    options = ScheduleOptions(
+        default_year=year,
+        cell_mode=cell,
+        sheet=sheet,
+        name_col=name_col,
+        start_col=start_col,
+        end_col=end_col,
+    )
+    svc = PlanScheduleService(history_factory=JsonHistoryStore)
     try:
-        items, invalid = svc.parse(input_path, options)
+        preview = svc.preview(input_path, options)
     except ValueError as e:
         typer.secho(f"错误:{e}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1) from e
 
+    _print_source(preview, sheet is None)
+    if preview.error_message:
+        typer.secho(f"错误:{preview.error_message}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
     if not yes:
+        items, invalid = list(preview.items), list(preview.invalid)
         if not items:
             _print_invalid(invalid)
             typer.secho("错误:没有可解析的项点", fg=typer.colors.RED, err=True)
@@ -89,10 +106,10 @@ def plan_schedule(
         typer.echo(f"\n预览模式,加 --yes 生成 -> {output}(已存在时自动加序号,永不覆盖)")
         return
 
-    result = svc.generate(
-        input_path,
+    result = svc.generate_preview(
+        preview,
         output,
-        options,
+        options.cell_mode,
         progress_callback=lambda c, t, m: typer.echo(f"  [{c}/{t}] {m}"),
     )
     _print_invalid(result.invalid)
@@ -104,6 +121,21 @@ def plan_schedule(
     else:
         typer.secho(f"\n失败: {result.error_message}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
+
+
+def _print_source(preview: SchedulePreview, default_sheet: bool) -> None:
+    if len(preview.sheets) > 1:
+        typer.echo(f"可用工作表（--sheet 选择）：{'、'.join(preview.sheets)}")
+    if preview.sheet not in preview.sheets:
+        return
+    origin = "默认首表" if default_sheet else "指定工作表"
+    typer.echo(f"{origin}「{preview.sheet}」")
+    for field in preview.fields:
+        if field.selected is not None:
+            title = dict(field.choices)[field.selected]
+            typer.echo(f"  {field.title} ← {field.selected}{preview.header_row}「{title}」")
+    if preview.has_formulas:
+        typer.echo("表内有公式，仅读取文件中已保存的结果。如已修改，请先重算并保存。")
 
 
 def _print_invalid(invalid: list[InvalidRow]) -> None:

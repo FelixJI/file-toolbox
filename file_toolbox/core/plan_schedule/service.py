@@ -14,9 +14,10 @@ from __future__ import annotations
 import calendar
 import math
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.loggable import LoggableMixin
@@ -26,23 +27,20 @@ from file_toolbox.core.plan_schedule.constants import (
     DATE_FORMATS_FULL,
     DATE_FORMATS_NO_YEAR,
     DAY_COLUMN_WIDTH,
-    END_HEADERS,
     ITEM_FILLS,
-    MAX_HEADER_SCAN_ROWS,
     NAME_COLUMN_WIDTH,
-    NAME_HEADERS,
     NAME_MODE_DAY_WIDTH_MAX,
     SHEET_NAME,
-    START_HEADERS,
-    SUPPORTED_SUFFIXES,
     WEEKEND_FILL,
     WEEKEND_HEADER_FONT,
 )
+from file_toolbox.core.plan_schedule.source import CellIssue, read_source
 from file_toolbox.core.plan_schedule.types import (
     InvalidRow,
     MonthPlan,
     PlanItem,
     ScheduleOptions,
+    SchedulePreview,
     ScheduleResult,
 )
 
@@ -55,62 +53,64 @@ ProgressCallback = Callable[[int, int, str], None]
 class PlanScheduleService(LoggableMixin):
     """计划排布服务:parse 解析清单、plan 排布计算、generate 生成工作簿。"""
 
-    def __init__(self, history_store: JsonHistoryStore | None = None) -> None:
+    def __init__(
+        self,
+        history_store: JsonHistoryStore | None = None,
+        *,
+        history_factory: Callable[[], JsonHistoryStore] | None = None,
+    ) -> None:
         """初始化服务。
 
         Args:
             history_store: 历史存储;传入则 generate 成功写出输出后记录一条
-                plan_schedule 历史。None 表示不记录(默认)。
+                plan_schedule 历史。未配置时不记录。
+            history_factory: 延迟到输出完成再打开历史目录，与现有存储二选一。
         """
+        if history_store is not None and history_factory is not None:
+            raise ValueError("请只指定一种历史存储方式")
         self._history_store = history_store
+        self._history_factory = history_factory
 
     # ==================== 输入解析 ====================
 
     def parse(
         self, input_path: Path, options: ScheduleOptions | None = None
     ) -> tuple[list[PlanItem], list[InvalidRow]]:
-        """读取项点清单:定位表头,逐行解析 项点名称/起始日期/终止日期。
+        """兼容现有调用。行级问题进入 invalid，表格或选择错误抛出 ValueError。"""
+        preview = self.preview(input_path, options)
+        if preview.error_message:
+            raise ValueError(f"工作表「{preview.sheet}」：{preview.error_message}")
+        return list(preview.items), list(preview.invalid)
 
-        Args:
-            input_path: 输入 Excel(.xlsx/.xlsm,取第一个工作表)。
-            options: 选项(default_year 供缺年份的日期串使用);None 用默认。
-
-        Returns:
-            (项点列表, 无效行列表)。行级问题进 invalid,不中断其余行。
-
-        Raises:
-            ValueError: 文件级问题(格式不支持/不存在/无法读取/找不到表头)。
-        """
-        if options is None:
-            options = ScheduleOptions()
-        rows, epoch = self._read_rows(input_path)
-        located = self._locate_header(rows)
-        if located is None:
-            raise ValueError(
-                f"前 {MAX_HEADER_SCAN_ROWS} 行内未找到表头:"
-                f"需同时包含 项点名称({'/'.join(NAME_HEADERS)})、"
-                f"起始日期({'/'.join(START_HEADERS)})、终止日期({'/'.join(END_HEADERS)}) 列"
-            )
-        header_row, name_col, start_col, end_col = located
-
+    def preview(self, input_path: Path, options: ScheduleOptions | None = None) -> SchedulePreview:
+        """只读核对当前表、实际列及排布数据。保留可供用户改选的候选。"""
+        options = options or ScheduleOptions()
+        source = read_source(input_path, options)
+        preview = source.preview
+        if preview.error_message:
+            return preview
         items: list[PlanItem] = []
         invalid: list[InvalidRow] = []
-        for offset, row in enumerate(rows[header_row + 1 :]):
-            row_no = header_row + 2 + offset  # 1-based Excel 行号
-            name_v = self._cell(row, name_col)
-            start_v = self._cell(row, start_col)
-            end_v = self._cell(row, end_col)
+        for row_no, name_v, start_v, end_v in source.selected_rows():
+            problems = [
+                f"{field.selected}{row_no} {value.message}"
+                for field, value in zip(preview.fields, (name_v, start_v, end_v), strict=True)
+                if isinstance(value, CellIssue)
+            ]
+            if problems:
+                invalid.append(InvalidRow(row_no, "；".join(problems)))
+                continue
             if self._is_blank(name_v) and self._is_blank(start_v) and self._is_blank(end_v):
                 continue  # 整行空:跳过(清单常见尾部空行)
             name = name_v if isinstance(name_v, str) else self._text(name_v)
             if not name.strip():
                 invalid.append(InvalidRow(row_no, "缺少项点名称"))
                 continue
-            start = self._parse_date(start_v, options.default_year, epoch)
+            start = self._parse_date(start_v, options.default_year, source.epoch)
             if start is None:
                 invalid.append(InvalidRow(row_no, f"起始日期无法识别:{self._display(start_v)}"))
                 continue
-            end = self._parse_date(end_v, options.default_year, epoch)
+            end = self._parse_date(end_v, options.default_year, source.epoch)
             if end is None:
                 invalid.append(InvalidRow(row_no, f"终止日期无法识别:{self._display(end_v)}"))
                 continue
@@ -120,7 +120,7 @@ class PlanScheduleService(LoggableMixin):
             items.append(PlanItem(name=name, start=start, end=end, row=row_no))
         if invalid:
             self.logger.warning("计划排布输入有 %d 行无效: %s", len(invalid), invalid[:3])
-        return items, invalid
+        return replace(preview, items=tuple(items), invalid=tuple(invalid))
 
     # ==================== 排布计算(纯逻辑) ====================
 
@@ -221,9 +221,24 @@ class PlanScheduleService(LoggableMixin):
         if options is None:
             options = ScheduleOptions()
         try:
-            items, invalid = self.parse(input_path, options)
+            preview = self.preview(input_path, options)
         except ValueError as e:
             return ScheduleResult(error_message=str(e))
+        return self.generate_preview(preview, output, options.cell_mode, progress_callback)
+
+    def generate_preview(
+        self,
+        preview: SchedulePreview,
+        output: Path,
+        cell_mode: str,
+        progress_callback: ProgressCallback | None = None,
+    ) -> ScheduleResult:
+        """以调用方刚刚核实的同一批数据排布，不二次解析或改选来源。"""
+        if preview.error_message:
+            return ScheduleResult(
+                error_message=f"工作表「{preview.sheet}」：{preview.error_message}"
+            )
+        items, invalid = list(preview.items), list(preview.invalid)
         if not items:
             reason = "没有可排布的项点" + ("(全部行无效)" if invalid else "(清单为空)")
             return ScheduleResult(invalid=invalid, error_message=reason)
@@ -235,7 +250,7 @@ class PlanScheduleService(LoggableMixin):
         assert ws is not None  # 新建工作簿必有默认表
         ws.title = SHEET_NAME
         months = self.plan(items)
-        self._render(ws, months, progress_callback, options.cell_mode)
+        self._render(ws, months, progress_callback, cell_mode)
 
         output_path = self._normalize_output(output)
         try:
@@ -256,61 +271,13 @@ class PlanScheduleService(LoggableMixin):
 
     # ==================== 内部实现:读取与解析 ====================
 
-    def _read_rows(self, path: Path) -> tuple[list[tuple[Any, ...]], datetime]:
-        """读取首张工作表的值和该工作簿的日期基准。"""
-        if path.suffix.lower() not in SUPPORTED_SUFFIXES:
-            raise ValueError(
-                f"不支持的格式 {path.suffix or '(无后缀)'},仅支持 {'/'.join(SUPPORTED_SUFFIXES)}"
-            )
-        if not path.is_file():
-            raise ValueError(f"输入文件不存在:{path}")
-        try:
-            from openpyxl import load_workbook
-        except ImportError as e:  # pragma: no cover -- openpyxl 是 base 依赖,测试环境必装
-            raise ImportError("计划排布需要 openpyxl 依赖,请重新安装 file-toolbox") from e
-        try:
-            wb = load_workbook(path, data_only=True, read_only=True)
-        except Exception as e:
-            raise ValueError(f"无法读取:{e}") from e
-        try:
-            if not wb.worksheets:
-                raise ValueError("输入工作簿没有工作表")
-            rows = list(wb.worksheets[0].iter_rows(values_only=True))
-            return rows, wb.epoch
-        finally:
-            wb.close()
-
-    def _locate_header(self, rows: list[tuple[Any, ...]]) -> tuple[int, int, int, int] | None:
-        """在前 MAX_HEADER_SCAN_ROWS 行内定位 (表头行, 名称列, 起始列, 终止列)。"""
-        for idx, row in enumerate(rows[:MAX_HEADER_SCAN_ROWS]):
-            norm = [self._header_text(v) for v in row]
-            name_col = self._find_col(norm, NAME_HEADERS)
-            start_col = self._find_col(norm, START_HEADERS)
-            end_col = self._find_col(norm, END_HEADERS)
-            if name_col is not None and start_col is not None and end_col is not None:
-                return idx, name_col, start_col, end_col
-        return None
-
     @staticmethod
-    def _find_col(norm_row: list[str], aliases: tuple[str, ...]) -> int | None:
-        """返回首个命中别名的列下标;未命中返回 None。"""
-        for idx, text in enumerate(norm_row):
-            if text in aliases:
-                return idx
-        return None
-
-    @staticmethod
-    def _cell(row: tuple[Any, ...], col: int) -> Any:
-        """安全取第 col 列(行元组可能短于表头宽)。"""
-        return row[col] if col < len(row) else None
-
-    @staticmethod
-    def _is_blank(value: Any) -> bool:
+    def _is_blank(value: object) -> bool:
         """单元格是否为空(None 或纯空白字符串)。"""
         return value is None or (isinstance(value, str) and not value.strip())
 
     @staticmethod
-    def _text(value: Any) -> str:
+    def _text(value: object) -> str:
         """单元格转展示文本:整数值浮点去掉 .0,其余 str() 后去空白。"""
         if value is None:
             return ""
@@ -319,16 +286,11 @@ class PlanScheduleService(LoggableMixin):
         return str(value).strip()
 
     @classmethod
-    def _display(cls, value: Any) -> str:
+    def _display(cls, value: object) -> str:
         """无效行错误信息里的单元格展示(空值给出占位)。"""
         return cls._text(value) or "(空)"
 
-    @staticmethod
-    def _header_text(value: Any) -> str:
-        """表头规范化:转字符串并去除所有空白(含全角空格)。"""
-        return "" if value is None else "".join(str(value).split())
-
-    def _parse_date(self, value: Any, default_year: int | None, epoch: datetime) -> date | None:
+    def _parse_date(self, value: object, default_year: int | None, epoch: datetime) -> date | None:
         """解析日期单元格:datetime/date、Excel 序列数或常见格式字符串。
 
         缺年份的字符串按 default_year(未指定取当前年份)补全;
@@ -481,10 +443,14 @@ class PlanScheduleService(LoggableMixin):
 
     def _record_history(self, result: ScheduleResult, month_count: int) -> None:
         """记录 plan_schedule 历史(若注入了 history_store 且生成成功)。"""
-        if self._history_store is None or not result.success:
+        if result.output is None:
             return
-        assert result.output is not None  # success 蕴含 output 已写出
-        self._history_store.add_record(
+        store = self._history_store
+        if self._history_factory is not None:
+            store = self._history_factory()
+        if store is None:
+            return
+        store.add_record(
             "plan_schedule",
             {
                 "output": str(result.output),
