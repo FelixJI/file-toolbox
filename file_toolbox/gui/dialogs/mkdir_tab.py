@@ -79,20 +79,14 @@ class BatchFolderCreatorDialog(QDialog):
         self._combo_conflict = QComboBox(self)
         for label in _CONFLICT_OPTIONS:
             self._combo_conflict.addItem(label)
-        # 复用 label_error 之后的布局:新建一行放冲突策略
+        layout = self.ui.verticalLayout_main
+        index = layout.indexOf(self.ui.btn_fix_special_chars)
+        layout.removeWidget(self.ui.btn_fix_special_chars)
         row = QHBoxLayout()
         row.addWidget(self.ui.btn_fix_special_chars)
         row.addStretch(1)
         row.addWidget(self._combo_conflict)
-        # btn_fix_special_chars 原本是直接加到 verticalLayout_main,
-        # 把它从原布局移除后重新装入新行
-        self.ui.verticalLayout_main.removeWidget(self.ui.btn_fix_special_chars)
-        wrap = QWidget(self)
-        wrap.setLayout(row)
-        row.setContentsMargins(0, 0, 0, 0)
-        self.ui.verticalLayout_main.insertWidget(
-            self.ui.verticalLayout_main.indexOf(self.ui.btn_fix_special_chars) + 1, wrap
-        )
+        layout.insertLayout(index, row)
 
     def _connect_signals(self) -> None:
         self.ui.btn_browse_root.clicked.connect(self._browse_root)
@@ -101,20 +95,18 @@ class BatchFolderCreatorDialog(QDialog):
         self.ui.btn_create_folders.clicked.connect(self._create_folders)
         self.ui.btn_open_root.clicked.connect(self._open_root)
         self.ui.table_paste.cellChanged.connect(self._on_table_changed)
+        self.ui.tree_preview.itemClicked.connect(self._locate_row)
+        self.ui.tree_preview.setColumnWidth(0, 185)
         self.ui.line_edit_root_path.textChanged.connect(self._refresh_ui_state)
 
     # ---------- UI 状态 ----------
 
     def _refresh_ui_state(self) -> None:
         """根据表格/根目录内容刷新各按钮启用状态与预览树。"""
-        has_structures = bool(self._collect_structures())
-        self.ui.btn_create_folders.setEnabled(has_structures)
-        self.ui.btn_fix_special_chars.setEnabled(has_structures)
-
-        root = self._root_path()
-        self.ui.btn_open_root.setEnabled(root.exists() and root.is_dir())
-
-        self._refresh_preview()
+        items = self._refresh_preview()
+        self.ui.btn_create_folders.setEnabled(bool(items) and not any(it.issue for it in items))
+        self.ui.btn_fix_special_chars.setEnabled(bool(items))
+        self.ui.btn_open_root.setEnabled(self._root_path().is_dir())
 
     def _on_table_changed(self, row: int, column: int) -> None:
         """cellChanged:末行有输入时追加一个空行(保证可继续向下输入),再刷新状态。"""
@@ -207,36 +199,65 @@ class BatchFolderCreatorDialog(QDialog):
 
     # ---------- 预览 ----------
 
-    def _refresh_preview(self) -> None:
-        """根据表格内容重建右侧文件夹结构预览树。"""
+    def _refresh_preview(self) -> list[FolderStructureItem]:
+        """按层级合并树节点，保留每个目标的首行、重复提示和问题位置。"""
         tree: QTreeWidget = self.ui.tree_preview
         tree.clear()
-        structures = self._collect_structures()
-        if not structures:
-            return
+        items = self._plan()
         root = self._root_path()
-        items = self._svc.build_folder_paths(root, structures)
-        # 用字典缓存已创建的顶层节点,按 levels 前缀聚合,避免重复显示
         nodes: dict[tuple[str, ...], QTreeWidgetItem] = {}
-        for it in items:
+        repeats: dict[tuple[str, ...], int] = {}
+        for item in items:
             parent: QTreeWidgetItem | None = None
             prefix: tuple[str, ...] = ()
-            for level in it.levels:
-                prefix = prefix + (level,)
-                if prefix in nodes:
-                    parent = nodes[prefix]
-                    continue
-                node = QTreeWidgetItem([level])
-                node.setData(0, Qt.ItemDataRole.UserRole, str(root.joinpath(*prefix)))
-                if it.exists and prefix == it.levels:
-                    node.setForeground(0, Qt.GlobalColor.gray)
-                if parent is None:
-                    tree.addTopLevelItem(node)
-                else:
-                    parent.addChild(node)
-                nodes[prefix] = node
+            for level in item.levels:
+                prefix += (level,)
+                node = nodes.get(prefix)
+                if node is None:
+                    node = QTreeWidgetItem([level])
+                    node.setData(0, Qt.ItemDataRole.UserRole, str(root.joinpath(*prefix)))
+                    node.setData(1, Qt.ItemDataRole.UserRole, item.line)
+                    node.setToolTip(0, str(root.joinpath(*prefix)))
+                    if parent is None:
+                        tree.addTopLevelItem(node)
+                    else:
+                        parent.addChild(node)
+                    nodes[prefix] = node
                 parent = node
+            if parent is None:
+                continue
+            if item.duplicate_of is not None:
+                repeats[prefix] = repeats.get(prefix, 0) + 1
+                continue
+            parent.setText(1, f"{item.status} · 第 {item.line} 行")
+            parent.setData(1, Qt.ItemDataRole.UserRole, item.line)
+            parent.setToolTip(1, item.notice or f"点击定位到第 {item.line} 行")
+            if item.notice:
+                parent.setForeground(1, Qt.GlobalColor.darkRed)
+            elif item.exists or item.after_blocker:
+                parent.setForeground(1, Qt.GlobalColor.darkGray)
+        for key, count in repeats.items():
+            node = nodes[key]
+            node.setText(1, node.text(1) + f" · 重复 {count} 行")
         tree.expandAll()
+        total = len(items)
+        self.ui.label_preview.setText(f"预览 {total} 行 · 点击目录定位原行" if total else "预览")
+        self._show_error(self._plan_warning(items))
+        return items
+
+    @staticmethod
+    def _plan_warning(items: list[FolderStructureItem]) -> str:
+        invalid = [item for item in items if item.issue]
+        if invalid:
+            more = f"等 {len(invalid)} 行需更正。" if len(invalid) > 1 else ""
+            return invalid[0].notice + more
+        return next((item.notice for item in items if item.blocked_by is not None), "")
+
+    def _locate_row(self, node: QTreeWidgetItem, column: int) -> None:
+        line = node.data(1, Qt.ItemDataRole.UserRole)
+        if isinstance(line, int):
+            self._paste_table().setCurrentCell(line - 1, 0)
+            self._paste_table().setFocus()
 
     # ---------- 特殊字符处理 ----------
 
@@ -258,6 +279,11 @@ class BatchFolderCreatorDialog(QDialog):
         is_delete = mode == "删除"
         process = self._svc.remove_special_chars if is_delete else self._svc.replace_special_chars
         action = "删除" if is_delete else "替换"
+        plan = self._plan(lambda s: process(s.strip()).strip())
+        problem = next((item for item in plan if item.issue), None)
+        if problem:
+            self._show_error(f"{problem.notice} 表格未更改，请先手动改名。")
+            return
 
         tbl = self._paste_table()
         changed = 0
@@ -279,7 +305,7 @@ class BatchFolderCreatorDialog(QDialog):
 
     # ---------- 结构收集与校验 ----------
 
-    def _collect_structures(self) -> list[tuple[str, ...]]:
+    def _table_rows(self) -> list[list[str]]:
         """从粘贴表格读取层级结构(按行,Tab 感知用列)。
 
         表格读取留在 View,结构构建委托给 controller(纯 Python,可单测)。
@@ -292,7 +318,19 @@ class BatchFolderCreatorDialog(QDialog):
                 item = tbl.item(r, c)
                 cells.append(item.text() if item else "")
             rows.append(cells)
-        return self._controller.collect_structures(rows)
+        return rows
+
+    def _collect_structures(self) -> list[tuple[str, ...]]:
+        return self._controller.collect_structures(self._table_rows())
+
+    def _plan(self, transform: Callable[[str], str] | None = None) -> list[FolderStructureItem]:
+        entries = self._controller.indexed_structures(self._table_rows())
+        return self._svc.build_folder_paths(
+            self._root_path(),
+            [levels for _, levels in entries],
+            transform=transform or str.strip,
+            line_numbers=[line for line, _ in entries],
+        )
 
     def _find_invalid_names(self, structures: list[tuple[str, ...]]) -> list[str]:
         """返回含非法字符的文件夹名。"""
@@ -322,26 +360,17 @@ class BatchFolderCreatorDialog(QDialog):
         return _ask
 
     def _create_folders(self) -> None:
-        structures = self._collect_structures()
-        if not structures:
+        items = self._plan()
+        if not items:
             QMessageBox.information(self, "提示", "请先在表格中粘贴或输入文件夹结构。")
             return
-
-        # 校验非法字符
-        invalid = self._find_invalid_names(structures)
-        if invalid:
-            preview = "、".join(invalid[:5])
-            self._show_error(
-                f'以下名称含非法字符 \\ / : * ? " < > |: {preview}'
-                + (" 等" if len(invalid) > 5 else "")
-                + "。请点击「处理特殊字符」或手动修改。"
-            )
+        warning = self._plan_warning(items)
+        self._show_error(warning)
+        if any(it.issue for it in items):
             return
-        self._show_error("")
-
         root = self._root_path()
-        items = self._svc.build_folder_paths(root, structures)
-        existing = self._svc.count_existing_folders(items)
+        repeats = sum(it.duplicate_of is not None for it in items)
+        existing = sum(it.exists and it.duplicate_of is None for it in items)
         strategy = self._selected_strategy()
         strategy_label = {
             ConflictStrategy.MERGE: "合并",
@@ -351,8 +380,9 @@ class BatchFolderCreatorDialog(QDialog):
         reply = QMessageBox.question(
             self,
             "确认创建",
-            f"将在 {root} 下创建 {len(items)} 个文件夹"
-            f"({existing} 个已存在,处理方式: {strategy_label})。",
+            f"在 {root.absolute()} 下处理 {len(items)} 行。\n"
+            f"已存在 {existing} 个（{strategy_label}），重复 {repeats} 行只处理一次。"
+            + (f"\n{warning}" if warning else ""),
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
@@ -365,7 +395,7 @@ class BatchFolderCreatorDialog(QDialog):
                 strategy,
                 skip_callback=skip_callback,
                 root=str(root),
-                structure_count=len(structures),
+                structure_count=len(items),
             )
         except HistorySaveError as error:
             result = cast(CreateResult, error.result)
@@ -374,7 +404,8 @@ class BatchFolderCreatorDialog(QDialog):
         QMessageBox.information(
             self,
             "完成" if result.success and not history_error else "出错",
-            f"新建 {result.created_count}, 跳过 {result.skipped_count}, 共 {result.total_count}"
+            f"新建 {result.created_count}, 跳过 {result.skipped_count}, "
+            f"保留 {result.kept_count}, 重复 {result.duplicate_count}, 共 {result.total_count} 行"
             + (f"\n{result.error_message}" if result.error_message else "")
             + (f"\n{history_error}" if history_error else ""),
         )

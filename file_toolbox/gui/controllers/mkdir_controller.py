@@ -38,7 +38,7 @@ class MkdirController:
         带一个尾随换行,Excel 选区末尾的空行不是结构的一部分)。
         整体为空 → 返回 []。行长度可以不齐(锯齿网格由调用方逐行填充)。
         """
-        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        lines = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n").split("\n")
         while lines and not lines[-1].strip():
             lines.pop()
         return [line.split("\t") for line in lines]
@@ -49,16 +49,17 @@ class MkdirController:
         与原 mkdir_tab._collect_structures 行为一致:逐格 strip,非空才收集;
         整行无非空单元格则跳过该行。
         """
-        structures: list[tuple[str, ...]] = []
-        for cells in rows:
-            parts: list[str] = []
-            for cell in cells:
-                text = cell.strip()
-                if text:
-                    parts.append(text)
-            if parts:
-                structures.append(tuple(parts))
-        return structures
+        return [tuple(s.strip() for s in levels) for _, levels in self.indexed_structures(rows)]
+
+    @staticmethod
+    def indexed_structures(rows: list[list[str]]) -> list[tuple[int, tuple[str, ...]]]:
+        """保留行号及原名，规划时检查去除首尾空格后是否重名。"""
+        entries = []
+        for line, cells in enumerate(rows, 1):
+            levels = tuple(cell for cell in cells if cell.strip())
+            if levels:
+                entries.append((line, levels))
+        return entries
 
     def find_invalid_names(self, structures: list[tuple[str, ...]]) -> list[str]:
         """返回含非法字符的文件夹名,去重且保持顺序。"""

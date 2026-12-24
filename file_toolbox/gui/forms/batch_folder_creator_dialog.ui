@@ -53,6 +53,9 @@
    </item>
    <item>
     <widget class="QLabel" name="label_error">
+     <property name="textFormat">
+      <enum>Qt::PlainText</enum>
+     </property>
      <property name="styleSheet">
       <string notr="true">color: red; padding: 5px; background-color: #fff3f3; border: 1px solid red;</string>
      </property>
@@ -141,6 +144,11 @@
          <column>
           <property name="text">
            <string>文件夹结构</string>
+          </property>
+         </column>
+         <column>
+          <property name="text">
+           <string>处理方式与来源</string>
           </property>
          </column>
         </widget>

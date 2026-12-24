@@ -1,0 +1,170 @@
+"""按月份准备目录，核对预览、有效目录和实际未处理范围。"""
+
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from file_toolbox.cli.main import app
+from file_toolbox.core.batch_mkdir import ConflictStrategy, FolderCreatorService
+
+
+def invoke(*args):
+    return CliRunner().invoke(app, ["mkdir", *args])
+
+
+@pytest.fixture(autouse=True)
+def temporary_workspace(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["..", ".", "", "项目.", "项目 ", "甲/乙", "a\\b", "\x00"])
+def test_unsafe_level_does_not_create_even_an_earlier_directory(tmp_path, name):
+    root = tmp_path / "十一月"
+    service = FolderCreatorService()
+    plan = service.build_folder_paths(root, [("先到",), (name, "报销单")])
+    result = service.create_folders(plan)
+    assert not result.success and result.created_count == 0
+    assert not root.exists() and not (tmp_path / "报销单").exists()
+    assert "2" in result.error_message
+
+
+def test_level_list_preserves_the_root_and_empty_components(tmp_path):
+    args = ["--root", "十一月", "--levels", "../上月", "--levels", "合同//票据"]
+    for suffix in ([], ["--yes"]):
+        result = invoke(*args, *suffix)
+        assert result.exit_code != 0
+        assert ".." in result.output and "空" in result.output
+        assert not (tmp_path / "十一月").exists() and not (tmp_path / "上月").exists()
+        assert not (tmp_path / ".file_toolbox").exists()
+
+
+def test_normalized_parent_collision_prevents_mixed_departments_and_can_be_corrected(tmp_path):
+    table = tmp_path / "部门.tsv"
+    table.write_text("甲?部\t一月\n\n甲*部\t二月\n", encoding="utf-8-sig")
+    args = ["--root", "十二月", "--from-table", str(table)]
+    for suffix in ([], ["--yes"]):
+        result = invoke(*args, *suffix)
+        assert result.exit_code != 0
+        assert all(word in result.output for word in ("甲?部", "甲*部", "甲_部", "冲突", "第 3 行"))
+        assert not Path("十二月").exists()
+    table.write_text("甲?部\t一月\n\t二月\n乙部\t销售／发票\n", encoding="utf-8-sig")
+    assert invoke(*args, "--yes").exit_code == 0
+    assert {str(path.relative_to("十二月").as_posix()) for path in Path("十二月").rglob("*")} == {
+        "甲_部",
+        "甲_部/一月",
+        "甲_部/二月",
+        "乙部",
+        "乙部/销售／发票",
+    }
+
+
+def test_mixed_month_shows_file_blocker_and_unattempted_rows_then_resumes(tmp_path):
+    root = tmp_path / "十月"
+    occupied = root / "票据"
+    old = root / "原有"
+    old.mkdir(parents=True)
+    occupied.write_text("不可变", encoding="utf-8")
+    args = ["--root", str(root)]
+    for value in ("原有", "清单/一月", "票据/二月", "合同/原件", "清单/一月"):
+        args.extend(("--levels", value))
+    preview = invoke(*args)
+    assert all(word in preview.output for word in ("已存在", "新建", "文件占位", "重复", "第 2 行"))
+    assert "第 4 行 [暂不创建]" in preview.output
+    assert set(root.iterdir()) == {old, occupied}
+    assert not (tmp_path / ".file_toolbox").exists()
+    initial = invoke(*args, "--yes")
+    assert initial.exit_code != 0
+    assert "第 3 行" in initial.output and "未处理 2" in initial.output
+    assert "新建 1" in initial.output and "文件占位" in initial.output
+    assert (root / "清单/一月").is_dir() and not (root / "合同").exists()
+    corrected = ["票据副本/二月" if a == "票据/二月" else a for a in args]
+    done = invoke(*corrected, "--yes")
+    assert done.exit_code == 0 and "新建 2" in done.output
+    assert (root / "票据副本/二月").is_dir() and (root / "合同/原件").is_dir()
+    again = invoke(*corrected, "--on-conflict", "skip", "--yes")
+    assert again.exit_code == 0 and "新建 0" in again.output and "重复" in again.output
+    assert occupied.read_text(encoding="utf-8") == "不可变" and old.is_dir()
+
+
+def test_duplicate_directory_prompts_only_once_for_explicit_confirmation(tmp_path):
+    svc = FolderCreatorService()
+    (tmp_path / "共享").mkdir()
+    planned = svc.build_folder_paths(tmp_path, [("共享",), ("共享",)])
+    seen = []
+    result = svc.create_folders(
+        planned, ConflictStrategy.CONFIRM, skip_callback=lambda it: seen.append(it.path) is None
+    )
+    assert result.success and seen == [tmp_path / "共享"]
+    assert result.created_count == 0 and result.skipped_count == 1
+
+
+def test_outside_link_detected_initially_and_if_created_between_preview_and_confirm(tmp_path):
+    root = tmp_path / "二月"
+    other = tmp_path / "一月"
+    root.mkdir()
+    other.mkdir()
+    svc = FolderCreatorService()
+    items = svc.build_folder_paths(root, [("转交", "复核")])
+    link = root / "转交"
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(other)],
+            check=True,
+            capture_output=True,
+        )
+        assert link.is_junction()
+    else:
+        link.symlink_to(other, target_is_directory=True)
+    assert not svc.create_folders(items).success
+    res = invoke("--root", str(root), "--levels", "转交/复核")
+    assert res.exit_code != 0 and "根目录" in res.output
+    assert not (other / "复核").exists()
+
+
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [
+        ("\t报销\n财务\t凭据\n", "第 1 级为空"),
+        ("客户\t\t回单\n财务\t凭据\n", "第 2 级为空"),
+        ("业务部 \t合同\n业务部\t票据\n", "名称冲突"),
+    ],
+)
+def test_table_never_loses_a_level_or_combines_different_original_names(content, reason):
+    source = Path("结构.tsv")
+    source.write_text(content, encoding="utf-8-sig")
+    for suffix in ([], ["--yes"]):
+        result = invoke("--root", "本月", "--from-table", str(source), *suffix)
+        assert result.exit_code != 0
+        assert reason in result.output and "第 1 行" in result.output
+        assert not Path("本月").exists() and not Path(".file_toolbox").exists()
+
+
+def test_inherited_cell_keeps_the_same_original_parent_after_trimming():
+    source = Path("结构.tsv")
+    source.write_text(" 业务部 \t 合同 \n\t票据\n", encoding="utf-8-sig")
+    result = invoke("--root", "本月", "--from-table", str(source), "--yes")
+    assert result.exit_code == 0
+    assert set(Path("本月").rglob("*")) == {
+        Path("本月/业务部"),
+        Path("本月/业务部/合同"),
+        Path("本月/业务部/票据"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (["--from-table", "缺失.tsv"], "缺失.tsv"),
+        (["--from-table", "编码错误.tsv"], "UTF-8"),
+        (["--levels", "客服/工单", "--from-table", "清单.tsv"], "不能同时"),
+    ],
+)
+def test_input_errors_explain_the_correction_without_partial_creation(arguments, message):
+    Path("编码错误.tsv").write_bytes(b"\xff\t\xfe")
+    Path("清单.tsv").write_text("财务\t发票\n", encoding="utf-8")
+    result = invoke("--root", "本月", *arguments, "--yes")
+    assert result.exit_code != 0 and message in result.output
+    assert not Path("本月").exists() and not Path(".file_toolbox").exists()

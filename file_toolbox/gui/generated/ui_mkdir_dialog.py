@@ -3,7 +3,7 @@
 ################################################################################
 ## Form generated from reading UI file 'batch_folder_creator_dialog.ui'
 ##
-## Created by: Qt User Interface Compiler version 6.11.2
+## Created by: Qt User Interface Compiler version 6.12.0
 ##
 ## WARNING! All changes made in this file will be lost when recompiling UI file!
 ################################################################################
@@ -51,6 +51,7 @@ class Ui_BatchFolderCreatorDialog(object):
 
         self.label_error = QLabel(BatchFolderCreatorDialog)
         self.label_error.setObjectName(u"label_error")
+        self.label_error.setTextFormat(Qt.PlainText)
         self.label_error.setStyleSheet(u"color: red; padding: 5px; background-color: #fff3f3; border: 1px solid red;")
         self.label_error.setWordWrap(True)
 
@@ -165,6 +166,7 @@ class Ui_BatchFolderCreatorDialog(object):
         ___qtablewidgetitem2.setText(QCoreApplication.translate("BatchFolderCreatorDialog", u"\u4e09\u7ea7\u6587\u4ef6\u5939", None))
         self.label_preview.setText(QCoreApplication.translate("BatchFolderCreatorDialog", u"\u9884\u89c8\uff1a", None))
         ___qtreewidgetitem = self.tree_preview.headerItem()
+        ___qtreewidgetitem.setText(1, QCoreApplication.translate("BatchFolderCreatorDialog", u"\u5904\u7406\u65b9\u5f0f\u4e0e\u6765\u6e90", None))
         ___qtreewidgetitem.setText(0, QCoreApplication.translate("BatchFolderCreatorDialog", u"\u6587\u4ef6\u5939\u7ed3\u6784", None))
         self.btn_create_folders.setText(QCoreApplication.translate("BatchFolderCreatorDialog", u"\u751f\u6210\u6587\u4ef6\u5939", None))
         self.btn_open_root.setText(QCoreApplication.translate("BatchFolderCreatorDialog", u"\u6253\u5f00\u6839\u76ee\u5f55", None))

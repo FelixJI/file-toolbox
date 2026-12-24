@@ -339,3 +339,90 @@ def test_create_folders_history_failure_keeps_result_and_refresh(
     if partial_failure:
         assert "创建文件夹失败" in messages[0][1] and "blocked" in messages[0][1]
         assert (tmp_path / "blocked").read_text() == "occupied"
+
+
+@pytest.mark.parametrize(
+    "choice,first,second,reason",
+    [
+        ("替换为下划线", "甲?部", "甲*部", "冲突"),
+        ("删除", "A*部", "A部", "冲突"),
+        ("删除", "*", "A部", "空"),
+        ("删除", ".*.", "A部", ".."),
+    ],
+)
+def test_character_fix_never_silently_combines_or_removes_levels(
+    dlg, tmp_path, monkeypatch, choice, first, second, reason
+):
+    root = tmp_path / "本月"
+    dlg.ui.line_edit_root_path.setText(str(root))
+    _fill_row(dlg, 0, first, "甲组")
+    _fill_row(dlg, 2, second, "乙组")
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *a, **k: (choice, True))
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
+    dlg.ui.btn_fix_special_chars.click()
+    assert reason in dlg.ui.label_error.text() and "未更改" in dlg.ui.label_error.text()
+    assert dlg.ui.table_paste.item(0, 0).text() == first
+    assert dlg.ui.table_paste.item(2, 0).text() == second
+    assert not root.exists()
+
+
+def test_mkdir_preview_locates_file_and_duplicate_then_allows_repair(dlg, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    dlg.ui.line_edit_root_path.setText(str(tmp_path))
+    (tmp_path / "原有").mkdir()
+    occupied = tmp_path / "票据"
+    occupied.write_text("保留", encoding="utf-8")
+    _fill_row(dlg, 0, "原有")
+    _fill_row(dlg, 1, "清单", "本月")
+    _fill_row(dlg, 3, "票据", "明细")
+    _fill_row(dlg, 4, "合同")
+    _fill_row(dlg, 5, "清单", "本月")
+    tree = dlg.ui.tree_preview
+    assert "已存在" in tree.topLevelItem(0).text(1)
+    assert "重复" in tree.topLevelItem(1).child(0).text(1)
+    assert "文件占位" in tree.topLevelItem(2).child(0).text(1)
+    assert "暂不创建" in tree.topLevelItem(3).text(1)
+    assert "第 4 行" in dlg.ui.label_error.text()
+    tree.itemClicked.emit(tree.topLevelItem(2).child(0), 1)
+    assert dlg.ui.table_paste.currentRow() == 3
+    questions, results = [], []
+
+    def confirm(*args):
+        questions.append(args[2])
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    monkeypatch.setattr(QMessageBox, "information", lambda *args: results.append(args[2]))
+    dlg.ui.btn_create_folders.click()
+    assert "第 4 行" in questions[0] and "停止" in questions[0]
+    assert "未处理 2" in results[0] and not (tmp_path / "合同").exists()
+    assert (tmp_path / "清单/本月").is_dir()
+    dlg.ui.table_paste.item(3, 0).setText("票据副本")
+    assert dlg.ui.label_error.isHidden()
+    dlg.ui.btn_create_folders.click()
+    assert "新建 2" in results[1]
+    assert (tmp_path / "票据副本/明细").is_dir() and (tmp_path / "合同").is_dir()
+    assert occupied.read_text(encoding="utf-8") == "保留"
+
+
+def test_parent_directory_cell_never_reaches_confirmation(dlg, tmp_path, monkeypatch):
+    dlg.ui.line_edit_root_path.setText(str(tmp_path / "本月"))
+    calls = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: calls.append(args))
+    _fill_row(dlg, 1, "..", "报销")
+    dlg.ui.btn_create_folders.click()
+    assert not calls
+    assert "第 2 行" in dlg.ui.label_error.text() and ".." in dlg.ui.label_error.text()
+    assert not (tmp_path / "报销").exists()
+
+
+def test_trimmed_parent_collision_requires_explicit_correction(dlg, tmp_path):
+    dlg.ui.line_edit_root_path.setText(str(tmp_path / "本月"))
+    _fill_row(dlg, 0, "业务部 ", "合同")
+    _fill_row(dlg, 1, "业务部", "票据")
+    assert not dlg.ui.btn_create_folders.isEnabled()
+    assert "冲突" in dlg.ui.label_error.text()
+    dlg.ui.table_paste.item(0, 0).setText("业务部")
+    assert dlg.ui.btn_create_folders.isEnabled()
+    assert dlg.ui.tree_preview.topLevelItemCount() == 1
+    assert not (tmp_path / "本月").exists()
