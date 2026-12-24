@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -193,3 +194,36 @@ def test_only_first_blocker_stops_execution_and_repeated_targets_keep_their_orig
     assert "第 4 行 [暂不创建]" in result.output
     assert "第 5 行 [文件占位]" in result.output
     assert result.output.count("执行将在此停止") == 1 and "未处理 4 行" in result.output
+
+
+def test_missing_component_before_parent_reference_never_created(tmp_path, monkeypatch):
+    # 模拟 POSIX 遇到不存在的中间组件；Windows 通常在系统调用前已折叠 ".."。
+    root = tmp_path / "临时" / ".." / "十月"
+    svc = FolderCreatorService()
+    plan = svc.build_folder_paths(root, [("财务",)])
+    create = os.mkdir
+
+    def require_parents(path, *args, **kwargs):
+        if ".." in Path(path).parts and not (tmp_path / "临时").exists():
+            raise FileNotFoundError("临时")
+        return create(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", require_parents)
+    result = svc.create_folders(plan, root=str(root))
+    assert result.success and (tmp_path / "十月/财务").is_dir()
+    assert not (tmp_path / "临时").exists()
+
+
+@pytest.mark.parametrize(("left", "right"), [("A?部", "a*部"), ("É?部", "e\u0301*部")])
+def test_macos_rejects_colliding_parent_spellings_before_creating_children(
+    tmp_path, monkeypatch, left, right
+):
+    monkeypatch.setattr(sys, "platform", "darwin")
+    root = tmp_path / "收件"
+    svc = FolderCreatorService()
+    plan = svc.build_folder_paths(
+        root, [(left, "发票"), (right, "合同")], transform=svc.replace_special_chars
+    )
+    assert "名称冲突" in plan[1].issue and "第 1 行" in plan[1].issue
+    assert not svc.create_folders(plan, root=str(root)).success
+    assert not root.exists()

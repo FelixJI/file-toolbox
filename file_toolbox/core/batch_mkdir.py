@@ -1,6 +1,8 @@
 """批量创建文件夹核心逻辑。解析 Excel 表格数据(Tab 分隔)、构建层级、处理冲突。"""
 
 import os
+import sys
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -114,8 +116,20 @@ def _resolve_level(
     return parent / path.name, False, blocker
 
 
+def _prefix_key(path: Path) -> Path:
+    # macOS 的 Path 按 POSIX 比较，默认卷却可能把大小写和组合字符不同的名称视为相同。
+    if sys.platform == "darwin":
+        return Path(unicodedata.normalize("NFD", str(path)).casefold())
+    return path
+
+
 def _create_directory(path: Path) -> bool:
     """返回是否新建了目标目录；同名普通文件仍是创建失败。"""
+    if ".." in path.parts:
+        # 根目录参数允许 ..，但递归 mkdir 不能顺带建出被 .. 抵消的中间层。
+        # 只解析到最后一个 ..，保留后续路径的原有文件占位及断链行为。
+        parent = next(p for p in path.parents if p.name == "..")
+        path = parent.resolve() / path.relative_to(parent)
     try:
         path.mkdir(parents=True)
     except FileExistsError:
@@ -289,7 +303,7 @@ class FolderCreatorService(LoggableMixin):
                             planned_parents[resolved] = line
                     target, exists, item.blocked_by = checked[current]
                     source = original[:depth]
-                    owner, previous = prefixes.setdefault(target, (line, source))
+                    owner, previous = prefixes.setdefault(_prefix_key(target), (line, source))
                     if previous != source:
                         item.issue = (
                             f"名称冲突：「{'/'.join(source)}」与第 {owner} 行的「{'/'.join(previous)}」"
