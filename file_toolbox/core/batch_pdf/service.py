@@ -12,7 +12,7 @@ from typing import Any
 from file_toolbox.common.file_utils import PDF_STAGING_PREFIX
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.operation_errors import preserve_history_result
-from file_toolbox.core.output_file import commit_numbered_output
+from file_toolbox.core.output_file import OutputNumbers, OutputPreview, commit_numbered_output
 
 from .constants import (
     DPI_DEFAULT,
@@ -39,12 +39,7 @@ from .engine_manager import EngineManager
 
 def available_pdf_path(requested: Path, reserved: set[Path] | None = None) -> Path:
     """预览和执行共用的候选名。最终写入仍需排他提交。"""
-    candidate = requested
-    number = 0
-    while os.path.lexists(candidate) or (reserved and candidate.resolve() in reserved):
-        number += 1
-        candidate = requested.with_name(f"{requested.stem}_{number}.pdf")
-    return candidate
+    return OutputPreview(reserved).reserve(requested, numbered_suffix=".pdf")
 
 
 class PDFGeneratorService:
@@ -331,6 +326,7 @@ class PDFGeneratorService:
         target: Path,
         write: Callable[[Path], tuple[bool, str]],
         *,
+        numbers: OutputNumbers,
         allow_protected_copy: bool = False,
     ) -> tuple[Path, bool, str]:
         """Office 等转换器要求路径。先在目标目录内独占暂存，再提交已关闭的成品。"""
@@ -345,7 +341,9 @@ class PDFGeneratorService:
             )
             if not success:
                 return target, False, error
-            actual = commit_numbered_output(staging, target, numbered_suffix=".pdf")
+            actual = commit_numbered_output(
+                staging, target, numbered_suffix=".pdf", numbers=numbers
+            )
             moved = True
             return actual, True, ""
         except OSError as error:
@@ -383,6 +381,7 @@ class PDFGeneratorService:
         output_dir = config.get("output_dir")
         same_as_source = config.get("same_as_source", True)
 
+        numbers = OutputNumbers()
         merge_rows: dict[Path, int] = {}
         merge_output: Path | None = None
         if output_mode == OUTPUT_MERGE and files:
@@ -421,7 +420,7 @@ class PDFGeneratorService:
                     and config.get("paper_size", "auto") not in PAPER_SIZES
                 )
                 output_path, success, error = self._write_output(
-                    target, convert, allow_protected_copy=copy_pdf
+                    target, convert, numbers=numbers, allow_protected_copy=copy_pdf
                 )
 
             result = {
@@ -456,6 +455,7 @@ class PDFGeneratorService:
                     rotate=config.get("rotate", ROTATE_DEFAULT),
                     on_input_error=fail_input,
                 ),
+                numbers=numbers,
             )
 
             if success and on_output is not None:

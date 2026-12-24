@@ -31,7 +31,7 @@ from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.operation_errors import preserve_history_result
 from file_toolbox.common.runtime import is_packaged_runtime
-from file_toolbox.core.output_file import write_numbered_output
+from file_toolbox.core.output_file import OutputNumbers, write_numbered_output
 
 if TYPE_CHECKING:
     from markdown_it.token import Token
@@ -142,6 +142,7 @@ class MarkdownConvertService(LoggableMixin):
                 f"无效的 Excel 模式 {excel_mode},可选 {'/'.join(SUPPORTED_EXCEL_MODES)}"
             )
         pandoc = _locate_pandoc() if target == TARGET_DOCX else None
+        numbers = OutputNumbers()
         items: list[ConversionItem] = []
         cancelled = False
         total = len(files)
@@ -161,7 +162,9 @@ class MarkdownConvertService(LoggableMixin):
                 items.append(ConversionItem(source=path, error=issue))
                 continue
             try:
-                item = self._convert_one(path, output_dir, target, excel_mode, pandoc, cancel_check)
+                item = self._convert_one(
+                    path, output_dir, target, excel_mode, pandoc, cancel_check, numbers
+                )
             except _ConversionCancelled:
                 cancelled = True
                 self.logger.info("Markdown 转换在提交前被取消: %s", path)
@@ -193,6 +196,7 @@ class MarkdownConvertService(LoggableMixin):
         excel_mode: str,
         pandoc: Path | None,
         cancel_check: CancelCheck | None,
+        numbers: OutputNumbers,
     ) -> ConversionItem:
         """转换单个文件;异常上抛由 convert 记录,取消哨兵上抛由 convert 转状态。"""
         if path.suffix.lower() not in SUPPORTED_SUFFIXES:
@@ -206,14 +210,16 @@ class MarkdownConvertService(LoggableMixin):
         ) / f"{path.stem}.{target}"
         if target == TARGET_DOCX:
             assert pandoc is not None  # convert 已在入口解析
-            output = self._write_docx(destination, text, pandoc, cancel_check)
+            output = self._write_docx(destination, text, pandoc, cancel_check, numbers)
         else:
             blocks, tables = _parse_markdown(text)
             if excel_mode == EXCEL_MODE_TABLES and not tables:
                 return ConversionItem(
                     source=path, skipped=True, error="没有表格,已跳过(tables 模式仅提取表格)"
                 )
-            output = self._write_xlsx(destination, blocks, tables, excel_mode, cancel_check)
+            output = self._write_xlsx(
+                destination, blocks, tables, excel_mode, cancel_check, numbers
+            )
         return ConversionItem(source=path, output=output)
 
     def _read_source(self, path: Path) -> str:
@@ -226,7 +232,12 @@ class MarkdownConvertService(LoggableMixin):
             raise OSError(f"无法读取源文件: {error}") from error
 
     def _write_docx(
-        self, destination: Path, text: str, pandoc: Path, cancel_check: CancelCheck | None
+        self,
+        destination: Path,
+        text: str,
+        pandoc: Path,
+        cancel_check: CancelCheck | None,
+        numbers: OutputNumbers,
     ) -> Path:
         """Pandoc docx 写出:stdout 二进制直写输出流,提交前检查取消。"""
 
@@ -235,7 +246,7 @@ class MarkdownConvertService(LoggableMixin):
             if cancel_check is not None and cancel_check():
                 raise _ConversionCancelled()
 
-        return write_numbered_output(destination, write)
+        return write_numbered_output(destination, write, numbers=numbers)
 
     def _write_xlsx(
         self,
@@ -244,6 +255,7 @@ class MarkdownConvertService(LoggableMixin):
         tables: list[_Table],
         excel_mode: str,
         cancel_check: CancelCheck | None,
+        numbers: OutputNumbers,
     ) -> Path:
         """openpyxl 工作簿写出:内容先行生成,提交前检查取消。"""
         workbook = _build_workbook(blocks, tables, excel_mode)
@@ -253,7 +265,7 @@ class MarkdownConvertService(LoggableMixin):
             if cancel_check is not None and cancel_check():
                 raise _ConversionCancelled()
 
-        return write_numbered_output(destination, write)
+        return write_numbered_output(destination, write, numbers=numbers)
 
     def _record_history(self, result: ConversionResult, target: str, excel_mode: str) -> None:
         """记录 markdown_convert 历史(键与 GUI 历史摘要 _summary_label 对齐)。
