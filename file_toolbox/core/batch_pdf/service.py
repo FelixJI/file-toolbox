@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from file_toolbox.common.file_utils import PDF_STAGING_PREFIX
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.operation_errors import preserve_history_result
 from file_toolbox.core.output_file import commit_numbered_output
@@ -512,8 +513,8 @@ class PDFGeneratorService:
 
     def _new_temp_pdf(self, name: str, *, directory: Path | None = None) -> Path:
         # 合并中间文件使用系统临时目录。最终写入与目标同卷，支持排他移动。
-        prefix = "file-toolbox-pdf-" if directory is None else ".file-toolbox-"
-        path = Path(tempfile.mkdtemp(prefix=prefix, dir=directory)) / name
+        folder = tempfile.mkdtemp(prefix=PDF_STAGING_PREFIX, suffix=".tmp", dir=directory)
+        path = Path(folder) / name
         self.temp_files.append(path)
         return path
 

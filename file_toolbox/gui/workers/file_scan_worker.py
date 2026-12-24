@@ -11,7 +11,7 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QWidget
 
-from file_toolbox.common.file_utils import format_file_size
+from file_toolbox.common.file_utils import format_file_size, is_pdf_staging_dir
 
 
 @dataclass(frozen=True)
@@ -98,9 +98,11 @@ class FileScanWorker(QThread):
             yield from self.folder.iterdir()
         else:
             # rglob 会忽略不可读的子目录。保留其余文件，同时告诉用户有遗漏。
-            for directory, _, files in self.folder.walk(on_error=self._directory_error):
+            for directory, subdirs, files in self.folder.walk(on_error=self._directory_error):
                 if self._stopping():
                     return
+                # 剪枝还可避免扫描期间另一批提交成品、移除暂存目录引发的误报。
+                subdirs[:] = [name for name in subdirs if not is_pdf_staging_dir(name)]
                 for name in files:
                     yield directory / name
 

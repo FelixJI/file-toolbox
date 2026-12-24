@@ -6,6 +6,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+PDF_STAGING_PREFIX = ".file-toolbox-pdf-"
+
+
+def is_pdf_staging_dir(name: str) -> bool:
+    """排除正在生成的 PDF 私有目录，不影响用户同前缀的普通文件夹。"""
+    return name.startswith(PDF_STAGING_PREFIX) and name.endswith(".tmp")
+
 
 def verify_file_version(
     expected: os.stat_result | None,

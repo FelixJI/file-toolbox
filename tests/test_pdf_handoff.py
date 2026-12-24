@@ -770,3 +770,38 @@ def test_target_construction_failure_keeps_source_selection(window, monkeypatch,
     monkeypatch.setattr(mw_mod, "create_tab", original_factory)
     action.click()
     assert window._current_tool_id == "pdf_sort"
+
+
+def test_recursive_import_excludes_another_batch_still_writing_its_pdf(
+    window, tmp_path, monkeypatch, make_text_pdf
+):
+    from file_toolbox.core.batch_pdf import PDFGeneratorService
+
+    folder = tmp_path / "归档"
+    (folder / ".file-toolbox-pdf-另一批").mkdir(parents=True)
+    real = make_text_pdf("归档/.file-toolbox-pdf-另一批/扫描.pdf", ["previous"])
+    source = make_text_pdf("扫描.pdf", ["current"])
+    tab = window._pdf_tab
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(folder))
+    QMessageBox.question.return_value = QMessageBox.StandardButton.Yes
+    service = PDFGeneratorService()
+    convert = service.generate_pdf
+
+    def scan_during_export(path, destination, config):
+        result = convert(path, destination, config)
+        assert result[0] and destination.is_file()
+        assert not tab._is_file_supported(destination)
+        tab.ui.btn_select_folder.click()
+        wait_page(tab)
+        return result
+
+    monkeypatch.setattr(service, "generate_pdf", scan_during_export)
+    try:
+        row = service.batch_generate([source], {"same_as_source": False, "output_dir": folder})[0]
+    finally:
+        service.close(strict=True)
+    assert row["success"] and row["output"] == folder / "扫描.pdf"
+    assert tab.selected_files == [real]
+    tab.ui.btn_select_folder.click()
+    wait_page(tab)
+    assert set(tab.selected_files) == {real, row["output"]}
