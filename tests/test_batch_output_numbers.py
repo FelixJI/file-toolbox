@@ -223,3 +223,31 @@ def test_pdf_preview_reserves_names_on_default_posix_volumes(
     assert f"{first}.pdf" in result.output
     assert f"{photos[1]} -> {expected}" in result.output
     assert not list(tmp_path.glob("*.pdf"))
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_macos_preview_checks_if_parent_spellings_refer_to_the_same_folder(
+    tmp_path, monkeypatch, shared
+):
+    # 模拟 POSIX realpath 保留拼写。两种写法在不同卷上可以指向同一或不同的真实目录。
+    left, right = tmp_path / "Docs", tmp_path / "docs"
+    first, other = tmp_path / "甲", tmp_path / "乙"
+    first.mkdir()
+    other.mkdir()
+    directories = {str(left): first, str(right): first if shared else other}
+    resolve, stat = Path.resolve, Path.stat
+
+    def as_written(path, *args, **kwargs):
+        return path if str(path) in directories else resolve(path, *args, **kwargs)
+
+    def mapped_stat(path, *args, **kwargs):
+        return stat(directories.get(str(path), path), *args, **kwargs)
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(Path, "resolve", as_written)
+    monkeypatch.setattr(Path, "stat", mapped_stat)
+    preview = output_file.OutputPreview()
+    assert preview.reserve(left / "日报.pdf").name == "日报.pdf"
+    name = "日报_1.pdf" if shared else "日报.pdf"
+    assert str(preview.reserve(right / "日报.pdf")) == str(right / name)
+    assert not list(first.iterdir()) and not list(other.iterdir())

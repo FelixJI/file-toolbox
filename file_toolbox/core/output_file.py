@@ -1,6 +1,7 @@
 """新输出先完整序列化,再以自动编号的名称排他提交。"""
 
 import os
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -42,12 +43,27 @@ class OutputPreview:
 
     def __init__(self, reserved: set[Path] | None = None) -> None:
         self._numbers = OutputNumbers()
+        self._parents: dict[str, list[Path]] = {}
         self._reserved = {self._key(path) for path in reserved or ()}
 
-    @staticmethod
-    def _key(path: Path) -> tuple[str, str]:
-        # 父目录按实际解析的拼写区分。尚未创建的文件名按当前平台预估冲突。
-        return path_spelling(str(path.parent.resolve())), preview_name_key(path.name)
+    def _key(self, path: Path) -> tuple[str, str]:
+        parent = path.parent.resolve()
+        if sys.platform == "darwin":
+            # POSIX realpath 可能保留用户输入的大小写。拼写相近且实际指向同一
+            # 目录才共用预留名，不能把区分大小写卷上的两个独立目录合在一起。
+            group = self._parents.setdefault(preview_name_key(str(parent)), [])
+            for known in group:
+                if str(parent) == str(known):
+                    break
+                try:
+                    if parent.samefile(known):
+                        parent = known
+                        break
+                except OSError:
+                    continue  # 预览的目录可能尚未创建，此时保持各自的拼写。
+            else:
+                group.append(parent)
+        return path_spelling(str(parent)), preview_name_key(path.name)
 
     def reserve(self, output: Path, *, numbered_suffix: str | None = None) -> Path:
         def available(candidate: Path) -> bool:
