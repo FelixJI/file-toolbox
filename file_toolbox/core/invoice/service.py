@@ -142,7 +142,7 @@ class InvoiceService:
         from file_toolbox.core.invoice.exporters.json_exporter import export_json
 
         written: list[Path] = []
-        target = output_path
+        target: Path | None = None
         try:
             if not result.invoices:
                 raise ValueError("没有可导出的发票，请检查解析失败的文件")
@@ -186,7 +186,8 @@ class InvoiceService:
             raise
         except Exception as error:
             recovery = "\n\nExcel 已保留。修正路径后，可单独导出 JSON。" if written else ""
-            raise OperationResultError(written, f"导出失败：{target}\n{error}{recovery}") from error
+            location = f"{target}\n" if target is not None else ""
+            raise OperationResultError(written, f"导出失败：{location}{error}{recovery}") from error
 
     @staticmethod
     def supported_dedupe_strategies() -> list[str]:

@@ -256,3 +256,15 @@ def test_history_interrupt_reports_both_numbered_outputs(tmp_path, monkeypatch):
     assert "out_1.xlsx" in result.output and "out_1.json" in result.output
     assert read_pair(tmp_path / "out_1.xlsx", tmp_path / "out_1.json") == "009"
     assert previous.read_text(encoding="utf-8") == "上期"
+
+
+def test_invalid_explicit_report_does_not_blame_unused_excel_path(tmp_path):
+    service = InvoiceService()
+    parsed = service.parse_files([invoice(tmp_path, "010")])
+    report = tmp_path / "reports"
+    report.mkdir()
+    unused = tmp_path / "unused.xlsx"
+    with pytest.raises(OperationResultError) as caught:
+        service.export(parsed, unused, fmt="json", json_path=report)
+    assert str(report) in str(caught.value) and str(unused) not in str(caught.value)
+    assert caught.value.result == [] and not unused.exists()
