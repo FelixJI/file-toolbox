@@ -119,12 +119,19 @@ def plan_sources(
     sources: Iterable[Path],
     destination: Callable[[int, Path], tuple[Path, Path | None]],
     cancel_check: Callable[[], bool] | None = None,
+    *,
+    unresolved: set[str] | None = None,
 ) -> PathMap[PlanEntry]:
     """先确认普通文件，再计算目标和实际可改名行之间的冲突。"""
     result = PathMap[PlanEntry]()
     for index, source in enumerate(sources):
         if cancel_check and cancel_check():
             return PathMap()
+        if unresolved and str(source) in unresolved:
+            result[source] = PlanEntry(
+                source, PlanState.INVALID, "选定时无法确认源文件，请核对后再试"
+            )
+            continue
         # 预览信息、普通文件检查和执行前版本复核共用此读数。不借用链接所指文件名。
         try:
             info = source.stat(follow_symlinks=False)

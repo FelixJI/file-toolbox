@@ -25,7 +25,10 @@ def rename(
         typer.secho("错误:至少需要一个 --op 操作", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
 
-    all_files = expand_files(files or [], directory, recursive, follow_file_links=False)
+    unresolved: set[str] = set()
+    all_files = expand_files(
+        files or [], directory, recursive, follow_file_links=False, unresolved=unresolved
+    )
     if not all_files:
         typer.secho("错误:未选择任何文件", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
@@ -36,7 +39,7 @@ def rename(
         typer.secho(f"错误:{msg}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
 
-    result = svc.plan_operations(all_files, operations)
+    result = svc.plan_operations(all_files, operations, unresolved=unresolved)
 
     typer.echo("预览:")
     for old, entry in result.items():

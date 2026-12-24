@@ -179,3 +179,68 @@ def test_excel_merge_keeps_missing_selection_until_a_new_batch(
     later = runner.invoke(app, args)
     assert later.exit_code == 0 and "合并 2 个工作表" in later.output
     assert "补交.xlsx | 月报" in later.output
+
+
+@pytest.mark.parametrize("execute", [False, True])
+def test_rename_late_file_must_wait_for_a_new_selection(tmp_path, monkeypatch, execute):
+    from typer.testing import CliRunner
+
+    from file_toolbox.cli import rename_cmd
+    from file_toolbox.cli.main import app
+
+    late = tmp_path / "补交.txt"
+    regular = tmp_path / "月报.txt"
+    regular.write_bytes(b"740")
+    expand = rename_cmd.expand_files
+
+    def reconnect(*args, **kwargs):
+        files = expand(*args, **kwargs)
+        if not late.exists():
+            late.write_bytes(b"230")
+        return files
+
+    monkeypatch.setattr(rename_cmd, "expand_files", reconnect)
+    runner = CliRunner()
+    args = ["rename", str(late), str(regular), "--op", "add_number:start=1,digits=3"]
+    with use_data_root_policy(GuiDataRootPolicy(tmp_path / "history")):
+        result = runner.invoke(app, args + (["--yes"] if execute else []))
+        assert result.exit_code == int(execute)
+        assert "就绪 1, 冲突 0, 错误 1" in result.output
+        assert "月报[002].txt" in result.output
+        assert late.read_bytes() == b"230" and not (tmp_path / "补交[001].txt").exists()
+        if execute:
+            assert (tmp_path / "月报[002].txt").read_bytes() == b"740"
+            history = JsonHistoryStore().get_records("rename")
+            assert len(history) == 1 and len(history[0]["data"]["rename_map"]) == 1
+        else:
+            assert regular.read_bytes() == b"740"
+            later = runner.invoke(app, args)
+            assert "就绪 2" in later.output and "补交[001].txt" in later.output
+
+
+@pytest.mark.parametrize("late_first", [False, True])
+def test_replacement_does_not_preview_a_file_that_arrived_after_preflight(
+    tmp_path, monkeypatch, late_first
+):
+    from file_toolbox.core.batch_replace import ContentReplaceService
+
+    late = tmp_path / "补交.txt"
+    regular = tmp_path / "月报.txt"
+    regular.write_bytes(b"740")
+    service = ContentReplaceService()
+    preview = service._preview_file
+
+    def reconnect(*args, **kwargs):
+        if not late.exists():
+            late.write_bytes(b"740 740")
+        return preview(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_preview_file", reconnect)
+    paths = [late, regular] if late_first else [regular, late]
+    op = [{"type": "simple_replace", "params": {"find": "740", "replace": "230"}}]
+    result = service.preview_replace(paths, op)
+    assert result[regular]["match_count"] == 1
+    assert result[late]["failed"] and not result[late]["match_count"]
+    later = service.preview_replace(paths, op)
+    assert later[late]["match_count"] == 2
+    assert late.read_bytes() == b"740 740" and regular.read_bytes() == b"740"

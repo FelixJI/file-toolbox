@@ -249,20 +249,29 @@ def _same_entry(first: Path, other: Path, cancel_check: Callable[[], bool] | Non
     return matches == 1
 
 
+def _use_confirmed_names(pending: list[tuple[Path, str | None]]) -> None:
+    """同一拼写可能先失败后恢复，也可能恰好相反。只合并同批已有的证据。"""
+    known = {str(path.absolute()): key for path, key in pending if key is not None}
+    for index, (path, key) in enumerate(pending):
+        if key is None:
+            pending[index] = path, known.get(str(path.absolute()))
+
+
 class InputPaths:
     """把输入关联到首次选择。仅在解析失败时才按原路径拼写匹配已知别名。"""
 
     def __init__(self, cancel_check: Callable[[], bool] | None = None) -> None:
         self._cancel_check = cancel_check
         self._aliases = ResolvedSpellings(cancel_check)
-        self._duplicates: set[str] = set()
+        self._duplicates: dict[str, Path] = {}
         self._resolved: dict[str, Path] = {}
         self._candidates: dict[str, list[tuple[Path, bool]]] = {}
 
     def already_scanned(
-        self, pending: Iterable[tuple[Path, str | None]]
+        self, pending: list[tuple[Path, str | None]]
     ) -> Iterator[tuple[Path, str | None]]:
         """取消后仅凭取得的解析结果和原拼写交付，不再探测磁盘或网络目录。"""
+        _use_confirmed_names(pending)
         known = set(self._resolved)
         inputs = {str(path.absolute()) for group in self._candidates.values() for path, _ in group}
         inputs.update(self._duplicates)
@@ -284,8 +293,15 @@ class InputPaths:
         self, path: Path, key: str | None, *, prefix: "InputPaths | None" = None
     ) -> Path | None:
         """登记实际接受的路径，返回它之前的首次输入。允许同批中路径重新可读。"""
-        absolute = path_spelling(str(path.absolute()))
+        spelling = str(path.absolute())
+        absolute = path_spelling(spelling)
         if key is None:
+            # 同一别名先前已指向某个输入，临时离线不应再单列一份。
+            duplicate = self._duplicates.get(spelling)
+            if duplicate is None and prefix is not None:
+                duplicate = prefix._duplicates.get(spelling)
+            if duplicate is not None:
+                return duplicate
             try:
                 canonical = path_spelling(os.path.realpath(path))
             except OSError:
@@ -297,8 +313,7 @@ class InputPaths:
                 first = prefix.first(key)
             if first is not None:
                 self._resolved[key] = first
-                if self._cancel_check:
-                    self._duplicates.add(str(path.absolute()))
+                self._duplicates[spelling] = first
                 return first
 
         # 非严格 realpath 只用于找出可能相同的路径。例如 POSIX 下
@@ -314,8 +329,8 @@ class InputPaths:
         if match is None:
             for name in names:
                 self._candidates.setdefault(name, []).append((path, key is None))
-        elif self._cancel_check:
-            self._duplicates.add(str(path.absolute()))
+        else:
+            self._duplicates[spelling] = match
         return match
 
     def _prior_input(self, names: Iterable[str], path: Path, offline: bool) -> Path | None:
@@ -402,6 +417,7 @@ def unique_inputs(
                 if cancel_check and cancel_check():
                     return False
                 pending[index] = item, _try_resolve(item, follow_file_links, cancel_check)
+        _use_confirmed_names(pending)
         return True
 
     # 末项复核也可能补回前面的文件。全部复核结束后才按原顺序交付这一段。

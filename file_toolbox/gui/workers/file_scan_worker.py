@@ -144,7 +144,10 @@ class FileScanWorker(QThread):
                 if self._stopping():
                     return
                 try:
-                    if path.is_dir():
+                    is_folder = path.is_dir()
+                    if self._stopping():
+                        return
+                    if is_folder:
                         yield from path.iterdir()
                     else:
                         yield path
@@ -218,12 +221,17 @@ class FileScanWorker(QThread):
                         kept.append(path)
                     elif example is None:
                         example = path, first
+            if self._stopping():
+                return
             if example:
                 self.rejoined = RejoinedSources(self.existing, kept, example)
-            for path in self._candidates():
-                if self._stopping():
+            candidates = self._candidates()
+            while not self._stopping():
+                candidate = next(candidates, None)
+                if candidate is None or self._stopping():
                     break
-                if not self.supported(path):
+                path = candidate
+                if not self.supported(path) or self._stopping():
                     continue
                 key = self._key(path)
                 if self._stopping():
@@ -238,7 +246,7 @@ class FileScanWorker(QThread):
                     ):
                         continue
                     item: ScannedFile | None = ScannedFile(path, error=self.last_error)
-                elif seen.first(key) is not None:
+                elif seen.first(key) is not None or self._stopping():
                     continue
                 else:
                     item = self._read_file(path)
@@ -248,6 +256,8 @@ class FileScanWorker(QThread):
                     continue
                 if self.deduplicate and seen.remember(path, key) is not None:
                     continue
+                if self._stopping():
+                    break
                 pending.append(item)
                 if len(pending) == 64:
                     self._deliver(pending)

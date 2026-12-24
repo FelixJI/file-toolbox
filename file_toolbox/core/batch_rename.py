@@ -211,9 +211,12 @@ class FileRenameService(BaseOperationService):
         files: list[Path],
         operations: list[dict[str, Any]],
         cancel_check: Callable[[], bool] | None = None,
+        *,
+        unresolved: set[str] | None = None,
     ) -> PathMap[PlanEntry]:
         """核心计划状态决定可执行项,中文消息只用于展示。"""
-        confirmed = _confirmed_spellings(files, cancel_check)
+        available = [p for p in files if str(p) not in unresolved] if unresolved else files
+        confirmed = _confirmed_spellings(available, cancel_check)
 
         def destination(idx: int, file_path: Path) -> tuple[Path, Path]:
             original = file_path if str(file_path) in confirmed else source_spelling(file_path)
@@ -226,7 +229,7 @@ class FileRenameService(BaseOperationService):
                 raise ValueError("输出必须是非空文件名,不能包含路径")
             return file_path.parent / (name + original.suffix), original
 
-        return plan_sources(files, destination, cancel_check)
+        return plan_sources(files, destination, cancel_check, unresolved=unresolved)
 
     def _apply_single_operation(
         self,

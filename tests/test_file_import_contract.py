@@ -1400,3 +1400,34 @@ def test_rename_link_entry_cannot_hide_the_regular_file(isolated, tmp_path, monk
     assert page._ready_count == 1
     assert link.read_bytes() == b"link" and source.read_bytes() == b"original"
     page.close()
+
+
+@pytest.mark.parametrize("recursive", [False, True])
+def test_cancel_in_final_existing_selection_does_not_open_the_new_folder(
+    isolated, tmp_path, monkeypatch, recursive
+):
+    host = QWidget()
+    missing = tmp_path / "断开.txt"
+    worker = FileScanWorker(
+        1, [], tmp_path, recursive, lambda _: True, [missing], True, True, True, host
+    )
+    worker.recheck_existing = True
+    opened = []
+    realpath = os.path.realpath
+
+    def cancel(path, *args, **kwargs):
+        value = realpath(path, *args, **kwargs)
+        if str(path) == str(missing) and not kwargs.get("strict", False):
+            worker.cancel()
+        return value
+
+    def track(path, **kwargs):
+        opened.append(path)
+        return iter(())
+
+    monkeypatch.setattr(os.path, "realpath", cancel)
+    monkeypatch.setattr(Path, "walk" if recursive else "iterdir", track)
+    worker.run()
+    assert worker.cancellation_observed and not worker.scanned_count
+    assert not opened
+    host.close()

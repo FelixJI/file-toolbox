@@ -842,8 +842,9 @@ def test_cancel_while_strict_resolution_fails_does_not_retry_realpath(tmp_path, 
 
 
 @pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("failed_visit", [1, 2])
 def test_cancel_does_not_reintroduce_a_known_alias_with_a_failed_lookup(
-    tmp_path, monkeypatch, prefix
+    tmp_path, monkeypatch, prefix, failed_visit
 ):
     from file_toolbox.common import file_utils
 
@@ -858,7 +859,7 @@ def test_cancel_does_not_reintroduce_a_known_alias_with_a_failed_lookup(
 
     def offline(path):
         visits.append(path)
-        if visits.count(alias) == 2:
+        if visits.count(alias) == failed_visit:
             raise OSError("取消时目录已离线")
         return resolve(path)
 
@@ -923,3 +924,41 @@ def test_cancel_during_unresolved_comparison_does_not_stat_the_other_path(tmp_pa
     monkeypatch.setattr(Path, "stat", stop)
     list(unique_paths([first, second], lambda: bool(visited)))
     assert visited == [first]
+
+
+@pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("online_visit", [1, 2])
+@pytest.mark.parametrize("detached", [False, True])
+def test_known_alias_going_offline_still_points_to_the_original_selection(
+    tmp_path, monkeypatch, prefix, online_visit, detached
+):
+    from file_toolbox.common import file_utils
+
+    monkeypatch.chdir(tmp_path)
+    Path("交接").mkdir()
+    source = Path("甲.txt")
+    source.write_bytes(b"740")
+    alias = Path("离线入口") / source if detached else Path("交接") / ".." / source
+    resolve = file_utils.resolved_input
+    misses = [Path("缺件.txt")] if prefix else []
+    visits = []
+    duplicates = file_utils.DuplicateInputs()
+    missing = set()
+
+    def offline(path):
+        visits.append(path)
+        if path == alias:
+            if visits.count(alias) != online_visit:
+                raise OSError("入口断开")
+            # 模拟联接短暂恢复，下一次读取时实际目录又已不在。
+            return resolve(source if detached else path)
+        return resolve(path)
+
+    monkeypatch.setattr(file_utils, "resolved_input", offline)
+    paths = [*misses, source, alias, alias]
+    assert list(unique_paths(paths, on_duplicate=duplicates.record, unresolved=missing)) == [
+        *misses,
+        source,
+    ]
+    assert list(duplicates) == [(alias, source)] * 2
+    assert missing == set(map(str, misses))

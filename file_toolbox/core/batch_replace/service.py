@@ -17,7 +17,6 @@ from file_toolbox.common.file_utils import (
     format_file_size,
     resolved_input,
     unique_inputs,
-    unique_paths,
     verify_file_version,
 )
 from file_toolbox.common.history import JsonHistoryStore
@@ -149,11 +148,13 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
             result = PathMap[ReplacePreview]()
             office = False
             try:
-                for path in unique_paths(files, cancel_check):
-                    # 缺件后的输入可能已在预检中排队。取消后不再打开队列中的文件。
+                # 读正文之前先确定整批来源，避免预览前一项时补回的入口重复计数。
+                inputs = list(unique_inputs(files, cancel_check))
+                for path, key in inputs:
                     if cancel_check and cancel_check():
                         break
-                    result[path] = self._preview_file(path, operations, error)
+                    issue = "选定时文件不存在或无法访问，请核对后重新预览" if key is None else ""
+                    result[path] = self._preview_file(path, operations, error or issue)
                     office |= result[path]["estimated"]
             finally:
                 if office:
@@ -302,15 +303,15 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
                 unavailable.add(str(file_path))
 
         # 初选时两条缺件路径可能都不可解析。补回后，在分组和备份前按首次路径合并。
-        spellings = ResolvedSpellings()
+        spellings = ResolvedSpellings(cancel_check)
         seen: dict[str, Path] = {}
         for file_path, key in inputs:
+            if is_cancelled():
+                return 0, 0, errors
             if str(file_path) in unavailable:
                 files.append(file_path)
                 continue
             if key is None:
-                if is_cancelled():
-                    return 0, 0, errors
                 try:
                     key = resolved_input(file_path)
                 except OSError as exc:
@@ -318,6 +319,8 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
                     errors.append(f"{file_path}: 无法确认文件路径: {exc}")
                     continue
             key = spellings.key(key)
+            if is_cancelled():
+                return 0, 0, errors
             if key in seen:
                 observed.merge(file_path, seen[key])
                 continue
