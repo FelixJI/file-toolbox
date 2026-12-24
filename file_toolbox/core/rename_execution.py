@@ -133,10 +133,7 @@ def plan_mapping(
         detail = ""
         if not _same_parent(source, target):
             state, detail = PlanState.INVALID, "仅支持同目录内的重命名"
-        elif path_key(source) == path_key(target) or (
-            # 8.3 短名与长名的路径拼写不同。只承认本次核实的原名，不合并其它硬链接。
-            original is not None and original.name == target.name and stat.S_ISREG(info.st_mode)
-        ):
+        elif path_key(source) == path_key(target):
             state = PlanState.NOOP
         elif (
             not target.name
@@ -145,20 +142,19 @@ def plan_mapping(
             or not stat.S_ISREG(info.st_mode)
         ):
             state, detail = PlanState.INVALID, "仅支持同目录内普通文件的有效文件名"
-        elif str(target) in conflicts:
-            state, detail = PlanState.CONFLICT, conflicts[str(target)]
-        elif os.path.lexists(target):
-            state, detail = PlanState.CONFLICT, "目标已存在"
-            # 直接执行时只有映射，未携带规则预览核实的原名。只为已占用的候选补查。
+        elif (collision := conflicts.get(str(target))) or os.path.lexists(target):
+            # 直接执行只有映射。出现冲突时也要先确认是否仍为原名，包括 8.3 短名。
             if disk_sources is None:
                 try:
                     actual = source_spelling(source)
-                except (OSError, ValueError):
-                    pass  # 无法确认时仍拒绝已占用的目标。
-                else:
-                    if actual.name == target.name:
+                    if actual.name != source.name:
                         original = actual
-                        state, detail = PlanState.NOOP, ""
+                except (OSError, ValueError):
+                    original = None  # 无法确认时仍按冲突处理。
+            if original is not None and path_key(original) == path_key(target):
+                state = PlanState.NOOP
+            else:
+                state, detail = PlanState.CONFLICT, collision or "目标已存在"
         else:
             state = PlanState.READY
         result[source] = PlanEntry(target, state, detail, info, disk_source=original)

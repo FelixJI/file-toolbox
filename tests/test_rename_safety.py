@@ -524,6 +524,21 @@ def test_original_disk_name_is_not_a_collision_for_an_unchanged_short_name(tmp_p
                 assert errors == []
             else:
                 assert len(errors) == 1 and "目标已存在" in errors[0]
+    if os.name == "nt":
+        rule = {"type": "regex_replace", "params": {"pattern": "March", "replace": "march"}}
+        for path in (source, alias):
+            unchanged = service.plan_operations([path], [rule])
+            assert unchanged[path].state == PlanState.NOOP
+            assert service.execute_rename({path: unchanged[path].target}) == (0, [])
+
+    # 别的输入争用同一目标不应让原本无需改名的一行变成冲突。
+    rule = {"type": "regex_replace", "params": {"pattern": "April", "replace": "March"}}
+    for paths in ([alias, occupied], [occupied, alias]):
+        mixed = service.plan_operations(paths, [rule])
+        assert mixed[alias].state == PlanState.NOOP
+        assert mixed[occupied].state == PlanState.CONFLICT
+        count, errors = service.execute_rename({p: item.target for p, item in mixed.items()})
+        assert count == 0 and len(errors) == 1 and occupied.name in errors[0]
     assert sorted(p.name for p in tmp_path.iterdir()) == ["VAT-April.TxT", "VAT-March.TxT"]
     assert source.read_bytes() == occupied.read_bytes() == b"original"
 
