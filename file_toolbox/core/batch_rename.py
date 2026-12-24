@@ -4,7 +4,6 @@ import os
 import re
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import replace
 from datetime import datetime
 from enum import Enum
 from os import stat_result
@@ -236,11 +235,8 @@ class FileRenameService(BaseOperationService):
                 mapping[file_path] = file_path.parent / (name + original.suffix)
             except Exception as exc:
                 errors[file_path] = PlanEntry(file_path, PlanState.INVALID, str(exc))
-        plan = plan_mapping(mapping, cancel_check)
+        plan = plan_mapping(mapping, cancel_check, disk_sources=aliases)
         plan.update(errors)
-        for path, original in aliases.items():
-            if path in plan:
-                plan[path] = replace(plan[path], disk_source=original)
         return PathMap((path, plan[path]) for path in files if path in plan)
 
     def _apply_single_operation(

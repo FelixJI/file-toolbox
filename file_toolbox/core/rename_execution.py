@@ -108,7 +108,10 @@ def conflicting_paths(
 
 
 def plan_mapping(
-    mapping: Mapping[Path, Path], cancel_check: Callable[[], bool] | None = None
+    mapping: Mapping[Path, Path],
+    cancel_check: Callable[[], bool] | None = None,
+    *,
+    disk_sources: Mapping[Path, Path] | None = None,
 ) -> PathMap[PlanEntry]:
     """只允许原目录内普通文件改名;批内重复目标全部拒绝。"""
     conflicts = conflicting_paths(mapping.values(), cancel_check)
@@ -118,16 +121,22 @@ def plan_mapping(
     for source, target in mapping.items():
         if cancel_check and cancel_check():
             break
+        original = disk_sources.get(source) if disk_sources else None
         # 一次读取同时供普通文件检查、预览信息展示和执行前复核。
         try:
             info = source.stat(follow_symlinks=False)
         except (OSError, ValueError) as error:
-            result[source] = PlanEntry(target, PlanState.INVALID, f"无法读取文件（{error}）")
+            result[source] = PlanEntry(
+                target, PlanState.INVALID, f"无法读取文件（{error}）", disk_source=original
+            )
             continue
         detail = ""
         if not _same_parent(source, target):
             state, detail = PlanState.INVALID, "仅支持同目录内的重命名"
-        elif path_key(source) == path_key(target):
+        elif path_key(source) == path_key(target) or (
+            # 8.3 短名与长名的路径拼写不同。只承认本次核实的原名，不合并其它硬链接。
+            original is not None and original.name == target.name and stat.S_ISREG(info.st_mode)
+        ):
             state = PlanState.NOOP
         elif (
             not target.name
@@ -142,7 +151,7 @@ def plan_mapping(
             state, detail = PlanState.CONFLICT, "目标已存在"
         else:
             state = PlanState.READY
-        result[source] = PlanEntry(target, state, detail, info)
+        result[source] = PlanEntry(target, state, detail, info, disk_source=original)
     return result
 
 

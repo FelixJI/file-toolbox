@@ -486,3 +486,34 @@ def test_multiple_targets_in_independent_folders_keep_same_output_name(tmp_path)
     (record,) = store.get_records("rename")
     assert service.undo_record(record["id"]).count == 2
     assert [(d / "A.txt").read_bytes() for d in (left, right)] == [b"alpha", b"beta"]
+
+
+def test_original_disk_name_is_not_a_collision_for_an_unchanged_short_name(tmp_path, monkeypatch):
+    from file_toolbox.core import batch_rename
+
+    # 模拟支持短名的卷，其余预览逻辑及同目录已有目标检查均使用真实文件。
+    source = tmp_path / "VAT-March.TxT"
+    source.write_bytes(b"original")
+    alias = tmp_path / "VAT-MA~1.TXT"
+    occupied = tmp_path / "VAT-April.TxT"
+    occupied.hardlink_to(source)
+    stat = type(source).stat
+
+    def read_entry(path, *args, **kwargs):
+        return stat(source if str(path) == str(alias) else path, *args, **kwargs)
+
+    monkeypatch.setattr(type(source), "stat", read_entry)
+    monkeypatch.setattr(batch_rename, "source_spelling", lambda p: source if p == alias else p)
+    service = FileRenameService()
+    for replacement, state in [
+        ("March", PlanState.NOOP),
+        ("April", PlanState.CONFLICT),
+        ("June", PlanState.READY),
+    ]:
+        rule = {"type": "regex_replace", "params": {"pattern": "March", "replace": replacement}}
+        plan = service.plan_operations([alias], [rule])
+        assert list(map(str, plan)) == [str(alias)]
+        assert plan[alias].target.name == f"VAT-{replacement}.TxT"
+        assert plan[alias].state == state
+        assert plan[alias].disk_source.name == source.name
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["VAT-April.TxT", "VAT-March.TxT"]
