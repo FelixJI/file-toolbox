@@ -326,3 +326,40 @@ def test_recovered_unchanged_counts_once_even_if_nothing_to_write(page, extra):
     page.ui.btn_replan.click()
     wait_page(page)
     assert len(page._preview_plan) == 2 + int(extra)
+
+
+def test_recheck_preserves_real_source_when_invalid_link_was_selected_first(page, monkeypatch):
+    import os
+    import stat
+
+    source = Path("发票.txt")
+    link = Path("链接.txt")
+    old = Path("核-发票.txt")
+    other = Path("先完成.txt")
+    for path in (source, link, old, other):
+        path.write_text(path.name, encoding="utf-8")
+    inspect, resolve = Path.stat, Path.resolve
+
+    def linked(path, *args, **kwargs):
+        if path == link:
+            if kwargs.get("follow_symlinks", True):
+                return inspect(source, *args, **kwargs)
+            info = inspect(link, *args, **kwargs)
+            return os.stat_result((stat.S_IFLNK | 0o777, *info[1:]))
+        return inspect(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", linked)
+    monkeypatch.setattr(
+        Path, "resolve", lambda p, *a, **k: resolve(source if p == link else p, *a, **k)
+    )
+    prepare(page, [link, source, other], [{"type": "add_prefix", "params": {"text": "核-"}}])
+    apply(page)
+    assert Path("核-先完成.txt").read_text(encoding="utf-8") == other.name
+    old.rename("留存.txt")
+    refresh(page)
+    assert page._ready_count == 1
+    assert page._preview_plan[source].target == old
+    apply(page)
+    assert old.read_text(encoding="utf-8") == source.name
+    assert link.read_text(encoding="utf-8") == link.name
+    assert Path("留存.txt").read_text(encoding="utf-8") == old.name

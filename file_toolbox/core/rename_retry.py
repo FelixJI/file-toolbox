@@ -86,6 +86,6 @@ class RenameRemainder:
             blocked.update((str(path), str(first)))
 
         sources = [*self.completed, *self.unchanged, *self.pending]
-        for _ in unique_paths(sources, cancel_check, on_duplicate=overlap):
+        for _ in unique_paths(sources, cancel_check, on_duplicate=overlap, follow_file_links=False):
             pass
         return blocked
