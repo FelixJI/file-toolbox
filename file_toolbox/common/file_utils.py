@@ -342,6 +342,8 @@ class InputPaths:
             self._accepted[spelling] = duplicate
             return duplicate
         if key is None:
+            if self._cancel_check and self._cancel_check():
+                return None
             try:
                 canonical = path_spelling(os.path.realpath(path))
             except OSError:
@@ -430,18 +432,14 @@ def unique_inputs(
     *,
     on_duplicate: Callable[[Path, Path], None] | None = None,
     follow_file_links: bool = True,
-    on_resolved: Callable[[Path, str], str] | None = None,
 ) -> Iterator[tuple[Path, str | None]]:
-    """返回首次选择的来源。写入方可核对解析结果并保留改指前的归属。"""
+    """返回首次选择的来源及确认过的实际路径，缺件保留为未解析。"""
 
     def resolve(item: Path) -> str | None:
         try:
-            resolved = resolve_selection(item, follow_file_links, cancel_check)
+            return resolve_selection(item, follow_file_links, cancel_check)
         except OSError:
             return None
-        if resolved is not None and on_resolved is not None:
-            return on_resolved(item, resolved)
-        return resolved
 
     seen = InputPaths(cancel_check)
     pending: list[tuple[Path, str | None]] = []

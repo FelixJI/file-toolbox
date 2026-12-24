@@ -7,17 +7,14 @@ import threading
 from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
 from os import stat_result
-from os.path import samestat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, ClassVar
 
 from file_toolbox.common.base_operation import BaseOperationService
 from file_toolbox.common.file_utils import (
-    ResolvedSpellings,
     format_file_size,
     resolved_input,
-    unique_inputs,
     verify_file_version,
 )
 from file_toolbox.common.history import JsonHistoryStore
@@ -30,6 +27,7 @@ from file_toolbox.core.batch_replace.file_converter import FileConverterService
 from file_toolbox.core.batch_replace.handlers.excel_handler import ExcelHandler
 from file_toolbox.core.batch_replace.handlers.text_handler import TextHandler
 from file_toolbox.core.batch_replace.handlers.word_handler import WordHandler
+from file_toolbox.core.batch_replace.selection import SourceSelection
 from file_toolbox.core.batch_replace.types import (
     EXCEL_FORMATS,
     OFFICE_FORMATS,
@@ -41,111 +39,6 @@ from file_toolbox.core.batch_replace.types import (
     count_text_matches,
 )
 from file_toolbox.core.output_file import commit_numbered_output
-
-
-class _PreviewVersions:
-    """缺件补回后多行可能指向同一文件。任一已预览版本变化，都要重新确认。"""
-
-    def __init__(self, versions: Mapping[Path, stat_result | None] | None) -> None:
-        self._guarded = bool(versions)
-        # 临时核对只属于该入口。复选改指时不能用新件版本覆盖原来的稳定输入。
-        self._selected = PathMap[stat_result]()
-        self._failed: dict[str, str] = {}
-        self._peers: dict[tuple[int, int], list[Path]] | None = None
-        # 只有明确列在预览中的失败行能无版本重试。合并别名仍保留所有成功版本。
-        self._groups = PathMap[list[stat_result]](
-            (path, [info] if info is not None else []) for path, info in (versions or {}).items()
-        )
-
-    def merge(self, path: Path, first: Path) -> None:
-        if str(path) != str(first) and path in self._groups:
-            self._groups.setdefault(first, []).extend(self._groups.pop(path))
-
-    def bind(self, path: Path, resolved: str) -> None:
-        if self._guarded and path not in self._groups:
-            return  # 未经确认的输入仍由 expected 拒绝。
-        if not self._groups.get(path) and path not in self._selected:
-            self._selected[path] = Path(resolved).stat()
-
-    def select(
-        self, files: list[Path], cancel_check: Callable[[], bool] | None
-    ) -> list[tuple[Path, str | None]]:
-        # 先按接收顺序记录直接提交的原件，避免前面的路径核对推迟后续材料的版本确认。
-        for source in files:
-            if self._guarded:
-                if source not in self._groups:
-                    continue
-                if versions := self._groups[source]:
-                    self._selected[source] = versions[0]
-                    continue
-            if cancel_check and cancel_check():
-                return []
-            with contextlib.suppress(OSError):
-                self.bind(source, str(source))
-
-        # 首次缺件可以在扫描期间补回，此时仍应在交接前记录版本。
-        def bind_source(path: Path, key: str) -> str:
-            if cancel_check and cancel_check():
-                return key
-            try:
-                info = self._selected.get(path)
-                if info is not None and key != str(path.absolute()):
-                    if not samestat(info, Path(key).stat()):
-                        self._failed[str(path)] = "选定后文件已变化，请重新预览"
-                        return self._original_key(path, info, cancel_check)
-                else:
-                    self.bind(path, key)
-            except OSError as exc:
-                self._failed[str(path)] = f"无法核对源文件: {exc}"
-            return key
-
-        return list(
-            unique_inputs(files, cancel_check, on_duplicate=self.merge, on_resolved=bind_source)
-        )
-
-    def _original_key(
-        self, path: Path, info: stat_result, cancel_check: Callable[[], bool] | None
-    ) -> str:
-        """改指的入口不能占用新目标。仅在本批另有可核实的原件时，才与其共用归属。"""
-        fallback = str(path.absolute())
-        if info.st_nlink != 1 or not info.st_ino:
-            return fallback
-        # 只在改指后按同批信息缩小查找范围，不让一批断线入口反复遍历全部文件。
-        if self._peers is None:
-            self._peers = {}
-            for item, saved in self._selected.items():
-                self._peers.setdefault((saved.st_dev, saved.st_ino), []).append(item)
-        for other in self._peers.get((info.st_dev, info.st_ino), ()):
-            if str(other) == str(path):
-                continue
-            if cancel_check and cancel_check():
-                break
-            try:
-                key = resolved_input(other)
-                if cancel_check and cancel_check():
-                    break
-                if samestat(info, Path(key).stat()):
-                    return key
-            except OSError:
-                continue  # 不能把离线或同时改指的入口当成稳定原件。
-        return fallback
-
-    def selected(self, path: Path) -> stat_result | None:
-        """即使预览失败，已确认过的原件版本也须交给执行阶段。"""
-        return self._selected.get(path)
-
-    def expected(self, path: Path) -> stat_result | None:
-        versions = self._groups.get(path)
-        if self._guarded and versions is None:
-            raise OSError("文件不在已确认的预览中，请重新预览")
-        if error := self._failed.get(str(path)):
-            raise OSError(error)
-        if not versions:
-            return self._selected.get(path)
-        first = versions[0]
-        for other in versions[1:]:
-            verify_file_version(first, other)
-        return first
 
 
 class ContentReplaceService(BaseOperationService, LoggableMixin):
@@ -229,12 +122,10 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
             office = False
             try:
                 # 读正文之前先确定整批来源，避免预览前一项时补回的入口重复计数。
-                observed = _PreviewVersions(None)
-                inputs = observed.select(files, cancel_check)
-                for path, key in inputs:
+                observed = SourceSelection(None, cancel_check)
+                for path, issue in observed.select(files):
                     if cancel_check and cancel_check():
                         break
-                    issue = "选定时文件不存在或无法访问，请核对后重新预览" if key is None else ""
                     result[path] = self._preview_file(path, operations, error or issue, observed)
                     office |= result[path]["estimated"]
             finally:
@@ -244,7 +135,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
             return result
 
     def _preview_file(
-        self, path: Path, operations: list[dict[str, Any]], error: str, observed: _PreviewVersions
+        self, path: Path, operations: list[dict[str, Any]], error: str, observed: SourceSelection
     ) -> ReplacePreview:
         row = ReplacePreview(
             match_count=0,
@@ -349,7 +240,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         if error_msg:
             return 0, 0, [error_msg]
 
-        observed = _PreviewVersions(preview_stats)
+        observed = SourceSelection(preview_stats, cancel_check)
         success_count = 0
         total_replacements = 0
         errors: list[str] = []
@@ -357,7 +248,18 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         def is_cancelled() -> bool:
             return bool(cancel_check and cancel_check())
 
-        inputs = observed.select(files, cancel_check)
+        def late_lookup(path: Path) -> str:
+            # 两次解析仍离线的路径，在检查写入条件时也可能刚好接回。
+            if error := self._source_error(path):
+                raise OSError(error)
+            if is_cancelled():
+                raise InterruptedError("已取消")
+            try:
+                return resolved_input(path)
+            except OSError as exc:
+                raise OSError(f"无法确认文件路径: {exc}") from exc
+
+        inputs = observed.select(files, late_lookup)
         if not inputs:
             return 0, 0, []  # 首项之前已取消，不生成空历史。
         files = []
@@ -373,41 +275,13 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         docx_files: list[Path] = []
         xlsx_files: list[Path] = []
         text_files: list[Path] = []
-        unavailable: set[str] = set()
-        for file_path, _ in inputs:
+        for file_path, issue in inputs:
             if is_cancelled():
                 return 0, 0, errors
-            if error := self._source_error(file_path):
-                errors.append(f"{file_path}: {error}")
-                unavailable.add(str(file_path))
-
-        # 初选时两条缺件路径可能都不可解析。补回后，在分组和备份前按首次路径合并。
-        spellings = ResolvedSpellings(cancel_check)
-        seen: dict[str, Path] = {}
-        for file_path, key in inputs:
-            if is_cancelled():
-                return 0, 0, errors
-            if str(file_path) in unavailable:
-                files.append(file_path)
-                continue
-            if key is None:
-                try:
-                    key = resolved_input(file_path)
-                    if is_cancelled():
-                        return 0, 0, errors
-                    observed.bind(file_path, key)
-                except OSError as exc:
-                    files.append(file_path)
-                    errors.append(f"{file_path}: 无法确认文件路径: {exc}")
-                    continue
-            key = spellings.key(key)
-            if is_cancelled():
-                return 0, 0, errors
-            if key in seen:
-                observed.merge(file_path, seen[key])
-                continue
-            seen[key] = file_path
             files.append(file_path)
+            if error := issue or self._source_error(file_path):
+                errors.append(f"{file_path}: {error}")
+                continue
             suffix = file_path.suffix.lower()
             if suffix in WORD_FORMATS:
                 docx_files.append(file_path)
