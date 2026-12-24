@@ -1186,5 +1186,47 @@ def test_rename_restored_alias_only_takes_one_number(isolated, tmp_path, monkeyp
         undone = page._svc.undo_record(record["id"])
         assert undone.count == 2 and not undone.messages
         assert source.read_text() == "alpha" and second.read_text() == "beta"
+        assert sorted(p.name for p in tmp_path.glob("*.txt")) == ["Combo.txt", "第二件.txt"]
     finally:
         page.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 真实磁盘名和目录别名")
+def test_rename_preview_reuses_confirmed_leaf_names(isolated, tmp_path, monkeypatch):
+    from file_toolbox.gui.workers.file_scan_worker import ScannedFile
+
+    files = []
+    for name in ("甲", "乙"):
+        folder = tmp_path / name
+        folder.mkdir()
+        for i in range(12):
+            path = folder / f"流水-{i}.txt"
+            path.write_text(name)
+            files.append(path)
+    metadata = {p: ScannedFile.from_stat(p, p.stat()) for p in files}
+    parent = QWidget()
+    worker = RenamePreviewWorker(
+        FileRenameService(),
+        files,
+        [{"type": "add_number", "params": {"digits": 2}}],
+        metadata,
+        parent,
+    )
+    original = Path.resolve
+    lookups = []
+
+    def counted(path, *args, **kwargs):
+        lookups.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", counted)
+    results = []
+    worker.preview_ok.connect(lambda plan, rows: results.append((plan, rows)))
+    worker.run()
+    ((plan, rows),) = results
+    assert len(plan) == len(rows) == len(files)
+    assert [str(p) for p in plan] == list(map(str, files))
+    assert all(entry.state == rename_execution.PlanState.READY for entry in plan.values())
+    assert rows[0][0][0] == "甲/流水-0.txt" and rows[12][0][0] == "乙/流水-0.txt"
+    assert len(lookups) <= 2 and all(p in (tmp_path / "甲", tmp_path / "乙") for p in lookups)
+    parent.close()
