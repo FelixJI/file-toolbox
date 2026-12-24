@@ -18,10 +18,10 @@ from file_toolbox.gui.dialogs.invoice_tab import InvoiceTab  # noqa: E402
 
 
 @pytest.fixture
-def tab(app, tmp_path):
-    page = InvoiceTab()
-    page._history = JsonHistoryStore(tmp_path)
-    return page
+def tab(app, tmp_path, monkeypatch):
+    # InvoiceTab 构造时创建历史存储并交给服务，必须先切换目录。
+    monkeypatch.chdir(tmp_path)
+    return InvoiceTab()
 
 
 def _capture(monkeypatch, name):
@@ -84,7 +84,6 @@ def test_dedupe_only_conflict_lists_pending_and_blocks_export(tab, tmp_path, mon
 
 
 def test_mark_tab_separates_duplicates_from_pending_and_export_warns(tab, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
     clear = _batch(tmp_path / "clear", number="99990000000000000003", totals=("1130.00",) * 3)
     conflict = _batch(tmp_path / "conflict")
     tab._file_model.replace_paths([*clear, *conflict])
@@ -106,6 +105,9 @@ def test_mark_tab_separates_duplicates_from_pending_and_export_warns(tab, tmp_pa
     tab._export()
     assert len(infos) == 1 and infos[0][0] == "导出提醒"
     assert "另有 3 条待核对" in infos[0][1]
+    records = JsonHistoryStore().get_records("invoice")
+    assert len(records) == 1
+    assert records[0]["data"]["outputs"] == [str(tmp_path / "out" / "发票结果.xlsx")]
     with closing(load_workbook(tmp_path / "out" / "发票结果.xlsx")) as book:
         assert book.sheetnames == ["发票汇总", "明细清单", "待核对"]
         assert len(list(book["待核对"].values)) == 4
