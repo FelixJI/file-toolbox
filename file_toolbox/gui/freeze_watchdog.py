@@ -103,18 +103,34 @@ class FreezeWatchdog:
         self.monitor = _StallMonitor(log_file, threshold_s=threshold_s)
         self._heartbeat_interval_s = heartbeat_interval_s
 
-    def start(self, parent: QObject) -> None:
-        """启动心跳定时器与监视线程;parent 通常为 QApplication。
+        self._timer: QTimer | None = None
+        self._stopped = threading.Event()
 
-        监视线程为 daemon 且随进程退出,不提供停止接口(每次 GUI 进程仅启动一次)。
-        """
-        timer = QTimer(parent)
+    def start(self, parent: QObject) -> None:
+        """在 GUI 线程为本次会话启动心跳；parent 通常为 QApplication。"""
+        if self._timer is not None:
+            return
+        self._timer = timer = QTimer(parent)
         timer.setInterval(int(self._heartbeat_interval_s * 1000))
         timer.timeout.connect(self.monitor.beat)
+        timer.destroyed.connect(self._stopped.set)
         timer.start()
-        threading.Thread(target=self._watch_loop, name="freeze-watchdog", daemon=True).start()
+        threading.Thread(
+            target=_watch_loop,
+            args=(self.monitor, self._stopped),
+            name="freeze-watchdog",
+            daemon=True,
+        ).start()
 
-    def _watch_loop(self) -> None:  # pragma: no cover -- 真实线程循环
-        while True:
-            time.sleep(CHECK_INTERVAL_S)
-            self.monitor.check()
+    def stop(self) -> None:
+        """在 GUI 线程结束本次会话。已开始的转储可自行完成，关闭不等待日志 I/O。"""
+        if self._timer is None or self._stopped.is_set():
+            return
+        self._stopped.set()
+        self._timer.stop()
+        self._timer.deleteLater()
+
+
+def _watch_loop(monitor: _StallMonitor, stopped: threading.Event) -> None:
+    while not stopped.wait(CHECK_INTERVAL_S):
+        monitor.check()

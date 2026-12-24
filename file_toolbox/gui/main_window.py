@@ -1271,25 +1271,28 @@ def run_gui(*, selftest_driver: Callable[[QApplication], int] | None = None) -> 
     t0 = time.perf_counter()
     app = QApplication.instance() or QApplication(sys.argv)
     _logger.info("QApplication 就绪 耗时=%.0fms", (time.perf_counter() - t0) * 1000)
-    watchdog.start(app)
-    guard = SingleInstanceGuard(server_name_for(current_data_root()))
-    if not guard.acquire():
-        # 重复启动:激活既有实例窗口后本进程退出,避免两个 GUI 抢写同一份
-        # settings/历史,也避免用户看到"程序打开了两次"。
-        _logger.info("检测到已运行的 GUI 实例,本次启动退出")
-        return
-    if selftest_driver is not None:
-        # 成品自测:真实 QApplication/watchdog/guard 已就绪,场景由 driver 在
-        # 真实事件循环中驱动;退出码由 driver 结果决定(经 sys.exit 生效)。
-        _logger.info("selftest 驱动接管主循环")
-        sys.exit(selftest_driver(cast("QApplication", app)))
-    t0 = time.perf_counter()
-    win = MainWindow()
-    guard.activateRequested.connect(lambda: _activate_window(win))
-    _logger.info("主窗口构造完成 耗时=%.0fms", (time.perf_counter() - t0) * 1000)
-    win.show()
-    _logger.info("进入事件循环")
-    sys.exit(app.exec())
+    try:
+        watchdog.start(app)
+        guard = SingleInstanceGuard(server_name_for(current_data_root()))
+        if not guard.acquire():
+            # 重复启动:激活既有实例窗口后本进程退出,避免两个 GUI 抢写同一份
+            # settings/历史,也避免用户看到"程序打开了两次"。
+            _logger.info("检测到已运行的 GUI 实例,本次启动退出")
+            return
+        if selftest_driver is not None:
+            # 成品自测:真实 QApplication/watchdog/guard 已就绪,场景由 driver 在
+            # 真实事件循环中驱动;退出码由 driver 结果决定(经 sys.exit 生效)。
+            _logger.info("selftest 驱动接管主循环")
+            sys.exit(selftest_driver(cast("QApplication", app)))
+        t0 = time.perf_counter()
+        win = MainWindow()
+        guard.activateRequested.connect(lambda: _activate_window(win))
+        _logger.info("主窗口构造完成 耗时=%.0fms", (time.perf_counter() - t0) * 1000)
+        win.show()
+        _logger.info("进入事件循环")
+        sys.exit(app.exec())
+    finally:
+        watchdog.stop()
 
 
 if __name__ == "__main__":  # pragma: no cover

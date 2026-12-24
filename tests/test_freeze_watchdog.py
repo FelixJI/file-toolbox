@@ -1,5 +1,6 @@
 """FreezeWatchdog/_StallMonitor 的单元测试(注入假时钟与假转储器,不制造真冻结)。"""
 
+import threading
 import time
 from pathlib import Path
 
@@ -7,6 +8,7 @@ import pytest
 
 pytest.importorskip("PySide6.QtCore")
 
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QTimer
 from PySide6.QtWidgets import QApplication
 
 from file_toolbox.gui.freeze_watchdog import FreezeWatchdog, _StallMonitor
@@ -105,11 +107,123 @@ def test_dump_failure_swallowed(tmp_path: Path):
     assert "恢复响应" in content
 
 
+def _watchers():
+    return {t for t in threading.enumerate() if t.name == "freeze-watchdog"}
+
+
+def _active_timers(app):
+    return {
+        timer for timer in app.findChildren(QTimer) if timer.parent() is app and timer.isActive()
+    }
+
+
 def test_watchdog_start_feeds_heartbeat_via_timer(app, tmp_path: Path):
     wd = FreezeWatchdog(tmp_path / "watch.log", threshold_s=3600.0, heartbeat_interval_s=0.01)
+    initial = _watchers()
+    timers = _active_timers(app)
     wd.start(app)
-    before = wd.monitor._last_beat
-    for _ in range(30):
-        app.processEvents()
-        time.sleep(0.005)
-    assert wd.monitor._last_beat > before
+    try:
+        (worker,) = _watchers() - initial
+        before = wd.monitor._last_beat
+        for _ in range(30):
+            app.processEvents()
+            time.sleep(0.005)
+        assert wd.monitor._last_beat > before
+    finally:
+        wd.stop()
+    worker.join(timeout=1)
+    assert not worker.is_alive()
+    assert not _active_timers(app) - timers
+    at_stop = wd.monitor._last_beat
+    time.sleep(0.025)
+    app.processEvents()
+    assert wd.monitor._last_beat == at_stop
+
+
+@pytest.mark.parametrize("mode", ["secondary", "selftest", "error", "window"])
+def test_gui_session_releases_watchdog(app, tmp_path, monkeypatch, mode):
+    from unittest.mock import MagicMock
+
+    from file_toolbox.gui import main_window
+    from file_toolbox.gui.single_instance import SingleInstanceGuard
+
+    initial = _watchers()
+    timers = _active_timers(app)
+    started = []
+
+    def active():
+        (worker,) = _watchers() - initial
+        assert _active_timers(app) - timers
+        started.append(worker)
+        return 17
+
+    def driver(qapp):
+        assert qapp is app
+        code = active()
+        if mode == "error":
+            raise ValueError("driver failed")
+        return code
+
+    def acquire(self):
+        if mode == "secondary":
+            active()
+            return False
+        return True
+
+    monkeypatch.setattr(main_window, "configure_logging", lambda *, mode: tmp_path / "log")
+    monkeypatch.setattr(SingleInstanceGuard, "acquire", acquire)
+    monkeypatch.setattr(main_window, "MainWindow", MagicMock)
+    monkeypatch.setattr(app, "exec", active)
+    for _ in range(2):
+        if mode == "secondary":
+            main_window.run_gui()
+        elif mode == "error":
+            with pytest.raises(ValueError, match="driver failed"):
+                main_window.run_gui(selftest_driver=driver)
+        else:
+            with pytest.raises(SystemExit) as exc:
+                main_window.run_gui(selftest_driver=driver if mode == "selftest" else None)
+            assert exc.value.code == 17
+        assert not _active_timers(app) - timers
+        started.pop().join(timeout=1)
+        assert not _watchers() - initial
+
+
+def test_watchdog_parent_destroyed_before_stop(app, tmp_path):
+    parent = QObject()
+    wd = FreezeWatchdog(tmp_path / "watch.log")
+    initial = _watchers()
+    wd.start(parent)
+    (worker,) = _watchers() - initial
+    parent.deleteLater()
+    QCoreApplication.sendPostedEvents(parent, QEvent.Type.DeferredDelete)
+    worker.join(timeout=1)
+    assert not worker.is_alive()
+    wd.stop()
+
+
+def test_stop_does_not_wait_for_busy_watcher(app, tmp_path, monkeypatch):
+    from file_toolbox.gui import freeze_watchdog
+
+    entered, release = threading.Event(), threading.Event()
+    checks = []
+
+    def busy():
+        entered.set()
+        checks.append(release.wait(3))
+
+    wd = FreezeWatchdog(tmp_path / "watch.log")
+    monkeypatch.setattr(freeze_watchdog, "CHECK_INTERVAL_S", 0.005)
+    monkeypatch.setattr(wd.monitor, "check", busy)
+    initial = _watchers()
+    wd.start(app)
+    (worker,) = _watchers() - initial
+    try:
+        assert entered.wait(1)
+        wd.stop()
+        wd.stop()
+    finally:
+        release.set()
+        worker.join(timeout=1)
+    assert not worker.is_alive()
+    assert checks == [True]
