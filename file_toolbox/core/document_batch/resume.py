@@ -150,13 +150,20 @@ def _affected_sources(
             for ref in evidence.members:
                 reasons.setdefault(ref, "与新增或改动材料同名或同内容")
     # 编号和标题可直接从扫描取得，即使因高频、比较上限或缺少正文没有生成比较对。
-    keys = {doc.scan.source: number_and_title(doc.scan) for doc in report.documents}
+    keys: dict[SourceRef, tuple[str, str, str]] = {}
+    for document in report.documents:
+        ref = document.scan.source
+        number, title = number_and_title(document.scan)
+        # 规则标题已合并空白，跨格式回退到干名时按同样方式比较。人工标题不遮蔽原名。
+        stem = PurePosixPath(ref.relative_path).stem.casefold()
+        keys[ref] = number, " ".join(title.split()), " ".join(stem.split())
     numbers = {keys[ref][0] for ref in changed}
     titles = {keys[ref][1] for ref in changed}
-    for ref, (number, title) in keys.items():
+    stems = {keys[ref][2] for ref in changed}
+    for ref, (number, title, stem) in keys.items():
         if number and number in numbers:
             reasons.setdefault(ref, "与新增或改动材料编号相同")
-        elif title and title in titles:
+        elif (title and title in titles) or (stem and stem in stems):
             reasons.setdefault(ref, "与新增或改动材料标题或文件干名相同")
     weak = []
     for pair in report.comparisons:

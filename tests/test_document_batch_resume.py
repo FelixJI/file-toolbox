@@ -352,3 +352,34 @@ def test_shortened_summary_alone_does_not_reset_an_unrelated_choice(tmp_path, re
     assert plan.decisions.groups[0] == (reviewed.groups[0] if keep else DecisionGroup((old,)))
     assert plan.decisions.manual_reviews == (reviewed.manual_reviews if keep else ())
     assert plan.weak_matches == (((old, new),) if keep else ())
+
+
+@pytest.mark.parametrize(
+    ("name", "title"),
+    [
+        ("采购　合同.txt", "采购　合同"),
+        ("本月.txt", "采购  合同"),
+        ("采购　合同.txt", "采购合同别名"),
+    ],
+)
+def test_resume_compares_stems_even_when_only_one_format_has_a_rule_title(tmp_path, name, title):
+    roots = RootMap({"a": tmp_path / "来源"})
+    roots.paths["a"].mkdir()
+    old = SourceRef("a", name)
+    roots.path_for(old).write_text("已签章版本", encoding="utf-8")
+    rules = NamingRules(manual={old: {"title": title}})
+    report = ReviewSession().build(roots, rules=rules)
+    reviewed = replace(
+        draft_decisions(report),
+        groups=(DecisionGroup((old,), "reviewed", old),),
+        manual_reviews=(ManualReview(old, "present"),),
+    )
+    path = tmp_path / "旧决定.json"
+    write_decisions(path, report, reviewed)
+    new = SourceRef("a", "采购　合同.doc")
+    roots.path_for(new).write_bytes(b"legacy")
+    fresh = ReviewSession().build(roots, rules=rules)
+    plan = resume_decisions(path, fresh)
+    assert plan.decisions.groups == (DecisionGroup((old,)), DecisionGroup((new,)))
+    assert plan.cleared_reviews == 1
+    assert any(change.source == old and "干名" in change.reason for change in plan.changes)
