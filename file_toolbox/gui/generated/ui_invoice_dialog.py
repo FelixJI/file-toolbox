@@ -36,6 +36,8 @@ HEADERS = [
     "价税合计",
     "来源",
     "解析方式",
+    "状态",
+    "核对说明",
 ]
 
 
@@ -144,5 +146,12 @@ class Ui_InvoiceDialog:
         self.table = QTableView(InvoiceDialog)
         self.table.setObjectName("table")
         self.table.setModel(FileTableModel(list(HEADERS), self.table))
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        metrics = self.table.fontMetrics()
+        # 保留 20 位票号的尾数，说明列占用余下宽度；窄窗口允许水平滚动。
+        self.table.setColumnWidth(0, metrics.horizontalAdvance("0" * 20) + 16)
+        for column, chars in enumerate((9, 8, 8, 8, 7, 9, 6, 5, 14), 1):
+            self.table.setColumnWidth(column, metrics.horizontalAdvance("票") * chars)
+        header.setStretchLastSection(True)
         layout.addWidget(self.table, stretch=1)

@@ -72,6 +72,35 @@ def plan_exports(output_path: Path, fmt: str, json_path: Path | None = None) -> 
     return _available(excel, report)
 
 
+def _source_labels(files: list[Path]) -> dict[Path, str]:
+    """来源标签默认只取文件名;不同目录的同名文件用最少的尾部目录区分,不输出绝对路径。"""
+    by_name: dict[str, list[Path]] = {}
+    for fp in dict.fromkeys(Path(f) for f in files):
+        by_name.setdefault(fp.name, []).append(fp)
+    labels: dict[Path, str] = {}
+    for paths in by_name.values():
+        if len(paths) < 2:
+            labels[paths[0]] = paths[0].name
+            continue
+        # 尾部完全相同才需要区分盘符或共享根。调换导入顺序不能改变来源标签。
+        tails: dict[tuple[str, ...], list[Path]] = {}
+        for path in paths:
+            parts = path.parts[1:] if path.anchor else path.parts
+            tails.setdefault(parts, []).append(path)
+        depth = 1
+        while depth < max(map(len, tails)) and len({tail[-depth:] for tail in tails}) < len(tails):
+            depth += 1
+        for tail, sources in tails.items():
+            label = "/".join(tail[-depth:])
+            for path in sources:
+                if len(sources) == 1:
+                    labels[path] = label
+                else:
+                    root = path.anchor.replace("\\", "/") or "相对路径"
+                    labels[path] = f"[{root}] {label}"
+    return labels
+
+
 class InvoiceService:
     """发票识别编排服务:解析文件 -> 去重 -> 导出。"""
 
@@ -93,7 +122,9 @@ class InvoiceService:
     ) -> ParseResult:
         """解析文件列表,应用去重,返回 ParseResult。
 
-        单个文件解析失败进 failed,不中断整体。
+        单个文件解析失败进 failed,不中断整体。待核对(缺票号或同号字段冲突)的整组
+        进入 pending:dedupe 下不混入 invoices 也不计入 duplicates,mark 下仍保留在 invoices。
+        不同目录的同名文件以最少的尾部目录区分来源,不输出绝对路径。
 
         Args:
             files: 待解析文件列表。
@@ -105,23 +136,29 @@ class InvoiceService:
         """
         invoices: list[Invoice] = []
         failed: list[FailedFile] = []
+        labels = _source_labels(files)
         total = len(files)
         for idx, fp in enumerate(files):
             if cancel_check is not None and cancel_check():
                 break
+            path = Path(fp)
             try:
-                inv = parse_invoice(Path(fp), source_file=Path(fp).name)
+                inv = parse_invoice(path, source_file=labels[path])
                 invoices.append(inv)
             except UnsupportedFormatError as e:
-                failed.append(FailedFile(file=Path(fp).name, reason=str(e)))
+                failed.append(FailedFile(file=labels[path], reason=str(e)))
             except Exception as e:  # noqa: BLE001 - 解析意外错误也记为失败
                 _logger.exception("发票文件解析异常 file=%s", fp)
-                failed.append(FailedFile(file=Path(fp).name, reason=f"{type(e).__name__}: {e}"))
+                failed.append(FailedFile(file=labels[path], reason=f"{type(e).__name__}: {e}"))
             if progress_callback is not None:
                 progress_callback(idx + 1, total)
 
         kept, dups = dedupe_invoices(invoices, dedupe_strategy)
-        return ParseResult(invoices=kept, duplicates=dups, failed=failed)
+        pending = [inv for inv in kept if inv.review_reason]
+        if dedupe_strategy != MARK:
+            # dedupe 下待核对整组不混入可用汇总;mark 保留全部
+            kept = [inv for inv in kept if not inv.review_reason]
+        return ParseResult(invoices=kept, duplicates=dups, failed=failed, pending=pending)
 
     def export(
         self,
@@ -149,7 +186,7 @@ class InvoiceService:
             targets = plan_exports(output_path, fmt, json_path)
             if fmt in ("excel", "both"):
                 target = targets[0]
-                written.append(export_excel(result.invoices, target))
+                written.append(export_excel(result.invoices, target, pending=result.pending))
             if fmt in ("json", "both"):
                 target = targets[-1]
                 paired = (
@@ -162,7 +199,12 @@ class InvoiceService:
                     target = written[0].with_suffix(target.suffix)
                 written.append(
                     export_json(
-                        result.invoices, target, dedupe_strategy, result.failed, paired=paired
+                        result.invoices,
+                        target,
+                        dedupe_strategy,
+                        result.failed,
+                        paired=paired,
+                        pending=result.pending,
                     )
                 )
             if self._history_store is not None:

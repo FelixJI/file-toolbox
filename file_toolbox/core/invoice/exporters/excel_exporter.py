@@ -1,8 +1,11 @@
 """Excel 双 Sheet 导出。Sheet1 发票汇总(一行一发票),Sheet2 明细清单(一行一明细)。
 
-重复行(is_duplicate=True)标浅黄底。openpyxl 延迟导入,缺依赖给友好提示。
+重复行(is_duplicate=True)标浅黄底。仅存在待核对(缺票号或同号字段冲突)时追加
+Sheet「待核对」:逐票列出原件来源、矛盾字段与可比金额,便于回原件核对。openpyxl 延迟导入,
+缺依赖给友好提示。
 """
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from file_toolbox.core.invoice.types import Invoice
@@ -52,6 +55,35 @@ _DETAIL_HEADERS = [
     "税额",
 ]
 
+# 待核对清单列:定位原件 + 原因 + 可核对字段
+_PENDING_HEADERS = [
+    "发票号码",
+    "来源文件",
+    "解析方式",
+    "待核对原因",
+    "开票日期",
+    "销售方税号",
+    "购买方税号",
+    "不含税金额",
+    "税额",
+    "价税合计",
+]
+
+
+def _pending_row(inv: Invoice) -> list[str]:
+    return [
+        inv.invoice_number,
+        inv.source_file,
+        inv.parse_method,
+        inv.review_reason,
+        inv.issue_date,
+        inv.seller_tax_id,
+        inv.buyer_tax_id,
+        inv.amount_without_tax,
+        inv.tax_amount,
+        inv.amount_with_tax,
+    ]
+
 
 def _summary_row(inv: Invoice) -> list[str]:
     return [
@@ -84,8 +116,10 @@ def _append_invoice_row(ws: Worksheet, values: list[str], is_duplicate: bool) ->
     ws.append(cells)
 
 
-def export_excel(invoices: list[Invoice], output_path: Path) -> Path:
-    """导出为双 Sheet Excel。返回输出路径。"""
+def export_excel(
+    invoices: list[Invoice], output_path: Path, *, pending: Sequence[Invoice] = ()
+) -> Path:
+    """导出为双 Sheet Excel;有待核对时追加「待核对」页。返回输出路径。"""
     output_path = Path(output_path)
     if output_path.is_dir():
         raise IsADirectoryError("同名文件夹已存在，请换一个导出位置。")
@@ -118,5 +152,12 @@ def export_excel(invoices: list[Invoice], output_path: Path) -> Path:
                 ],
                 inv.is_duplicate,
             )
+
+    # 待核对清单:正常结果沿用原双 Sheet 结构,仅异常时新增
+    if pending:
+        ws3 = wb.create_sheet("待核对")
+        ws3.append(_PENDING_HEADERS)
+        for inv in pending:
+            _append_invoice_row(ws3, _pending_row(inv), False)
 
     return write_numbered_output(output_path, wb.save)
