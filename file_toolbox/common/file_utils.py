@@ -130,6 +130,36 @@ def resolved_input(path: Path) -> str:
     return str(path.resolve())
 
 
+class InputPaths:
+    """把输入关联到首次选择。仅在解析失败时才按原路径拼写匹配已知别名。"""
+
+    def __init__(self) -> None:
+        self._resolved: dict[str, Path] = {}
+        self._offline: dict[str, Path] = {}
+        self._spellings: dict[str, Path] = {}
+
+    def contains(self, key: str) -> bool:
+        return key in self._resolved
+
+    def remember(self, path: Path, key: str | None) -> Path | None:
+        """登记实际接受的路径，返回它之前的首次输入。允许同批中路径重新可读。"""
+        spelling = os.path.normcase(path.absolute())
+        if key is None:
+            first = self._spellings.get(spelling)
+            self._offline[spelling] = first or path
+        else:
+            canonical = os.path.normcase(key)
+            first = (
+                self._resolved.get(key)
+                or self._offline.get(spelling)
+                or self._offline.get(canonical)
+            )
+            self._resolved[key] = first or path
+            self._spellings.setdefault(canonical, first or path)
+        self._spellings.setdefault(spelling, first or path)
+        return first
+
+
 def unique_paths(
     paths: Iterable[Path],
     cancel_check: Callable[[], bool] | None = None,
@@ -137,17 +167,16 @@ def unique_paths(
     on_duplicate: Callable[[Path, Path], None] | None = None,
 ) -> Iterator[Path]:
     """保留首次输入。可选回调依次收到重复项及其首次路径，无法解析的交由逐文件检查。"""
-    seen: dict[str, Path] = {}
+    seen = InputPaths()
     for path in paths:
         if cancel_check and cancel_check():
             return
         try:
             key = resolved_input(path)
         except OSError:
-            key = str(path.absolute())
-        first = seen.get(key)
+            key = None
+        first = seen.remember(path, key)
         if first is None:
-            seen[key] = path
             yield path
         elif on_duplicate is not None:
             on_duplicate(path, first)

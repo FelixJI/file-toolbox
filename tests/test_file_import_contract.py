@@ -1106,3 +1106,27 @@ def test_drop_replace_retains_each_preview_version_through_worker(isolated, tmp_
     assert [first.read_text(), second.read_text()] == ["changed-after-preview", "betaa"]
     assert [p.read_bytes() for p in page._svc._backup_dir.iterdir()] == [b"beta"]
     page.close()
+
+
+def test_import_recovered_existing_file_is_not_appended(isolated, tmp_path, monkeypatch):
+    page = MarkdownConvertTab()
+    source = tmp_path / "Summary.md"
+    source.write_text("one")
+    page._file_model.replace_paths([source])
+    original = Path.resolve
+    calls = 0
+
+    def resolve(path, *args, **kwargs):
+        nonlocal calls
+        if path == source:
+            calls += 1
+            if calls == 1:
+                raise OSError("原件暂时离线")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    page._add_paths([source])
+    wait_page(page)
+    assert page._files == [source]
+    assert "原件暂时离线" in page.ui.lbl_status.text()
+    page.close()

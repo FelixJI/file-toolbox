@@ -1,5 +1,6 @@
 """来源第一次出现的位置、实际路径和逐行结果在多个入口之间保持一致。"""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -87,3 +88,33 @@ def test_import_office_preparation_forwards_each_source_version(tmp_path, monkey
     rules = [{"type": "simple_replace", "params": {"find": "x", "replace": "xx"}}]
     assert svc.execute_replace(files, rules, keep_backup=False) == (0, 0, [])
     assert received == [(str(files[0]), 1), (str(files[1]), 2)]
+
+
+@pytest.mark.parametrize("fail_at", [1, 2])
+def test_import_resolution_recovers_without_replacing_twice(tmp_path, monkeypatch, fail_at):
+    monkeypatch.chdir(tmp_path)
+    source = Path("Combo.txt")
+    source.write_text("old", encoding="utf-8")
+    alias = Path("COMBO.txt") if os.name == "nt" else source
+    original = Path.resolve
+    calls = 0
+
+    def offline_once(path, *args, **kwargs):
+        nonlocal calls
+        if path.name.lower() == "combo.txt":
+            calls += 1
+            if calls == fail_at:
+                raise OSError("临时离线")
+        return original(path, *args, **kwargs)
+
+    svc = ContentReplaceService()
+    rules = [{"type": "simple_replace", "params": {"find": "old", "replace": "old-new"}}]
+    monkeypatch.setattr(Path, "resolve", offline_once)
+    inputs = [alias, source.absolute(), alias]
+    duplicates = []
+    kept = unique_paths(inputs, on_duplicate=lambda p, first: duplicates.append(str(first)))
+    assert list(map(str, kept)) == [str(alias)] and duplicates == [str(alias), str(alias)]
+    calls = 0
+    assert svc.execute_replace(inputs, rules) == (1, 1, [])
+    assert source.read_text(encoding="utf-8") == "old-new"
+    assert [p.read_bytes() for p in svc._backup_dir.iterdir()] == [b"old"]

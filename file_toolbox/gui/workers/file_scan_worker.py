@@ -12,7 +12,12 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QWidget
 
-from file_toolbox.common.file_utils import format_file_size, is_pdf_staging_dir, resolved_input
+from file_toolbox.common.file_utils import (
+    InputPaths,
+    format_file_size,
+    is_pdf_staging_dir,
+    resolved_input,
+)
 
 
 @dataclass(frozen=True)
@@ -142,26 +147,26 @@ class FileScanWorker(QThread):
     def run(self) -> None:
         pending: list[ScannedFile] = []
         try:
-            seen: set[str] = set()
+            seen = InputPaths()
             for path in self.existing if self.deduplicate else ():
                 if self._stopping():
                     return
-                seen.add(self._key(path) or os.path.normcase(path))
+                seen.remember(path, self._key(path))
             for path in self._candidates():
                 if self._stopping():
                     break
                 if not self.supported(path):
                     continue
                 key = self._key(path)
-                if key is None or key in seen:
+                if key is None or seen.contains(key):
                     continue
                 item = self._read_file(path)
                 if self._stopping():
                     break
                 if item is None:
                     continue
-                if self.deduplicate:
-                    seen.add(key)
+                if self.deduplicate and seen.remember(path, key) is not None:
+                    continue
                 pending.append(item)
                 if len(pending) == 64:
                     self._deliver(pending)
