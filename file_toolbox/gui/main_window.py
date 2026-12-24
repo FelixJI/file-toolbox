@@ -764,6 +764,8 @@ class MainWindow(QMainWindow):
         from file_toolbox.gui.dialogs.history_dialog import HistoryDialog
 
         dlg = HistoryDialog(self._history, tool, self)
+        if tool == "rename":
+            dlg.rename_page = self._rename_tab
         dlg.exec()
 
     # --- 自更新槽方法 ---

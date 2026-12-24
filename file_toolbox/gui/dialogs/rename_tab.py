@@ -20,6 +20,7 @@ from file_toolbox.core.rename_template import RenameTemplateService
 from file_toolbox.gui.controllers.rename_controller import RenameController
 from file_toolbox.gui.dialogs.operation_dialog import OperationDialog
 from file_toolbox.gui.generated.ui_rename_dialog import Ui_FileRenamerDialog
+from file_toolbox.gui.rename_undo import UndoSelection, restored_selection
 from file_toolbox.gui.task_lifecycle import cancellation_observed
 from file_toolbox.gui.workers.file_scan_worker import ScannedFile
 from file_toolbox.gui.workers.rename_worker import RenameExecuteWorker, RenamePreviewWorker
@@ -285,6 +286,36 @@ class FileRenamerDialog(OperationDialog):
             else:
                 metadata[path] = info
         self._file_metadata = metadata
+
+    def can_undo_rename(self) -> bool:
+        return self.isEnabled() and not self._task.busy and not self._import_pending
+
+    def apply_history_undo(self, selection: UndoSelection, outcome: RenameResult) -> str:
+        """任务结束后才允许撤销。进度保存失败时，已完成的改名仍然生效。"""
+        if not selection.matched and not selection.uncertain:
+            return ""
+        self._preview_timer.stop()
+        self._preview_pending = False
+        updated, count = restored_selection(self.selected_files, selection, outcome.successful)
+        removed = len(self.selected_files) - len(updated)
+        if count:
+            # 元数据来自撤销前的文件，重新预览后再显示新路径的实际读数。
+            self._file_metadata.clear()
+            self._file_model.replace_paths(updated)
+            notice = f"已同步撤销后的 {count} 个文件。"
+            if removed:
+                notice += f"已合并 {removed} 个重复项。"
+        else:
+            self._clear_preview()
+            notice = "当前列表未更改。"
+        if selection.uncertain:
+            notice += f"{len(selection.uncertain)} 个同名入口无法核实，请核对后重新选择。"
+        else:
+            notice += "请核对列表并重新预览。"
+        self.ui.preview_hint.setText(notice)
+        if selection.uncertain:
+            notice += "\n首个无法核实的入口：" + str(selection.uncertain[0])
+        return notice
 
     def _show_history(self) -> None:
         records = self._history.get_records("rename")

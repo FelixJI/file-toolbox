@@ -6,7 +6,8 @@ history_key/summary 回调,本对话框不按工具写摘要分支。rename 历�
 其余工具操作不可逆，仅展示记录。
 """
 
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtWidgets import (
     QDialog,
@@ -22,6 +23,10 @@ from PySide6.QtWidgets import (
 from file_toolbox.common import tool_registry
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.core.batch_rename import FileRenameService
+from file_toolbox.gui.rename_undo import match_selection
+
+if TYPE_CHECKING:
+    from file_toolbox.gui.dialogs.rename_tab import FileRenamerDialog
 
 
 def _summary_label(tool: str, data: dict[str, Any]) -> str:
@@ -51,6 +56,7 @@ class HistoryDialog(QDialog):
         self._tool = tool
         # rename 专属撤销(既有特例):由核心校验并恢复尚未撤销的文件。
         self._undoable = tool == "rename"
+        self.rename_page: FileRenamerDialog | None = None
 
         layout = QVBoxLayout(self)
         self.list_widget = QListWidget()
@@ -121,10 +127,30 @@ class HistoryDialog(QDialog):
         if reply != QMessageBox.StandardButton.Yes:
             return
 
+        # 确认框内也可能启动预览。直到任务真实结束，才允许在同一份清单上撤销。
+        page = self.rename_page
+        if page is not None and not page.can_undo_rename():
+            QMessageBox.information(
+                self, "暂时无法撤销", "请等重命名页的任务结束或页面恢复可用后，再次选择撤销。"
+            )
+            return
+        # Windows 短名和目录别名只能在文件仍在原处时核实。
+        selection = None
+        if page is not None and isinstance(remaining, list):
+            targets = (
+                Path(rename_map[key])
+                for key in remaining
+                if isinstance(key, str) and isinstance(rename_map.get(key), str)
+            )
+            selection = match_selection(page.selected_files, targets)
         svc = FileRenameService(self._history)
         outcome = svc.undo_record(rid)
         count, errors = outcome.count, outcome.messages
         msg = f"已反向重命名 {count} 个文件。"
+        if page is not None and selection is not None:
+            notice = page.apply_history_undo(selection, outcome)
+            if notice:
+                msg += "\n" + notice
         if errors:
             msg += "\n部分失败:\n" + "\n".join(errors)
         QMessageBox.information(self, "撤销结果", msg)
