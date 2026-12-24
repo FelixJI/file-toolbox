@@ -305,3 +305,27 @@ def test_lookalike_roots_stay_distinct_for_preview_confirm_and_direct_calls(tmp_
     ):
         assert not svc.create_folders(items, root=str(root)).success
         assert not other.joinpath(*levels).exists() and not (other / "越界").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 默认卷的目录名比较规则")
+@pytest.mark.parametrize(
+    ("left", "right"), [("AΣ?部", "Aσ*部"), ("AΣ部", "Aς部"), ("İ", "i\u0307")]
+)
+def test_plan_matches_disk_spelling_before_creating_children(tmp_path, left, right):
+    reference = tmp_path / "比对"
+    expected_left = reference / left.replace("?", "_")
+    expected_right = reference / right.replace("*", "_")
+    expected_left.mkdir(parents=True)
+    overlap = expected_right.exists()
+    root = tmp_path / "本月"
+    args = ["--root", str(root), "--levels", f"{left}/合同", "--levels", f"{right}/发票"]
+    preview = invoke(*args)
+    assert not root.exists()
+    result = invoke(*args, "--yes")
+    if overlap:
+        assert preview.exit_code != 0 and "名称冲突" in preview.output
+        assert result.exit_code != 0 and not root.exists()
+    else:
+        assert preview.exit_code == result.exit_code == 0
+        assert (root / expected_left.name / "合同").is_dir()
+        assert (root / expected_right.name / "发票").is_dir()

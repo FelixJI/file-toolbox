@@ -442,3 +442,47 @@ def test_root_picker_keeps_final_ideographic_space(dlg, tmp_path, monkeypatch):
     assert Path(dlg.ui.tree_preview.topLevelItem(0).toolTip(0)) == target
     dlg.ui.btn_create_folders.click()
     assert target.is_dir() and not (other / "财务").exists()
+
+
+def test_preview_redirect_requires_a_new_confirmation(dlg, tmp_path, monkeypatch):
+    root = tmp_path / "十月"
+    other = tmp_path / "十一月"
+    root.mkdir()
+    other.mkdir()
+    dlg.ui.line_edit_root_path.setText(str(root))
+    _fill_row(dlg, 0, "财务")
+    resolve = Path.resolve
+
+    def changed(path, *args, **kwargs):
+        if path.is_relative_to(root):
+            path = other / path.relative_to(root)
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", changed)
+    questions, notices = [], []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a: notices.append(a[2]))
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *a: questions.append(a[2]) or QMessageBox.StandardButton.No
+    )
+    dlg.ui.btn_create_folders.click()
+    assert not questions and "重新" in notices[0] and "十一月" in notices[0]
+    assert "十一月" in dlg.ui.tree_preview.topLevelItem(0).toolTip(0)
+    dlg.ui.btn_create_folders.click()
+    assert "十一月" in questions[0]
+    assert not list(root.iterdir()) and not list(other.iterdir())
+
+
+def test_preview_edited_while_confirming_never_creates_old_rows(dlg, tmp_path, monkeypatch):
+    dlg.ui.line_edit_root_path.setText(str(tmp_path))
+    _fill_row(dlg, 0, "财务")
+    notices = []
+
+    def confirm(*args):
+        dlg.ui.table_paste.item(0, 0).setText("法务")
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    monkeypatch.setattr(QMessageBox, "information", lambda *a: notices.append(a[2]))
+    dlg.ui.btn_create_folders.click()
+    assert not (tmp_path / "财务").exists() and not (tmp_path / "法务").exists()
+    assert "重新" in notices[0]

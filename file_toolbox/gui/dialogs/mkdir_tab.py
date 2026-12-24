@@ -205,6 +205,7 @@ class BatchFolderCreatorDialog(QDialog):
         tree: QTreeWidget = self.ui.tree_preview
         tree.clear()
         items = self._plan()
+        self._displayed_plan = items
         root = self._root_path()
         nodes: dict[tuple[str, ...], QTreeWidgetItem] = {}
         repeats: dict[tuple[str, ...], int] = {}
@@ -227,6 +228,8 @@ class BatchFolderCreatorDialog(QDialog):
                 parent = node
             if parent is None:
                 continue
+            if item.destination is not None:
+                parent.setToolTip(0, str(item.destination))
             if item.duplicate_of is not None:
                 repeats[prefix] = repeats.get(prefix, 0) + 1
                 continue
@@ -361,14 +364,41 @@ class BatchFolderCreatorDialog(QDialog):
         return _ask
 
     def _create_folders(self) -> None:
+        displayed = self._displayed_plan
         items = self._plan()
         if not items:
             QMessageBox.information(self, "提示", "请先在表格中粘贴或输入文件夹结构。")
             return
+        if any(it.issue for it in items):
+            self._refresh_ui_state()
+            return
+        if len(displayed) != len(items):
+            self._refresh_ui_state()
+            QMessageBox.information(self, "预览已更新", "行数已改变，请重新核对后再创建。")
+            return
+        for old, new in zip(displayed, items, strict=True):
+            if (
+                old.line != new.line
+                or old.path.parts != new.path.parts
+                or old.destination is None
+                or new.destination is None
+                or old.destination.parts != new.destination.parts
+            ):
+                self._refresh_ui_state()
+                QMessageBox.information(
+                    self,
+                    "预览已更新",
+                    f"第 {new.line} 行的目录指向已改变。本次未创建，请重新核对。\n"
+                    f"原目标：{old.destination or old.path}\n现目标：{new.destination or new.path}",
+                )
+                return
         warning = self._plan_warning(items)
         self._show_error(warning)
-        if any(it.issue for it in items):
-            return
+        redirected = [
+            it
+            for it in items
+            if it.destination is not None and it.destination.parts != it.path.absolute().parts
+        ]
         root = self._root_path()
         repeats = sum(it.duplicate_of is not None for it in items)
         existing = sum(it.exists and it.duplicate_of is None for it in items)
@@ -383,9 +413,18 @@ class BatchFolderCreatorDialog(QDialog):
             "确认创建",
             f"在 {root.absolute()} 下处理 {len(items)} 行。\n"
             f"已存在 {existing} 个（{strategy_label}），重复 {repeats} 行只处理一次。"
+            + (
+                f"\n{len(redirected)} 行的实际路径与输入不同，悬停目录名可查看。"
+                f"\n第 {redirected[0].line} 行实际目标：{redirected[0].destination}"
+                if redirected
+                else ""
+            )
             + (f"\n{warning}" if warning else ""),
         )
         if reply != QMessageBox.StandardButton.Yes:
+            return
+        if self._displayed_plan is not displayed or strategy != self._selected_strategy():
+            QMessageBox.information(self, "预览已更新", "表格、目录或处理方式已改变，请重新确认。")
             return
         # CONFIRM 策略:对每个已存在文件夹弹窗询问是否跳过
         skip_callback = self._make_skip_callback() if strategy == ConflictStrategy.CONFIRM else None

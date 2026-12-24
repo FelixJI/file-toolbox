@@ -123,11 +123,14 @@ def _below_root(target: Path, root: Path) -> bool:
     return len(target.parts) > depth and target.parts[:depth] == root.parts
 
 
-def _prefix_key(path: Path) -> Path:
+def _prefix_key(path: Path) -> str:
+    # WindowsPath 对整个路径做 lower()，词尾的 Σ 会被转成 ς，偏离 Windows 文件名比较。
+    if sys.platform == "win32":
+        return os.path.normcase(str(path))
     # macOS 的 Path 按 POSIX 比较，默认卷却可能把大小写和组合字符不同的名称视为相同。
     if sys.platform == "darwin":
-        return Path(unicodedata.normalize("NFD", str(path)).casefold())
-    return path
+        return unicodedata.normalize("NFD", str(path)).casefold()
+    return str(path)
 
 
 def _effective_path(path: Path) -> Path:
@@ -262,8 +265,8 @@ class FolderCreatorService(LoggableMixin):
         items: list[FolderStructureItem] = []
         # 同一个父目录只访问一次。创建前另行复核，不沿用预览时的存在状态。
         checked: dict[tuple[str, ...], tuple[Path, bool, Path | None]] = {}
-        prefixes: dict[Path, tuple[int, tuple[str, ...]]] = {}
-        first_line: dict[Path, int] = {}
+        prefixes: dict[str, tuple[int, tuple[str, ...]]] = {}
+        first_line: dict[tuple[str, ...], int] = {}
         root_issue = ""
         root_block = None
         root_exists = False
@@ -278,7 +281,7 @@ class FolderCreatorService(LoggableMixin):
             root_issue = f"无法核对根目录 {root_path}，请检查路径和权限。({exc})"
 
         stop_line: int | None = None
-        planned_parents: dict[Path, int] = {}
+        planned_parents: dict[tuple[str, ...], int] = {}
         for index, original in enumerate(folder_structure):
             line = line_numbers[index] if line_numbers else index + 1
             levels = tuple(transform(s) for s in original) if transform else original
@@ -311,7 +314,7 @@ class FolderCreatorService(LoggableMixin):
                             and not exists
                             and block is None
                         ):
-                            planned_parents[resolved] = line
+                            planned_parents[resolved.parts] = line
                     target, exists, item.blocked_by = checked[current.parts]
                     source = original[:depth]
                     owner, previous = prefixes.setdefault(_prefix_key(target), (line, source))
@@ -324,9 +327,9 @@ class FolderCreatorService(LoggableMixin):
                 else:
                     item.exists = exists and item.blocked_by is None
                     item.destination = target
-                    item.duplicate_of = first_line.get(target)
-                    first_line.setdefault(target, line)
-                    item.created_with = planned_parents.get(target)
+                    item.duplicate_of = first_line.get(target.parts)
+                    first_line.setdefault(target.parts, line)
+                    item.created_with = planned_parents.get(target.parts)
                     if stop_line is None and item.blocked_by is not None:
                         stop_line = line
             except (OSError, ValueError) as exc:
