@@ -363,3 +363,89 @@ def test_recheck_preserves_real_source_when_invalid_link_was_selected_first(page
     assert old.read_text(encoding="utf-8") == source.name
     assert link.read_text(encoding="utf-8") == link.name
     assert Path("留存.txt").read_text(encoding="utf-8") == old.name
+
+
+def undo_newest(page):
+    from file_toolbox.gui.dialogs.history_dialog import HistoryDialog
+
+    dialog = HistoryDialog(page._history)
+    dialog.rename_page = page
+    dialog.list_widget.setCurrentRow(0)
+    dialog.btn_undo.click()
+    dialog.close()
+    wait_page(page)
+
+
+@pytest.mark.parametrize("remove_before_undo", [False, True])
+def test_undo_retires_the_old_retry_even_if_all_the_old_names_reappear(page, remove_before_undo):
+    sources, targets = numbered_batch(page)
+    before = list(page.selected_files)
+    if remove_before_undo:
+        page.selected_files = [sources[1]]
+    undo_newest(page)
+    assert [p.read_text(encoding="utf-8") for p in sources] == list("甲乙丙丁")
+    assert page.selected_files == ([sources[1]] if remove_before_undo else sources)
+    assert "重新规划整批" in page.ui.preview_hint.text()
+    assert not page.ui.btn_execute.isEnabled() and not page.ui.btn_refresh_preview.isEnabled()
+
+    for path in (targets[0], targets[2], targets[3]):
+        path.write_bytes(b"new")
+    page.selected_files = before
+    page._do_refresh_preview()
+    wait_page(page)
+    assert not page.ui.btn_execute.isEnabled() and not page.ui.btn_refresh_preview.isEnabled()
+    assert "重新规划整批" in page.ui.preview_hint.text()
+    page.selected_files = sources
+    page.ui.btn_replan.click()
+    wait_page(page)
+    assert page._ready_count == 1 and len(page._preview_plan) == 4
+    apply(page)
+    assert targets[1].read_text(encoding="utf-8") == "乙"
+    assert [p.read_bytes() for p in (targets[0], targets[2], targets[3])] == [b"new"] * 3
+    assert Path("旧件.txt").read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("blocked", [True, False])
+def test_unrelated_history_or_occupied_original_does_not_lose_the_retry(page, blocked):
+    sources, targets = numbered_batch(page)
+    if blocked:
+        for p in (sources[0], sources[2], sources[3]):
+            p.write_bytes(b"occupied")
+    else:
+        other = Path("无关.txt")
+        other.write_bytes(b"other")
+        assert page._svc.execute_rename({other: Path("无关成品.txt")}) == (1, [])
+    undo_newest(page)
+    refresh(page)
+    assert list(page._preview_plan) == [sources[1]] and page._ready_count == 1
+    apply(page)
+    assert [p.read_text(encoding="utf-8") for p in targets] == list("甲乙丙丁")
+    if blocked:
+        assert [p.read_bytes() for p in (sources[0], sources[2], sources[3])] == [b"occupied"] * 3
+    else:
+        assert Path("无关.txt").read_bytes() == b"other"
+
+
+def test_unverified_entry_does_not_block_the_separate_confirmed_source_on_retry(page):
+    from file_toolbox.core.rename_retry import RenameRemainder
+
+    Path("中转").mkdir()
+    first = Path("中转") / ".." / "签收.txt"
+    second = Path("签收.txt")
+    second.write_bytes(b"230")
+    occupied = Path("签收[002].txt")
+    occupied.write_bytes(b"held")
+    rules = [{"type": "add_number", "params": {"digits": 3}}]
+    blocked = {str(first)}
+    plan = page._svc.plan_operations([first, second], rules, unresolved=blocked)
+    assert plan[first].state == rename_execution.PlanState.INVALID
+    assert plan[second].state == rename_execution.PlanState.CONFLICT
+    remainder = RenameRemainder.after_attempt(plan, rename_execution.RenameResult())
+    earlier = occupied.rename("留存.txt")
+    retry = page._svc.plan_operations(
+        [first, second], rules, remainder=remainder, unresolved=blocked
+    )
+    assert retry[first].state == rename_execution.PlanState.INVALID
+    assert retry[second].state == rename_execution.PlanState.READY
+    assert retry[second].target == occupied and not occupied.exists()
+    assert earlier.read_bytes() == b"held" and second.read_bytes() == b"230"

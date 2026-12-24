@@ -75,7 +75,9 @@ class RenameRemainder:
                 )
         return cls(tuple(completed), tuple(unchanged), pending)
 
-    def overlapping_sources(self, cancel_check: Callable[[], bool] | None) -> set[str]:
+    def overlapping_sources(
+        self, cancel_check: Callable[[], bool] | None, unresolved: set[str] | None
+    ) -> set[str]:
         """已完成的 A → B 可能正好补上缺失的 B，或让另一个入口读到成品。
 
         待补的两个入口若变成同一件也不能擅自选其中一个序号。
@@ -85,7 +87,9 @@ class RenameRemainder:
         def overlap(path: Path, first: Path) -> None:
             blocked.update((str(path), str(first)))
 
+        # 撤销时已要求重选的行继续保留原位，不读取旧位置，也不占用其他行的来源。
         sources = [*self.completed, *self.unchanged, *self.pending]
-        for _ in unique_paths(sources, cancel_check, on_duplicate=overlap, follow_file_links=False):
+        active = (path for path in sources if not unresolved or str(path) not in unresolved)
+        for _ in unique_paths(active, cancel_check, on_duplicate=overlap, follow_file_links=False):
             pass
         return blocked

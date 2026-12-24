@@ -217,7 +217,7 @@ class FileRenameService(BaseOperationService):
         remainder: RenameRemainder | None = None,
     ) -> PathMap[PlanEntry]:
         """核心计划状态决定可执行项,中文消息只用于展示。"""
-        blocked = remainder.overlapping_sources(cancel_check) if remainder else set()
+        blocked = remainder.overlapping_sources(cancel_check, unresolved) if remainder else set()
         total = len(files)
         if remainder:
             files = list(remainder.pending)

@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable, Mapping
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from PySide6.QtGui import QCloseEvent
@@ -25,6 +25,12 @@ from file_toolbox.gui.rename_undo import UndoSelection, match_selection, restore
 from file_toolbox.gui.task_lifecycle import cancellation_observed
 from file_toolbox.gui.workers.file_scan_worker import ScannedFile
 from file_toolbox.gui.workers.rename_worker import RenameExecuteWorker, RenamePreviewWorker
+
+
+@dataclass(frozen=True)
+class _HistorySelection:
+    current: UndoSelection
+    retry: UndoSelection | None
 
 
 class FileRenamerDialog(OperationDialog):
@@ -124,7 +130,9 @@ class FileRenamerDialog(OperationDialog):
         self.ui.btn_refresh_preview.setText("核对未完成" if batch else "刷新预览")
         self.ui.btn_execute.setText("补做未完成" if batch else "执行重命名")
         if batch is not None:
-            if not batch.pending:
+            if self._retry_inputs is None:
+                message = "本批来源已撤销或无法核实，旧补做计划已停止。请核对列表并重新规划整批。"
+            elif not batch.pending:
                 message = self._retry_summary() + "。要继续改名，请重新规划整批。"
             elif not self._matches_inputs(self._retry_inputs):
                 message = "文件或规则已变化，补做已暂停。恢复原选择和规则，或重新规划整批。"
@@ -388,15 +396,40 @@ class FileRenamerDialog(OperationDialog):
     def can_undo_rename(self) -> bool:
         return self.isEnabled() and not self._task.busy and not self._import_pending
 
-    def match_history_targets(self, targets: Iterable[Path]) -> UndoSelection:
-        """已要求重选的行不能凭后来某次撤销的同名路径重新归属。"""
-        available = (p for p in self.selected_files if str(p) not in self._reselect_after_undo)
-        return match_selection(available, targets)
+    def match_history_targets(self, targets: Iterable[Path]) -> _HistorySelection:
+        """即使移除了某行，撤销也会影响暂停中的补做计划。永远不把已移除的行加回来。"""
+        entries = list(targets)
 
-    def apply_history_undo(self, selection: UndoSelection, outcome: RenameResult) -> str:
+        def match(files: Iterable[Path]) -> UndoSelection:
+            available = (p for p in files if str(p) not in self._reselect_after_undo)
+            return match_selection(available, entries)
+
+        current = match(self.selected_files)
+        retry = None
+        if self._retry_inputs is not None:
+            retry = (
+                current
+                if self._matches_inputs(self._retry_inputs)
+                else match(self._retry_inputs[0])
+            )
+        return _HistorySelection(current, retry)
+
+    def apply_history_undo(self, before: _HistorySelection, outcome: RenameResult) -> str:
         """任务结束后才允许撤销。进度保存失败时，已完成的改名仍然生效。"""
-        selection = selection.checked(self.selected_files, outcome, self._reselect_after_undo)
-        if not selection.matched and not selection.uncertain:
+        blocked = self._reselect_after_undo
+        selection = before.current.checked(self.selected_files, outcome, blocked)
+        retired = False
+        if before.retry is not None and self._retry_inputs is not None:
+            retry = (
+                selection
+                if before.retry is before.current
+                else before.retry.checked(self._retry_inputs[0], outcome, blocked)
+            )
+            if retry.uncertain or any(p in outcome.successful for p in retry.matched.values()):
+                # 以后即使收齐相同路径，也不能把新到件标成上次已完成的文件。
+                self._retry_inputs = None
+                retired = True
+        if not retired and not selection.matched and not selection.uncertain:
             return ""
         self._preview_timer.stop()
         self._preview_pending = False
@@ -418,7 +451,9 @@ class FileRenamerDialog(OperationDialog):
             notice = "当前列表未更改。"
         if uncertain:
             notice += f"{len(uncertain)} 个入口无法核实，请核对并移除后重新选择。"
-        else:
+        if self._remainder is not None and self._retry_inputs is None:
+            notice += "旧补做计划已停止，请核对列表并重新规划整批。"
+        elif not uncertain:
             notice += "请核对列表并重新预览。"
         self.ui.preview_hint.setText(notice)
         if uncertain:

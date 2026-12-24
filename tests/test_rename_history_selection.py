@@ -316,6 +316,13 @@ def test_missing_entry_during_undo_requires_removal_and_reselection(session, mon
     assert alias not in page.selected_files
     page._import_dropped([alias])
     wait_page(page)
+    # 已交付的另一份仍在清单中。重选改变顺序后，须明确要求重新规划，不能自动重做。
+    assert not page.ui.btn_execute.isEnabled() and page.ui.btn_replan.isEnabled()
+    assert "补做已暂停" in page.ui.preview_hint.text()
+    page.ui.btn_replan.click()
+    wait_page(page)
+    assert page.selected_files == [Path("其他[002].txt"), alias]
+    assert Path("其他[002].txt").read_bytes() == b"230"
     assert page._preview_plan[alias].source_stat is not None
     assert page._ready_count == 2 and current.read_bytes() == b"new"
 
