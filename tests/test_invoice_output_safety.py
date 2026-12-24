@@ -205,3 +205,54 @@ def test_interrupt_at_second_output_reports_excel_and_keeps_interrupt(tmp_path, 
     with closing(load_workbook(tmp_path / "a.xlsx")) as book:
         assert book.active["A2"].value == "007"
     assert not (tmp_path / ".file_toolbox/history/invoice.jsonl").exists()
+
+
+@pytest.mark.parametrize(
+    ("fmt", "output_args", "blocked", "generated", "exit_code"),
+    [
+        ("json", [], "发票结果.xlsx", "发票结果.json", 0),
+        ("excel", ["-o", "out.json"], "out.json", "out.xlsx", 0),
+        ("both", ["-o", "out.json"], "out.json", "out.xlsx", 1),
+    ],
+)
+def test_export_checks_the_selected_format_when_a_directory_exists(
+    tmp_path, monkeypatch, fmt, output_args, blocked, generated, exit_code
+):
+    monkeypatch.chdir(tmp_path)
+    source = invoice(tmp_path, "008")
+    (tmp_path / blocked).mkdir()
+    args = ["invoice", str(source), "--format", fmt, *output_args]
+    runner = CliRunner()
+    preview = runner.invoke(app, args)
+    assert preview.exit_code == 0 and generated in preview.output
+    assert not (tmp_path / generated).exists()
+
+    result = runner.invoke(app, [*args, "--yes"])
+    assert result.exit_code == exit_code and generated in result.output
+    assert (tmp_path / blocked).is_dir()
+    if fmt == "json":
+        data = json.loads((tmp_path / generated).read_text(encoding="utf-8"))
+        assert data["invoices"][0]["invoice_number"] == "008"
+    else:
+        with closing(load_workbook(tmp_path / generated)) as book:
+            assert book.active["A2"].value == "008"
+    if fmt == "both":
+        assert blocked in preview.output and "单独导出 JSON" in result.output
+
+
+def test_history_interrupt_reports_both_numbered_outputs(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    source = invoice(tmp_path, "009")
+    previous = tmp_path / "out.xlsx"
+    previous.write_text("上期", encoding="utf-8")
+
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(JsonHistoryStore, "add_record", interrupt)
+    args = ["invoice", str(source), "--format", "both", "-o", "out.xlsx", "--yes"]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 130
+    assert "out_1.xlsx" in result.output and "out_1.json" in result.output
+    assert read_pair(tmp_path / "out_1.xlsx", tmp_path / "out_1.json") == "009"
+    assert previous.read_text(encoding="utf-8") == "上期"

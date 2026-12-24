@@ -6,7 +6,11 @@ from collections.abc import Callable
 from pathlib import Path
 
 from file_toolbox.common.history import JsonHistoryStore
-from file_toolbox.common.operation_errors import OperationResultError, preserve_history_result
+from file_toolbox.common.operation_errors import (
+    HistorySaveError,
+    OperationResultError,
+    preserve_history_result,
+)
 from file_toolbox.core.invoice.dedupe import (
     DEDUPE,
     KEEP_ALL,
@@ -29,7 +33,8 @@ def _require_distinct(excel: Path, report: Path) -> None:
 def _with_format(path: Path, suffix: str) -> Path:
     if path.suffix.lower() == suffix:
         return path
-    if path.is_dir():
+    # GUI 和 CLI 均可将另一格式的默认文件名传入。只检查实际选择的格式。
+    if path.suffix.lower() not in {".xlsx", ".json"} and path.is_dir():
         raise IsADirectoryError(f"请指定输出文件名，当前路径是文件夹：{path}")
     return path.with_suffix(suffix)
 
@@ -160,6 +165,21 @@ class InvoiceService:
                         result.invoices, target, dedupe_strategy, result.failed, paired=paired
                     )
                 )
+            if self._history_store is not None:
+                with preserve_history_result(written):
+                    self._history_store.add_record(
+                        "invoice",
+                        {
+                            "file_count": file_count if file_count is not None else 0,
+                            "invoice_count": invoice_count if invoice_count is not None else 0,
+                            "dedupe_strategy": dedupe_strategy,
+                            "fmt": fmt,
+                            "outputs": [str(w) for w in written],
+                        },
+                    )
+            return written
+        except HistorySaveError:
+            raise
         except KeyboardInterrupt as interrupt:
             if written:
                 interrupt.add_note("中断前已导出：\n" + "\n".join(map(str, written)))
@@ -167,19 +187,6 @@ class InvoiceService:
         except Exception as error:
             recovery = "\n\nExcel 已保留。修正路径后，可单独导出 JSON。" if written else ""
             raise OperationResultError(written, f"导出失败：{target}\n{error}{recovery}") from error
-        if self._history_store is not None:
-            with preserve_history_result(written):
-                self._history_store.add_record(
-                    "invoice",
-                    {
-                        "file_count": file_count if file_count is not None else 0,
-                        "invoice_count": invoice_count if invoice_count is not None else 0,
-                        "dedupe_strategy": dedupe_strategy,
-                        "fmt": fmt,
-                        "outputs": [str(w) for w in written],
-                    },
-                )
-        return written
 
     @staticmethod
     def supported_dedupe_strategies() -> list[str]:
