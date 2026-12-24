@@ -47,10 +47,13 @@ def write_new_output(
             return commit_numbered_output(staging, output)
         rename_no_replace(staging, output)
         return output
-    except Exception as error:
+    except BaseException as error:
         try:
             if staging is not None:
                 staging.unlink(missing_ok=True)
         except OSError as cleanup_error:
-            raise OSError(f"{error}; 临时文件清理失败: {staging} ({cleanup_error})") from error
+            detail = f"临时文件清理失败: {staging} ({cleanup_error})"
+            if isinstance(error, Exception):
+                raise OSError(f"{error}; {detail}") from error
+            error.add_note(detail)
         raise

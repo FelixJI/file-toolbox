@@ -139,3 +139,69 @@ def test_incomplete_excel_is_not_published(tmp_path, monkeypatch):
     assert caught.value.result == []
     assert set(tmp_path.iterdir()) == {source, target}
     assert target.read_bytes() == b"previous"
+
+
+def test_retry_while_json_directory_still_blocks_the_requested_report(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    source = invoice(tmp_path, "005")
+    (tmp_path / "out.json").mkdir()
+    args = ["invoice", str(source), "--format", "both", "-o", "out.xlsx"]
+    runner = CliRunner()
+    first = runner.invoke(app, [*args, "--yes"])
+    assert first.exit_code == 1
+    preview = runner.invoke(app, args)
+    assert "out_1.xlsx" in preview.output and "out.json" in preview.output
+    second = runner.invoke(app, [*args, "--yes"])
+    assert second.exit_code == 1
+    assert "out_1.xlsx" in second.output and "导出失败" in second.output
+    assert (tmp_path / "out.json").is_dir()
+    assert not (tmp_path / "out_1.json").exists()
+    assert not (tmp_path / ".file_toolbox/history/invoice.jsonl").exists()
+
+
+def test_public_service_uses_format_suffix_for_source_paths(tmp_path):
+    service = InvoiceService()
+    first = invoice(tmp_path, "101")
+    second = invoice(tmp_path, "102")
+    inputs = service.parse_files([first, second])
+    excel, report = service.export(inputs, first, fmt="both", json_path=second)
+    assert (excel, report) == (first.with_suffix(".xlsx"), second.with_suffix(".json"))
+    assert read_pair(excel, report) == "101"
+    assert sorted(tmp_path.glob("*.xml")) == [first, second]
+    assert len(service.parse_files([first, second]).invoices) == 2
+
+
+def test_interrupted_invoice_write_cleans_staging_and_propagates(tmp_path, monkeypatch):
+    service = InvoiceService()
+    source = invoice(tmp_path, "006")
+    parsed = service.parse_files([source])
+
+    def interrupt(book, stream):
+        stream.write(b"partial")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Workbook, "save", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        service.export(parsed, tmp_path / "old.xlsx")
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_interrupt_at_second_output_reports_excel_and_keeps_interrupt(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    source = invoice(tmp_path, "007")
+    commit = output_file.rename_no_replace
+
+    def interrupt_json(staging, target):
+        if target.suffix == ".json":
+            raise KeyboardInterrupt
+        return commit(staging, target)
+
+    monkeypatch.setattr(output_file, "rename_no_replace", interrupt_json)
+    cmd = ["invoice", str(source), "--format", "both", "-o", "a.xlsx", "--yes"]
+    result = CliRunner().invoke(app, cmd)
+    assert result.exit_code != 0 and "a.xlsx" in result.output
+    assert not (tmp_path / "a.json").exists()
+    assert not list(tmp_path.glob(".file-toolbox-*"))
+    with closing(load_workbook(tmp_path / "a.xlsx")) as book:
+        assert book.active["A2"].value == "007"
+    assert not (tmp_path / ".file_toolbox/history/invoice.jsonl").exists()

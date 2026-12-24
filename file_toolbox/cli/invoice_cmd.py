@@ -75,33 +75,35 @@ def invoice(
         if yes:
             raise typer.Exit(1)
         return
-    try:
-        if fmt in ("excel", "both") and output.suffix.lower() != ".xlsx":
-            output = output.with_suffix(".xlsx")
-        if not yes:
-            for path in plan_exports(output, fmt):
-                if path.is_dir():
-                    typer.secho(f"无法导出，目标为目录: {path}", fg=typer.colors.YELLOW)
-                    break
-                typer.echo(f"  预计导出到 {path}")
-            typer.echo(
-                "(预览模式，加 --yes 导出。重名自动编号，不覆盖已有文件，以实际导出路径为准)"
-            )
-            return
-    except (ValueError, OSError) as error:
-        typer.secho(f"导出失败: {error}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(1) from error
+    if not yes:
+        try:
+            targets = plan_exports(output, fmt)
+        except (ValueError, OSError) as error:
+            typer.secho(f"无法规划导出路径：{error}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(1) from error
+        for path in targets:
+            if path.is_dir():
+                typer.secho(f"无法导出，目标为目录: {path}", fg=typer.colors.YELLOW)
+                break
+            typer.echo(f"  预计导出到 {path}")
+        typer.echo("(预览模式，加 --yes 导出。重名自动编号，不覆盖已有文件，以实际导出路径为准)")
+        return
 
-    written, export_failed = run_reported(
-        lambda: svc.export(
-            result,
-            output,
-            fmt=fmt,
-            dedupe_strategy=dedupe,
-            file_count=len(all_files),
-            invoice_count=len(result.invoices),
+    try:
+        written, export_failed = run_reported(
+            lambda: svc.export(
+                result,
+                output,
+                fmt=fmt,
+                dedupe_strategy=dedupe,
+                file_count=len(all_files),
+                invoice_count=len(result.invoices),
+            )
         )
-    )
+    except KeyboardInterrupt as interrupt:
+        for note in getattr(interrupt, "__notes__", ()):
+            typer.secho(note, fg=typer.colors.YELLOW, err=True)
+        raise
     typer.secho(f"\n已导出 {len(written)} 个文件:", fg=typer.colors.GREEN)
     for w in written:
         typer.echo(f"  {w}")

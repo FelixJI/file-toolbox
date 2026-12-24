@@ -19,32 +19,52 @@ from file_toolbox.core.invoice.types import FailedFile, Invoice, ParseResult
 _logger = logging.getLogger(__name__)
 
 
-def plan_exports(output_path: Path, fmt: str, json_path: Path | None = None) -> tuple[Path, ...]:
-    """选择本批可用的文件名。预览不占位，写入时仍必须排他提交。"""
-    targets: tuple[Path, ...]
-    if fmt == "excel":
-        targets = (output_path,)
-    elif fmt == "json":
-        targets = (json_path or output_path.with_suffix(".json"),)
-    elif fmt == "both":
-        report = json_path or output_path.with_suffix(".json")
-        if output_path.resolve() == report.resolve() or (
-            output_path.exists() and report.exists() and output_path.samefile(report)
-        ):
-            raise ValueError(f"Excel 和 JSON 输出指向同一文件: {output_path}, {report}")
-        targets = (output_path, report)
-    else:
-        raise ValueError(f"不支持的导出格式: {fmt}")
+def _require_distinct(excel: Path, report: Path) -> None:
+    if excel.resolve() == report.resolve() or (
+        excel.exists() and report.exists() and excel.samefile(report)
+    ):
+        raise ValueError(f"Excel 和 JSON 输出指向同一文件: {excel}, {report}")
 
-    # 对目录占位按导出次序在对应格式报错，保留已写出的结果。
-    candidates: tuple[Path, ...] = targets
+
+def _with_format(path: Path, suffix: str) -> Path:
+    if path.suffix.lower() == suffix:
+        return path
+    if path.is_dir():
+        raise IsADirectoryError(f"请指定输出文件名，当前路径是文件夹：{path}")
+    return path.with_suffix(suffix)
+
+
+def _available(*paths: Path) -> tuple[Path, ...]:
+    candidates = paths
     index = 0
     while any(os.path.lexists(p) for p in candidates):
-        if any(p.is_dir() for p in candidates):
-            break
         index += 1
-        candidates = tuple(p.with_stem(f"{p.stem}_{index}") for p in targets)
+        candidates = tuple(p.with_stem(f"{p.stem}_{index}") for p in paths)
     return candidates
+
+
+def plan_exports(output_path: Path, fmt: str, json_path: Path | None = None) -> tuple[Path, ...]:
+    """预览不占位。双格式共用序号，写入时仍必须排他提交。"""
+    if fmt == "json":
+        report = _with_format(json_path or output_path, ".json")
+        return (report,) if report.is_dir() else _available(report)
+    if fmt not in ("excel", "both"):
+        raise ValueError(f"不支持的导出格式: {fmt}")
+    excel = _with_format(output_path, ".xlsx")
+    if fmt == "excel":
+        return (excel,) if excel.is_dir() else _available(excel)
+
+    # 既保留原始路径和硬链接的拒绝契约，也检查修正扩展名后的目标。
+    if json_path is not None:
+        _require_distinct(output_path, json_path)
+    report = _with_format(json_path, ".json") if json_path else excel.with_suffix(".json")
+    _require_distinct(excel, report)
+    if excel.is_dir():
+        return excel, report
+    if report.is_dir():
+        # 在第二步报错。重试时只为 Excel 避让已有文件，不能偷偷绕开指定的目录。
+        return _available(excel)[0], report
+    return _available(excel, report)
 
 
 class InvoiceService:
@@ -127,7 +147,11 @@ class InvoiceService:
                 written.append(export_excel(result.invoices, target))
             if fmt in ("json", "both"):
                 target = targets[-1]
-                paired = fmt == "both" and target == targets[0].with_suffix(".json")
+                paired = (
+                    fmt == "both"
+                    and target == targets[0].with_suffix(".json")
+                    and not target.is_dir()
+                )
                 if paired:
                     # Excel 提交时可能遭遇占名并重新编号，JSON 必须跟随实际路径。
                     target = written[0].with_suffix(target.suffix)
@@ -136,6 +160,10 @@ class InvoiceService:
                         result.invoices, target, dedupe_strategy, result.failed, paired=paired
                     )
                 )
+        except KeyboardInterrupt as interrupt:
+            if written:
+                interrupt.add_note("中断前已导出：\n" + "\n".join(map(str, written)))
+            raise
         except Exception as error:
             recovery = "\n\nExcel 已保留。修正路径后，可单独导出 JSON。" if written else ""
             raise OperationResultError(written, f"导出失败：{target}\n{error}{recovery}") from error
