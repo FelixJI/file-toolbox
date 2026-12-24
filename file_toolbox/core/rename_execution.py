@@ -29,6 +29,7 @@ class PlanEntry:
     state: PlanState
     detail: str = ""
     source_stat: os.stat_result | None = field(default=None, repr=False, compare=False)
+    disk_source: Path | None = None  # 仅当输入文件名与磁盘上的原名不同。
 
     @property
     def message(self) -> str:
@@ -49,6 +50,13 @@ class RenameResult:
     @property
     def messages(self) -> list[str]:
         return self.errors + ([self.history_error] if self.history_error else [])
+
+
+def source_spelling(path: Path) -> Path:
+    """在 Windows 上取磁盘中的原名和扩展名，保留用户选择的父目录及输入行。"""
+    if sys.platform == "win32":
+        return path.with_name(path.resolve(strict=True).name)
+    return path
 
 
 def path_key(path: Path) -> str:
@@ -151,6 +159,7 @@ def execute(
     preview_stats: Mapping[Path, os.stat_result] | None = None,
 ) -> RenameResult:
     result = RenameResult()
+    restored_names: dict[str, str] = {}
     identities: dict[str, list[int]] = {}
     lock = store.operation_lock("rename") if store else nullcontext()
     with lock:
@@ -165,6 +174,8 @@ def execute(
                 result.errors.append(f"{source}: {entry.message}")
                 continue
             try:
+                # 文件移动后已无法由大小写别名查回原名。结果仍以用户输入为键。
+                original = source_spelling(source).absolute() if store else source
                 expected = preview_stats.get(source) if preview_stats else entry.source_stat
                 identity = file_id(source, expected)
                 if cancel_check and cancel_check():
@@ -178,7 +189,9 @@ def execute(
                 result.errors.append(f"{source} → {entry.target}: {exc}")
                 continue
             result.successful[source] = entry.target
-            identities[str(source.absolute())] = identity
+            if store:
+                restored_names[str(original)] = str(entry.target.absolute())
+                identities[str(original)] = identity
         if cancel_check and cancel_check():
             result.cancelled = True
         if store and result.successful:
@@ -187,10 +200,7 @@ def execute(
                     "rename",
                     {
                         "schema_version": 2,
-                        "rename_map": {
-                            str(a.absolute()): str(b.absolute())
-                            for a, b in result.successful.items()
-                        },
+                        "rename_map": restored_names,
                         "file_ids": identities,
                     },
                 )

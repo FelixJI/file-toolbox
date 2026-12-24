@@ -1007,6 +1007,9 @@ def test_rename_distinct_folders_keep_both_files_and_retry_undo(isolated, tmp_pa
     targets = [p.with_name("done-复函.txt") for p in files]
     page = _rename_preview(tmp_path, files)
     assert page.ui.table_preview.model().rowCount() == 2
+    assert [cell(page.ui.table_preview, row, 0) for row in range(2)] == [
+        f"{source.parent.name}/复函.txt" for source in files
+    ]
     assert [p.read_text() for p in files] == ["alpha", "beta"]
     monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
     page._execute()

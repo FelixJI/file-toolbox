@@ -10,6 +10,7 @@ from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QWidget
 
 from file_toolbox.common.path_map import PathMap
+from file_toolbox.common.source_labels import source_labels
 from file_toolbox.core.batch_rename import FileRenameService
 from file_toolbox.core.rename_execution import PlanState
 from file_toolbox.gui.workers.file_scan_worker import ScannedFile
@@ -55,6 +56,7 @@ class RenamePreviewWorker(QThread):
                 self.failed.emit(message)
                 return
             plan = self.svc.plan_operations(self.files, self.operations, self._cancel_check)
+            labels = source_labels(entry.disk_source or path for path, entry in plan.items())
             rows: list[tuple[list[str], None]] = []
             for path, entry in plan.items():
                 if self._cancel_check():
@@ -70,7 +72,13 @@ class RenamePreviewWorker(QThread):
                     status += f"（{entry.detail}）"
                 rows.append(
                     (
-                        [path.name, entry.target.name, cached.size, cached.modified, status],
+                        [
+                            labels[entry.disk_source or path],
+                            entry.target.name,
+                            cached.size,
+                            cached.modified,
+                            status,
+                        ],
                         None,
                     )
                 )

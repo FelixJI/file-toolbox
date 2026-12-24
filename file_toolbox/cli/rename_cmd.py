@@ -40,7 +40,8 @@ def rename(
 
     typer.echo("预览:")
     for old, entry in result.items():
-        typer.echo(f"  {old}  ->  {entry.target.name}   [{entry.message}]")
+        disk_name = f"（磁盘原名 {entry.disk_source.name}）" if entry.disk_source else ""
+        typer.echo(f"  {old}{disk_name}  ->  {entry.target.name}   [{entry.message}]")
 
     ready = sum(entry.state == PlanState.READY for entry in result.values())
     conflict = sum(entry.state == PlanState.CONFLICT for entry in result.values())

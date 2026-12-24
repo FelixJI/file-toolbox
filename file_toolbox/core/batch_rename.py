@@ -1,7 +1,10 @@
 """批量文件重命名核心逻辑。支持 7 种操作组合,预览-执行两段式。"""
 
+import os
 import re
+import sys
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import datetime
 from enum import Enum
 from os import stat_result
@@ -19,11 +22,41 @@ from file_toolbox.core.rename_execution import (
     RenameResult,
     execute,
     plan_mapping,
+    source_spelling,
     undo_record,
 )
 
 # 文件名本身受文件系统长度限制，先限制补零宽度，避免在检查结果前分配巨大的字符串。
 MAX_NUMBER_DIGITS = 255
+
+
+def _confirmed_spellings(files: list[Path], cancel_check: Callable[[], bool] | None) -> set[str]:
+    """按目录确认原名。最多读取所选数量的目录项，稀疏选择不会遍历整个目录。"""
+    if sys.platform != "win32" or len(files) < 2:
+        return set()
+    groups: dict[str, dict[str, str]] = {}
+    for path in files:
+        groups.setdefault(str(path.parent), {})[path.name] = str(path)
+
+    confirmed: set[str] = set()
+    for folder, names in groups.items():
+        if len(names) == 1:
+            continue
+        if cancel_check and cancel_check():
+            break
+        try:
+            with os.scandir(folder) as entries:
+                for index, entry in enumerate(entries, start=1):
+                    if cancel_check and cancel_check():
+                        return confirmed
+                    if entry.name in names:
+                        confirmed.add(names[entry.name])
+                    if index == len(names):
+                        break
+        except OSError:
+            # 可读取所选文件但无权列出目录时，回到逐件核对。
+            continue
+    return confirmed
 
 
 def _checked_digits(digits: int) -> int:
@@ -182,24 +215,32 @@ class FileRenameService(BaseOperationService):
         cancel_check: Callable[[], bool] | None = None,
     ) -> PathMap[PlanEntry]:
         """核心计划状态决定可执行项,中文消息只用于展示。"""
+        confirmed = _confirmed_spellings(files, cancel_check)
+        aliases = PathMap[Path]()
         mapping = PathMap[Path]()
         errors = PathMap[PlanEntry]()
         for idx, file_path in enumerate(files):
             if cancel_check and cancel_check():
                 break
             try:
-                name = file_path.stem
+                original = file_path if str(file_path) in confirmed else source_spelling(file_path)
+                if original.name != file_path.name:
+                    aliases[file_path] = original
+                name = original.stem
                 for operation in operations:
                     name = self._apply_single_operation(
-                        name, file_path.suffix, operation, idx, len(files), file_path
+                        name, original.suffix, operation, idx, len(files), file_path
                     )
                 if not name or any(c in name for c in "\\/\x00"):
                     raise ValueError("输出必须是非空文件名,不能包含路径")
-                mapping[file_path] = file_path.parent / (name + file_path.suffix)
+                mapping[file_path] = file_path.parent / (name + original.suffix)
             except Exception as exc:
                 errors[file_path] = PlanEntry(file_path, PlanState.INVALID, str(exc))
         plan = plan_mapping(mapping, cancel_check)
         plan.update(errors)
+        for path, original in aliases.items():
+            if path in plan:
+                plan[path] = replace(plan[path], disk_source=original)
         return PathMap((path, plan[path]) for path in files if path in plan)
 
     def _apply_single_operation(

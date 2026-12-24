@@ -328,3 +328,83 @@ def test_noop_requires_same_resolved_parent(tmp_path, monkeypatch):
     entry = rename_execution.plan_mapping({source: target})[source]
     assert entry.state is PlanState.INVALID
     assert source.read_text() == "original"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 不区分大小写的实际文件名")
+@pytest.mark.parametrize("explicit", [True, False])
+def test_rename_restores_exact_disk_name_after_case_alias(tmp_path, explicit):
+    source = tmp_path / "VAT-March.TxT"
+    source.write_bytes(b"original")
+    alias = tmp_path / "vat-MARCH.TXT"
+    assert alias.samefile(source)
+    store = JsonHistoryStore(tmp_path / "history")
+    svc = FileRenameService(store)
+    target = tmp_path / ("Chosen.TXT" if explicit else "P_VAT-March.TxT")
+    if not explicit:
+        plan = svc.plan_operations([alias], [{"type": "add_prefix", "params": {"text": "P_"}}])
+        assert list(map(str, plan)) == [str(alias)]
+        assert plan[alias].target.name == target.name and plan[alias].state == PlanState.READY
+        assert plan[alias].disk_source.name == source.name
+        assert [p.name for p in tmp_path.iterdir() if p.is_file()] == [source.name]
+    moved = svc.execute_rename_result({alias: target})
+    assert moved.count == 1 and not moved.messages
+    assert list(map(str, moved.successful)) == [str(alias)]
+    assert [p.name for p in tmp_path.iterdir() if p.is_file()] == [target.name]
+    (record,) = store.get_records("rename")
+    assert record["data"]["rename_map"] == {str(source): str(target)}
+    assert list(record["data"]["file_ids"]) == [str(source)]
+
+    alias.write_bytes(b"occupied")
+    first = svc.undo_record(record["id"])
+    assert not first.count and first.errors
+    assert target.read_bytes() == b"original" and alias.read_bytes() == b"occupied"
+    alias.rename(tmp_path / "other.txt")
+    undone = svc.undo_record(record["id"])
+    assert undone.count == 1 and not undone.messages
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == {
+        "VAT-March.TxT": b"original",
+        "other.txt": b"occupied",
+    }
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 磁盘原名与大小写别名")
+@pytest.mark.parametrize("mode", ["sparse", "denied", "cancel"])
+def test_batch_spelling_limits_directory_reads_and_falls_back_to_files(tmp_path, monkeypatch, mode):
+    from contextlib import contextmanager
+
+    for name in ("无关一", "无关二", "Report.TXT", "note.txt"):
+        (tmp_path / name).write_text(name)
+    chosen = [tmp_path / "report.txt", tmp_path / "note.txt"]
+    seen = []
+    scan = os.scandir
+
+    @contextmanager
+    def bounded(folder):
+        if mode == "denied":
+            raise PermissionError("仅能打开已有文件")
+        with scan(folder) as entries:
+            unrelated_first = sorted(
+                entries, key=lambda entry: entry.name.endswith((".TXT", ".txt"))
+            )
+
+        def enumerate_entries():
+            for entry in unrelated_first:
+                seen.append(entry.name)
+                yield entry
+
+        yield enumerate_entries()
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "scandir", bounded)
+        plan = FileRenameService().plan_operations(
+            chosen,
+            [{"type": "add_prefix", "params": {"text": "P_"}}],
+            cancel_check=lambda: mode == "cancel" and bool(seen),
+        )
+    if mode == "cancel":
+        assert not plan and len(seen) == 1
+    else:
+        assert [item.target.name for item in plan.values()] == ["P_Report.TXT", "P_note.txt"]
+        assert all(item.state == PlanState.READY for item in plan.values())
+        assert len(seen) == (0 if mode == "denied" else len(chosen))
+    assert not list(tmp_path.glob("P_*"))
