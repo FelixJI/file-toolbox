@@ -204,14 +204,14 @@ def _windows_leaf(path: Path) -> str:
 
 
 class ResolvedSpellings:
-    """为同批已解析路径保留第一次拼写。macOS 的 realpath 可能原样返回大小写别名。"""
+    """同批保留首次拼写。macOS 可能返回别名，Windows 也可能在两次解析之间仅改大小写。"""
 
     def __init__(self, cancel_check: Callable[[], bool] | None = None) -> None:
         self._cancel_check = cancel_check
         self._groups: dict[str, list[str]] = {}
 
     def key(self, resolved: str, *, register: bool = True) -> str:
-        if sys.platform != "darwin":
+        if sys.platform not in {"darwin", "win32"}:
             return resolved
         name = _fold_name(resolved)
         group = self._groups.get(name, [])
@@ -278,12 +278,12 @@ def _use_confirmed_names(pending: list[tuple[Path, str | None]]) -> None:
 
 
 class InputPaths:
-    """把输入关联到首次选择。仅在解析失败时才按原路径拼写匹配已知别名。"""
+    """把输入关联到首次选择。同一入口在处理中改指新件，也只接受首次结果。"""
 
     def __init__(self, cancel_check: Callable[[], bool] | None = None) -> None:
         self._cancel_check = cancel_check
         self._aliases = ResolvedSpellings(cancel_check)
-        self._duplicates: dict[str, Path] = {}
+        self._accepted: dict[str, Path] = {}
         self._resolved: dict[str, Path] = {}
         self._candidates: dict[str, list[tuple[Path, bool]]] = {}
 
@@ -294,7 +294,7 @@ class InputPaths:
         _use_confirmed_names(pending)
         known = set(self._resolved)
         inputs = {str(path.absolute()) for group in self._candidates.values() for path, _ in group}
-        inputs.update(self._duplicates)
+        inputs.update(self._accepted)
         for path, key in pending:
             name = str(path.absolute())
             if name in inputs:
@@ -311,11 +311,13 @@ class InputPaths:
 
     def remember_duplicate(self, path: Path, key: str) -> bool:
         """扫描器跳过已知文件的元数据前，仍须记住本次可读的别名。"""
+        if str(path.absolute()) in self._accepted:
+            return True
         first = self.first(key)
         if first is None:
             return False
         self._resolved[key] = first
-        self._duplicates[str(path.absolute())] = first
+        self._accepted[str(path.absolute())] = first
         return True
 
     def remember(
@@ -324,13 +326,13 @@ class InputPaths:
         """登记实际接受的路径，返回它之前的首次输入。允许同批中路径重新可读。"""
         spelling = str(path.absolute())
         absolute = path_spelling(spelling)
+        # 只按原拼写认领已经确认过的入口。改指后的新目标仍可作为独立选择。
+        duplicate = self._accepted.get(spelling)
+        if duplicate is None and prefix is not None:
+            duplicate = prefix._accepted.get(spelling)
+        if duplicate is not None:
+            return duplicate
         if key is None:
-            # 同一别名先前已指向某个输入，临时离线不应再单列一份。
-            duplicate = self._duplicates.get(spelling)
-            if duplicate is None and prefix is not None:
-                duplicate = prefix._duplicates.get(spelling)
-            if duplicate is not None:
-                return duplicate
             try:
                 canonical = path_spelling(os.path.realpath(path))
             except OSError:
@@ -342,7 +344,7 @@ class InputPaths:
                 first = prefix.first(key)
             if first is not None:
                 self._resolved[key] = first
-                self._duplicates[spelling] = first
+                self._accepted[spelling] = first
                 return first
 
         # 非严格 realpath 只用于找出可能相同的路径。例如 POSIX 下
@@ -355,11 +357,10 @@ class InputPaths:
             match = self._prior_input(names, path, key is None)
         if key is not None:
             self._resolved[key] = match or path
+            self._accepted[spelling] = match or path
         if match is None:
             for name in names:
                 self._candidates.setdefault(name, []).append((path, key is None))
-        else:
-            self._duplicates[spelling] = match
         return match
 
     def _prior_input(self, names: Iterable[str], path: Path, offline: bool) -> Path | None:
@@ -420,15 +421,26 @@ def unique_inputs(
     *,
     on_duplicate: Callable[[Path, Path], None] | None = None,
     follow_file_links: bool = True,
+    on_resolved: Callable[[Path, str], None] | None = None,
 ) -> Iterator[tuple[Path, str | None]]:
-    """同时返回首次选择时的解析结果，便于写入方只复核之后恢复的路径。"""
+    """同时返回首次选择时的解析结果。需在等待缺件前记录版本的调用方可提供 on_resolved。"""
+
+    def resolve(item: Path) -> str | None:
+        try:
+            resolved = resolve_selection(item, follow_file_links, cancel_check)
+        except OSError:
+            return None
+        if resolved is not None and on_resolved is not None:
+            on_resolved(item, resolved)
+        return resolved
+
     seen = InputPaths(cancel_check)
     pending: list[tuple[Path, str | None]] = []
     for path in paths:
         if cancel_check and cancel_check():
             yield from seen.already_scanned(pending)
             return
-        key = _try_resolve(path, follow_file_links, cancel_check)
+        key = resolve(path)
         if key is not None and not pending:
             first = seen.remember(path, key)
             if first is None:
@@ -445,7 +457,7 @@ def unique_inputs(
             if key is None:
                 if cancel_check and cancel_check():
                     return False
-                pending[index] = item, _try_resolve(item, follow_file_links, cancel_check)
+                pending[index] = item, resolve(item)
         _use_confirmed_names(pending)
         return True
 
@@ -528,12 +540,3 @@ def resolve_selection(
         if cancel_check and cancel_check():
             return None
         return _entry_spelling(path, cancel_check)
-
-
-def _try_resolve(
-    path: Path, follow_file_links: bool, cancel_check: Callable[[], bool] | None
-) -> str | None:
-    try:
-        return resolve_selection(path, follow_file_links, cancel_check)
-    except OSError:
-        return None

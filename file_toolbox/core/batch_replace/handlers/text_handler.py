@@ -163,8 +163,9 @@ class TextHandler:
             # 备份固定到读取的原件。相对目录或符号链接在处理期间改指时不再提交。
             if before_commit is not None and not before_commit(source):
                 return None
-            if file_path.resolve(strict=True) != source:
-                raise OSError("输入路径指向的文件已变化，请重新选择文件")
+            verify_file_version(
+                expected, file_path.stat(), "输入路径指向的文件已变化，请重新选择文件"
+            )
             publish(source, staged, source, expected)
         return count
 

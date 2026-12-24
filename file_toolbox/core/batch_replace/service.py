@@ -56,6 +56,13 @@ class _PreviewVersions:
         if str(path) != str(first) and path in self._groups:
             self._groups.setdefault(first, []).extend(self._groups.pop(path))
 
+    def bind(self, path: Path, resolved: str) -> None:
+        """无预览的直接调用和补回的缺件以首次解析到的原件为准。"""
+        if self._guarded and path not in self._groups:
+            return  # 未经确认的输入仍由 expected 拒绝。
+        if not self._groups.get(path):
+            self._groups[path] = [Path(resolved).stat()]
+
     def expected(self, path: Path) -> stat_result | None:
         versions = self._groups.get(path)
         if self._guarded and versions is None:
@@ -273,11 +280,17 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         def is_cancelled() -> bool:
             return bool(cancel_check and cancel_check())
 
-        # 在访问文件和进入各批次前响应取消。预览、备份、进度和历史使用同一组输入。
+        # 缺件可能推迟整批交付。解析成功时就记录原件，避免后到的文件继承写入。
+        failed: dict[str, str] = {}
+
+        def bind_source(path: Path, key: str) -> None:
+            try:
+                observed.bind(path, key)
+            except OSError as exc:
+                failed[str(path)] = f"无法核对源文件: {exc}"
+
         inputs = list(
-            unique_inputs(
-                files, cancel_check, on_duplicate=observed.merge if preview_stats else None
-            )
+            unique_inputs(files, cancel_check, on_duplicate=observed.merge, on_resolved=bind_source)
         )
         if not inputs:
             return 0, 0, []  # 首项之前已取消，不生成空历史。
@@ -298,7 +311,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         for file_path, _ in inputs:
             if is_cancelled():
                 return 0, 0, errors
-            if error := self._source_error(file_path):
+            if error := self._source_error(file_path) or failed.get(str(file_path)):
                 errors.append(f"{file_path}: {error}")
                 unavailable.add(str(file_path))
 
@@ -314,6 +327,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
             if key is None:
                 try:
                     key = resolved_input(file_path)
+                    observed.bind(file_path, key)
                 except OSError as exc:
                     files.append(file_path)
                     errors.append(f"{file_path}: 无法确认文件路径: {exc}")
