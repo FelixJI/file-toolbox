@@ -102,3 +102,24 @@ def test_full_path_mode_does_not_shorten_rename_or_replace_inputs(app):
     model = FileListModel(files, True, parent)
     model.append_paths([files[0]])
     assert _read(model) == _read(model, Qt.ItemDataRole.ToolTipRole) == list(map(str, files))
+
+
+@pytest.mark.parametrize("as_directory", [False, True])
+def test_reselection_marker_is_distinct_from_literal_source_names(app, as_directory):
+    parent = QListView()
+    model = FileListModel([], False, parent)
+    names = [
+        "东区",
+        "复选第 1 行 · 东区",
+        "文件 · 复选第 1 行 · 东区",
+        "文件 · 文件 · 复选第 1 行 · 东区",
+    ]
+    sources = [Path(name, "月报.xml") if as_directory else Path(name + ".xml") for name in names]
+    selected = [sources[0], *sources]
+    for source in selected:
+        model.append_paths([source])
+    labels = _read(model)
+    assert len(set(labels)) == len(selected)
+    assert [i for i, label in enumerate(labels) if label.startswith("复选第 ")] == [1]
+    assert all(name in label for name, label in zip(names, labels[:1] + labels[2:], strict=True))
+    assert _read(model, Qt.ItemDataRole.ToolTipRole) == list(map(str, selected))

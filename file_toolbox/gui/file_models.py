@@ -75,9 +75,12 @@ class _SelectionLabels:
 
     def display(self, row: int) -> str:
         label = self._rows[row]
-        if label.first == row:
-            return label.text
-        return f"复选第 {label.first + 1} 行 · {label.text}"
+        if label.first != row:
+            return f"复选第 {label.first + 1} 行 · {label.text}"
+        # 真实文件名也可能以复选提示开头。连同说明文字本身一起区分，避免二次重名。
+        if label.text.startswith(("复选第 ", "文件 · ")):
+            return f"文件 · {label.text}"
+        return label.text
 
 
 class FileListModel(QAbstractListModel):
