@@ -1,7 +1,9 @@
 """批量文件重命名核心逻辑。支持 7 种操作组合,预览-执行两段式。"""
 
+import os
 import re
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from enum import Enum
 from os import stat_result
@@ -12,17 +14,47 @@ from file_toolbox.common.base_operation import BaseOperationService
 from file_toolbox.common.file_utils import get_file_info
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.op_schema import ParamRule, regex_replacement_error, validate_params
+from file_toolbox.common.path_map import PathMap
 from file_toolbox.core.rename_execution import (
     PlanEntry,
-    PlanState,
     RenameResult,
     execute,
-    plan_mapping,
+    plan_sources,
+    source_spelling,
     undo_record,
 )
 
 # 文件名本身受文件系统长度限制，先限制补零宽度，避免在检查结果前分配巨大的字符串。
 MAX_NUMBER_DIGITS = 255
+
+
+def _confirmed_spellings(files: list[Path], cancel_check: Callable[[], bool] | None) -> set[str]:
+    """按目录确认原名。最多读取所选数量的目录项，稀疏选择不会遍历整个目录。"""
+    if sys.platform != "win32" or len(files) < 2:
+        return set()
+    groups: dict[str, dict[str, str]] = {}
+    for path in files:
+        groups.setdefault(str(path.parent), {})[path.name] = str(path)
+
+    confirmed: set[str] = set()
+    for folder, names in groups.items():
+        if len(names) == 1:
+            continue
+        if cancel_check and cancel_check():
+            break
+        try:
+            with os.scandir(folder) as entries:
+                for index, entry in enumerate(entries, start=1):
+                    if cancel_check and cancel_check():
+                        return confirmed
+                    if entry.name in names:
+                        confirmed.add(names[entry.name])
+                    if index == len(names):
+                        break
+        except OSError:
+            # 可读取所选文件但无权列出目录时，回到逐件核对。
+            continue
+    return confirmed
 
 
 def _checked_digits(digits: int) -> int:
@@ -158,7 +190,7 @@ class FileRenameService(BaseOperationService):
 
     def apply_operations(
         self, files: list[Path], operations: list[dict[str, Any]]
-    ) -> dict[Path, tuple[Path, str]]:
+    ) -> PathMap[tuple[Path, str]]:
         """
         应用重命名操作
 
@@ -167,39 +199,34 @@ class FileRenameService(BaseOperationService):
             operations: 操作列表，格式: [{"type": "add_prefix", "params": {...}}, ...]
 
         Returns:
-            字典: {原路径: (新路径, 状态消息)}
+            路径映射: {原路径: (新路径, 状态消息)}
         """
-        return {
-            old: (entry.target, entry.message)
+        return PathMap(
+            (old, (entry.target, entry.message))
             for old, entry in self.plan_operations(files, operations).items()
-        }
+        )
 
     def plan_operations(
         self,
         files: list[Path],
         operations: list[dict[str, Any]],
         cancel_check: Callable[[], bool] | None = None,
-    ) -> dict[Path, PlanEntry]:
+    ) -> PathMap[PlanEntry]:
         """核心计划状态决定可执行项,中文消息只用于展示。"""
-        mapping: dict[Path, Path] = {}
-        errors: dict[Path, PlanEntry] = {}
-        for idx, file_path in enumerate(files):
-            if cancel_check and cancel_check():
-                break
-            try:
-                name = file_path.stem
-                for operation in operations:
-                    name = self._apply_single_operation(
-                        name, file_path.suffix, operation, idx, len(files), file_path
-                    )
-                if not name or any(c in name for c in "\\/\x00"):
-                    raise ValueError("输出必须是非空文件名,不能包含路径")
-                mapping[file_path] = file_path.parent / (name + file_path.suffix)
-            except Exception as exc:
-                errors[file_path] = PlanEntry(file_path, PlanState.INVALID, str(exc))
-        plan = plan_mapping(mapping, cancel_check)
-        plan.update(errors)
-        return {path: plan[path] for path in files if path in plan}
+        confirmed = _confirmed_spellings(files, cancel_check)
+
+        def destination(idx: int, file_path: Path) -> tuple[Path, Path]:
+            original = file_path if str(file_path) in confirmed else source_spelling(file_path)
+            name = original.stem
+            for operation in operations:
+                name = self._apply_single_operation(
+                    name, original.suffix, operation, idx, len(files), file_path
+                )
+            if not name or any(c in name for c in "\\/\x00"):
+                raise ValueError("输出必须是非空文件名,不能包含路径")
+            return file_path.parent / (name + original.suffix), original
+
+        return plan_sources(files, destination, cancel_check)
 
     def _apply_single_operation(
         self,
@@ -395,15 +422,15 @@ class FileRenameService(BaseOperationService):
 
     def execute_rename_result(
         self,
-        rename_map: dict[Path, Path],
+        rename_map: Mapping[Path, Path],
         cancel_check: Callable[[], bool] | None = None,
         *,
-        preview_stats: dict[Path, stat_result] | None = None,
+        preview_stats: Mapping[Path, stat_result] | None = None,
     ) -> RenameResult:
         """返回实际成功映射、逐项错误和独立的历史保存错误。"""
         return execute(rename_map, self._history_store, cancel_check, preview_stats=preview_stats)
 
-    def execute_rename(self, rename_map: dict[Path, Path]) -> tuple[int, list[str]]:
+    def execute_rename(self, rename_map: Mapping[Path, Path]) -> tuple[int, list[str]]:
         """旧接口薄适配;计数只包含真实成功操作。"""
         result = self.execute_rename_result(rename_map)
         return result.count, result.messages

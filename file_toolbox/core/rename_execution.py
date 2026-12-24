@@ -5,14 +5,15 @@ import errno
 import os
 import stat
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping, MutableMapping
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 
-from file_toolbox.common.file_utils import verify_file_version
+from file_toolbox.common.file_utils import path_spelling, verify_file_version
 from file_toolbox.common.history import JsonHistoryStore
+from file_toolbox.common.path_map import PathMap
 
 
 class PlanState(Enum):
@@ -28,6 +29,7 @@ class PlanEntry:
     state: PlanState
     detail: str = ""
     source_stat: os.stat_result | None = field(default=None, repr=False, compare=False)
+    disk_source: Path | None = None  # 仅当输入文件名与磁盘上的原名不同。
 
     @property
     def message(self) -> str:
@@ -36,7 +38,7 @@ class PlanEntry:
 
 @dataclass
 class RenameResult:
-    successful: dict[Path, Path] = field(default_factory=dict)
+    successful: MutableMapping[Path, Path] = field(default_factory=PathMap)
     errors: list[str] = field(default_factory=list)
     history_error: str | None = None
     cancelled: bool = False
@@ -50,47 +52,132 @@ class RenameResult:
         return self.errors + ([self.history_error] if self.history_error else [])
 
 
+def source_spelling(path: Path) -> Path:
+    """在 Windows 上取磁盘中的原名和扩展名，保留用户选择的父目录及输入行。"""
+    if sys.platform == "win32":
+        return path.with_name(path.resolve(strict=True).name)
+    return path
+
+
 def path_key(path: Path) -> str:
     return os.path.normcase(os.path.abspath(path))
 
 
+def _same_parent(source: Path, target: Path) -> bool:
+    left, right = source.parent, target.parent
+    try:
+        return left.parts == right.parts or left.resolve().parts == right.resolve().parts
+    except (OSError, ValueError):
+        return False
+
+
+def conflicting_paths(
+    paths: Iterable[Path], cancel_check: Callable[[], bool] | None = None
+) -> dict[str, str] | None:
+    """只对同名候选核对实际父目录。返回各输入拼写的冲突原因，取消时返回 None。"""
+    groups: dict[str, list[Path]] = {}
+    for path in paths:
+        if cancel_check and cancel_check():
+            return None
+        groups.setdefault(os.path.normcase(path.name), []).append(path)
+
+    conflicts: dict[str, str] = {}
+    folders: dict[str, str] = {}
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        # 目标通常尚不存在。只解析目录，避免将目标位置已有的链接当成目标本身。
+        seen: dict[str, str] = {}
+        for path in group:
+            if cancel_check and cancel_check():
+                return None
+            parent = path.parent
+            key = str(parent)
+            if key not in folders:
+                try:
+                    folders[key] = path_spelling(str(parent.resolve()))
+                except (OSError, ValueError, RuntimeError) as exc:
+                    conflicts[str(path)] = f"无法核对同名目标的目录（{exc}）"
+                    continue
+            folder = folders[key]
+            if folder in seen:
+                conflicts[seen[folder]] = conflicts[str(path)] = "批内重复目标"
+            else:
+                seen[folder] = str(path)
+    return conflicts
+
+
 def plan_mapping(
-    mapping: dict[Path, Path], cancel_check: Callable[[], bool] | None = None
-) -> dict[Path, PlanEntry]:
-    """只允许原目录内普通文件改名;批内重复目标全部拒绝。"""
-    counts: dict[str, int] = {}
-    for target in mapping.values():
+    mapping: Mapping[Path, Path],
+    cancel_check: Callable[[], bool] | None = None,
+) -> PathMap[PlanEntry]:
+    """对直接提交的映射重新核对来源和目标。"""
+    return plan_sources(mapping, lambda _, path: (mapping[path], None), cancel_check)
+
+
+def plan_sources(
+    sources: Iterable[Path],
+    destination: Callable[[int, Path], tuple[Path, Path | None]],
+    cancel_check: Callable[[], bool] | None = None,
+) -> PathMap[PlanEntry]:
+    """先确认普通文件，再计算目标和实际可改名行之间的冲突。"""
+    result = PathMap[PlanEntry]()
+    for index, source in enumerate(sources):
         if cancel_check and cancel_check():
-            return {}
-        key = path_key(target)
-        counts[key] = counts.get(key, 0) + 1
-    result = {}
-    for source, target in mapping.items():
-        if cancel_check and cancel_check():
-            break
-        # 一次读取同时供普通文件检查、预览信息展示和执行前复核。
+            return PathMap()
+        # 预览信息、普通文件检查和执行前版本复核共用此读数。不借用链接所指文件名。
         try:
             info = source.stat(follow_symlinks=False)
-        except (OSError, ValueError) as error:
-            result[source] = PlanEntry(target, PlanState.INVALID, f"无法读取文件（{error}）")
+        except (OSError, ValueError) as exc:
+            result[source] = PlanEntry(source, PlanState.INVALID, f"无法读取文件（{exc}）")
             continue
+        if not stat.S_ISREG(info.st_mode):
+            result[source] = PlanEntry(source, PlanState.INVALID, "仅支持普通文件", info)
+            continue
+        try:
+            target, original = destination(index, source)
+        except Exception as exc:
+            result[source] = PlanEntry(source, PlanState.INVALID, str(exc), info)
+            continue
+
         detail = ""
-        if source == target:
+        if not _same_parent(source, target):
+            state, detail = PlanState.INVALID, "仅支持同目录内的重命名"
+        elif path_key(source) == path_key(target):
             state = PlanState.NOOP
         elif (
-            (source.parent != target.parent and source.parent.resolve() != target.parent.resolve())
-            or not target.name
+            not target.name
             or any(c in target.name for c in "\\/:\x00")
             or (os.name == "nt" and os.path.isreserved(target.name))
-            or not stat.S_ISREG(info.st_mode)
         ):
             state, detail = PlanState.INVALID, "仅支持同目录内普通文件的有效文件名"
-        elif counts[path_key(target)] > 1 or os.path.lexists(target):
-            state = PlanState.CONFLICT
-            detail = "批内重复目标" if counts[path_key(target)] > 1 else "目标已存在"
+        elif os.path.lexists(target):
+            # 直接执行没有预览中的原名。遇到已有目标时核实是否是原件的长名。
+            if original is None:
+                try:
+                    original = source_spelling(source)
+                except (OSError, ValueError):
+                    original = None  # 未确认时仍拒绝已有目标。
+            if original is not None and path_key(original) == path_key(target):
+                state = PlanState.NOOP
+            else:
+                state, detail = PlanState.CONFLICT, "目标已存在"
         else:
             state = PlanState.READY
-        result[source] = PlanEntry(target, state, detail, info)
+        alias = original if original is not None and original.name != source.name else None
+        result[source] = PlanEntry(target, state, detail, info, disk_source=alias)
+
+    conflicts = conflicting_paths(
+        (row.target for row in result.values() if row.state == PlanState.READY), cancel_check
+    )
+    if conflicts is None:
+        return PathMap()
+    if conflicts:
+        for source, row in result.items():
+            if cancel_check and cancel_check():
+                return PathMap()
+            if row.state == PlanState.READY and (reason := conflicts.get(str(row.target))):
+                result[source] = replace(row, state=PlanState.CONFLICT, detail=reason)
     return result
 
 
@@ -134,13 +221,14 @@ def file_id(path: Path, expected: os.stat_result | None = None) -> list[int]:
 
 
 def execute(
-    mapping: dict[Path, Path],
+    mapping: Mapping[Path, Path],
     store: JsonHistoryStore | None,
     cancel_check: Callable[[], bool] | None = None,
     *,
-    preview_stats: dict[Path, os.stat_result] | None = None,
+    preview_stats: Mapping[Path, os.stat_result] | None = None,
 ) -> RenameResult:
     result = RenameResult()
+    restored_names: dict[str, str] = {}
     identities: dict[str, list[int]] = {}
     lock = store.operation_lock("rename") if store else nullcontext()
     with lock:
@@ -155,6 +243,8 @@ def execute(
                 result.errors.append(f"{source}: {entry.message}")
                 continue
             try:
+                # 文件移动后已无法由大小写别名查回原名。结果仍以用户输入为键。
+                original = source_spelling(source).absolute() if store else source
                 expected = preview_stats.get(source) if preview_stats else entry.source_stat
                 identity = file_id(source, expected)
                 if cancel_check and cancel_check():
@@ -168,7 +258,9 @@ def execute(
                 result.errors.append(f"{source} → {entry.target}: {exc}")
                 continue
             result.successful[source] = entry.target
-            identities[str(source.absolute())] = identity
+            if store:
+                restored_names[str(original)] = str(entry.target.absolute())
+                identities[str(original)] = identity
         if cancel_check and cancel_check():
             result.cancelled = True
         if store and result.successful:
@@ -177,10 +269,7 @@ def execute(
                     "rename",
                     {
                         "schema_version": 2,
-                        "rename_map": {
-                            str(a.absolute()): str(b.absolute())
-                            for a, b in result.successful.items()
-                        },
+                        "rename_map": restored_names,
                         "file_ids": identities,
                     },
                 )
@@ -213,7 +302,8 @@ def undo_record(store: JsonHistoryStore, record_id: int) -> RenameResult:
             or any(not isinstance(k, str) or not isinstance(v, str) for k, v in mapping.items())
             or any(not isinstance(k, str) or k not in mapping for k in remaining)
             or len(set(remaining)) != len(remaining)
-            or len({path_key(Path(v)) for v in mapping.values()}) != len(mapping)
+            or conflicting_paths(Path(v) for v in mapping.values())
+            or conflicting_paths(Path(k) for k in mapping)
         ):
             result.errors.append("撤销记录不完整或有重复目标,未执行文件操作。")
             return result
@@ -222,7 +312,7 @@ def undo_record(store: JsonHistoryStore, record_id: int) -> RenameResult:
             if (
                 not Path(old).is_absolute()
                 or not Path(new).is_absolute()
-                or Path(old).parent.resolve() != Path(new).parent.resolve()
+                or not _same_parent(Path(old), Path(new))
                 or path_key(Path(old)) == path_key(Path(new))
                 or not isinstance(identity, list)
                 or len(identity) != 2

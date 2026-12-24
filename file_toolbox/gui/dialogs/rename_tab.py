@@ -1,5 +1,6 @@
 """重命名 Tab:批量重命名界面(文件选择 + 操作列表 + 预览/执行)。"""
 
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -12,6 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from file_toolbox.common.history import JsonHistoryStore
+from file_toolbox.common.path_map import PathMap
 from file_toolbox.core.batch_rename import FileRenameService, OperationType
 from file_toolbox.core.rename_execution import PlanEntry, PlanState, RenameResult
 from file_toolbox.core.rename_template import RenameTemplateService
@@ -19,6 +21,7 @@ from file_toolbox.gui.controllers.rename_controller import RenameController
 from file_toolbox.gui.dialogs.operation_dialog import OperationDialog
 from file_toolbox.gui.generated.ui_rename_dialog import Ui_FileRenamerDialog
 from file_toolbox.gui.task_lifecycle import cancellation_observed
+from file_toolbox.gui.workers.file_scan_worker import ScannedFile
 from file_toolbox.gui.workers.rename_worker import RenameExecuteWorker, RenamePreviewWorker
 
 
@@ -32,7 +35,7 @@ class FileRenamerDialog(OperationDialog):
         self._init_batch_dialog()
         self.ui = Ui_FileRenamerDialog()
         self.ui.setupUi(self)
-        self._preview_plan: dict[Path, PlanEntry] = {}
+        self._preview_plan: Mapping[Path, PlanEntry] = {}
         self._ready_count = 0
 
         self._controller = RenameController()
@@ -111,7 +114,7 @@ class FileRenamerDialog(OperationDialog):
         worker.start()
 
     def _on_preview_ok(
-        self, plan: dict[Path, PlanEntry], rows: list[tuple[list[str], None]]
+        self, plan: Mapping[Path, PlanEntry], rows: list[tuple[list[str], None]]
     ) -> None:
         sender = self.sender()
         if sender is None or sender is not self.worker:
@@ -119,7 +122,7 @@ class FileRenamerDialog(OperationDialog):
         apply = self._accept_business_result() and not (
             self._preview_pending or self._task.close_pending
         )
-        if apply and self._requested_snapshot != (self.selected_files, self.operations):
+        if apply and not self._matches_inputs(self._requested_snapshot):
             self._preview_pending = True
             apply = False
         ready = sum(entry.state == PlanState.READY for entry in plan.values())
@@ -156,15 +159,15 @@ class FileRenamerDialog(OperationDialog):
     def _execute(self) -> None:
         if self._task.busy or not self.isEnabled():
             return
-        if self._preview_snapshot != (self.selected_files, self.operations):
+        if self._preview_snapshot is None or not self._matches_inputs(self._preview_snapshot):
             QMessageBox.information(self, "提示", "请先等待当前文件和规则的预览完成。")
             self._do_refresh_preview()
             return
-        ready = {
-            old: entry.target
+        ready = PathMap(
+            (old, entry.target)
             for old, entry in self._preview_plan.items()
             if entry.state == PlanState.READY
-        }
+        )
         if not ready:
             QMessageBox.warning(self, "无可执行", "没有就绪的文件(可能全部冲突或无变化)。")
             return
@@ -177,11 +180,11 @@ class FileRenamerDialog(OperationDialog):
             return
         self._preview_timer.stop()
         self._preview_snapshot = None
-        observed = {
-            path: info
+        observed = PathMap(
+            (path, info)
             for path in ready
             if (info := self._preview_plan[path].source_stat) is not None
-        }
+        )
         worker = RenameExecuteWorker(self._svc, ready, self, preview_stats=observed)
         worker.execute_ok.connect(self._on_execute_ok)
         worker.failed.connect(self._on_worker_failed)
@@ -225,7 +228,7 @@ class FileRenamerDialog(OperationDialog):
             self.worker.isInterruptionRequested()
             or self._preview_pending
             or not self._accept_business_result()
-            or self._requested_snapshot != (self.selected_files, self.operations)
+            or not self._matches_inputs(self._requested_snapshot)
         ):
             return
         self.ui.preview_hint.setText("操作未完成，请检查文件和规则后刷新预览。")
@@ -234,10 +237,7 @@ class FileRenamerDialog(OperationDialog):
     def _on_worker_finished(self) -> None:
         if isinstance(self.worker, RenamePreviewWorker) and cancellation_observed(self.sender()):
             self._task.report_result(self.sender(), "已取消重命名预览。", cancelled=True)
-            if not self._preview_pending and self._requested_snapshot == (
-                self.selected_files,
-                self.operations,
-            ):
+            if not self._preview_pending and self._matches_inputs(self._requested_snapshot):
                 self.ui.preview_hint.setText("已取消预览。点击刷新预览可重新检查文件名。")
         if not self._task.finish(self.sender()):
             return
@@ -265,9 +265,9 @@ class FileRenamerDialog(OperationDialog):
         self.ui.btn_cancel.setEnabled(False)
         self.ui.label_status.setText("正在取消，等待当前操作安全结束…")
 
-    def _sync_selected_paths_after_rename(self, rename_map: dict[Path, Path]) -> None:
+    def _sync_selected_paths_after_rename(self, rename_map: Mapping[Path, Path]) -> None:
         self._file_model.replace_paths([rename_map.get(p, p) for p in self.selected_files])
-        metadata = {}
+        metadata = PathMap[ScannedFile]()
         for path, info in self._file_metadata.items():
             if path in rename_map:
                 target = rename_map[path]

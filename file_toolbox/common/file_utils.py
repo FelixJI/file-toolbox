@@ -91,6 +91,16 @@ def get_file_info(file_path: Path) -> dict[str, Any]:
     return result
 
 
+def path_spelling(name: str) -> str:
+    """只统一 Windows 盘符和共享路径的扩展前缀。读写仍用用户选定的路径。"""
+    if os.name == "nt" and name.startswith("\\\\?\\"):
+        if name[4:8].upper() == "UNC\\":
+            return "\\\\" + name[8:]
+        if name[5:7] == ":\\":
+            return name[4:]
+    return name
+
+
 def expand_files(files: list[Path], directory: Path | None, recursive: bool) -> list[Path]:
     """扩展文件列表:合并显式 files 与 directory(可选递归),去重并保持顺序。"""
     result: list[Path] = list(files)
