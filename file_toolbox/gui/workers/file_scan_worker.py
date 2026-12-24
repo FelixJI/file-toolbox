@@ -66,13 +66,21 @@ class SourceWorker(QThread):
     def __init__(self, files: list[Path], parent: QWidget | None) -> None:
         super().__init__(parent)
         self._files = list(files)
+        self._unresolved: set[str] = set()
         self.rejoined: RejoinedSources | None = None
 
     def _recheck_sources(self, cancel_check: Callable[[], bool] | None = None) -> None:
         if len(self._files) < 2:
             return
         duplicates = DuplicateInputs()
-        kept = list(unique_paths(self._files, cancel_check, on_duplicate=duplicates.record))
+        kept = list(
+            unique_paths(
+                self._files,
+                cancel_check,
+                on_duplicate=duplicates.record,
+                unresolved=self._unresolved,
+            )
+        )
         example = next(iter(duplicates), None)
         if example is not None and not (cancel_check and cancel_check()):
             self.rejoined = RejoinedSources(self._files, kept, example)
@@ -197,7 +205,10 @@ class FileScanWorker(QThread):
             for path in self.existing if self.deduplicate else ():
                 if self._stopping():
                     return
-                first = seen.remember(path, self._key(path))
+                key = self._key(path)
+                if self._stopping():
+                    return
+                first = seen.remember(path, key)
                 if self.recheck_existing:
                     if first is None:
                         kept.append(path)
@@ -211,6 +222,8 @@ class FileScanWorker(QThread):
                 if not self.supported(path):
                     continue
                 key = self._key(path)
+                if self._stopping():
+                    break
                 if key is None:
                     # 改名和替换接受手选的失效路径，保留该行和错误，便于定位原件。
                     if (

@@ -78,6 +78,7 @@ class MarkdownConvertWorker(SourceWorker, LoggableMixin):
                 excel_mode=self._excel_mode,
                 progress_callback=lambda c, t, m: self.progress.emit(c, t, m),
                 cancel_check=self._cancel_check,
+                unresolved=self._unresolved,
             )
             self.logger.info(
                 "Markdown 转换 worker 完成 files=%d cancelled=%s",

@@ -32,7 +32,16 @@ class _FakeService:
         self._cancelled_result = cancelled_result
         self.sort_calls = []
 
-    def sort(self, files, options, output=None, progress_callback=None, cancel_check=None):
+    def sort(
+        self,
+        files,
+        options,
+        output=None,
+        progress_callback=None,
+        cancel_check=None,
+        *,
+        unresolved=None,
+    ):
         self.sort_calls.append((list(files), options, output, cancel_check))
         if self._error:
             raise self._error

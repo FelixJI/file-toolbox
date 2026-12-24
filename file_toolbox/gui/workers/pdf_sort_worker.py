@@ -49,7 +49,11 @@ class PdfSortPreviewWorker(SourceWorker):
         try:
             self._recheck_sources()
             plans, failed = self._svc.plan_pages(
-                self._files, self._options, self.progress.emit, expected_versions=self._versions
+                self._files,
+                self._options,
+                self.progress.emit,
+                expected_versions=self._versions,
+                unresolved=self._unresolved,
             )
         except Exception as error:
             self.failed.emit(str(error))
@@ -124,6 +128,7 @@ class PdfSortWorker(SourceWorker, LoggableMixin):
                 output=output,
                 progress_callback=lambda c, t, m: self.progress.emit(c, t, m),
                 cancel_check=self._cancel_check,
+                unresolved=self._unresolved,
             )
             self.logger.info(
                 "PDF 排序 worker 完成 files=%d cancelled=%s",

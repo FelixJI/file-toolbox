@@ -806,3 +806,27 @@ def test_confirmed_duplicates_follow_final_owner_in_either_folder(
             (str(delivered.absolute()), str(alias)),
         ]
     )
+
+
+def test_cancel_while_strict_resolution_fails_does_not_retry_realpath(tmp_path, monkeypatch):
+    from file_toolbox.common import file_utils
+
+    late = []
+    original = os.path.realpath
+    stopped = False
+    path = tmp_path / "离线.xlsx"
+
+    def resolve(source):
+        nonlocal stopped
+        stopped = True
+        raise OSError("请求未完成时取消")
+
+    def report(source, *args, **kwargs):
+        if stopped:
+            late.append(source)
+        return original(source, *args, **kwargs)
+
+    monkeypatch.setattr(file_utils, "resolved_input", resolve)
+    monkeypatch.setattr(os.path, "realpath", report)
+    assert list(unique_paths([path, tmp_path / "未访问.xlsx"], lambda: stopped)) == [path]
+    assert stopped and late == []

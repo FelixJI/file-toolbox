@@ -71,6 +71,7 @@ class ExcelMergeWorker(SourceWorker, LoggableMixin):
                 self._options,
                 progress_callback=lambda c, t, m: self.progress.emit(c, t, m),
                 cancel_check=self._cancel_check,
+                unresolved=self._unresolved,
             )
             self.logger.info(
                 "Excel 合并 worker 完成 files=%d cancelled=%s",

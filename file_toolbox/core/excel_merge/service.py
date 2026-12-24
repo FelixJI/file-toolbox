@@ -18,7 +18,7 @@ from copy import copy, deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
-from file_toolbox.common.file_utils import check_later_sources
+from file_toolbox.common.file_utils import check_batch_sources
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.operation_errors import OperationResultError, preserve_history_result
@@ -81,6 +81,8 @@ class ExcelMergeService(LoggableMixin):
         files: list[Path],
         options: MergeOptions | None = None,
         progress_callback: ProgressCallback | None = None,
+        *,
+        unresolved: set[str] | None = None,
     ) -> tuple[list[SheetPlan], list[FailedSource]]:
         """读取每个源文件的工作表清单,给出合并后的目标名(不复制内容)。
 
@@ -99,7 +101,7 @@ class ExcelMergeService(LoggableMixin):
         namer = SheetNamer()
         labels = _source_labels(files)
         total = len(files)
-        unavailable = check_later_sources(files, None) or {}
+        unavailable = check_batch_sources(files, None, unresolved) or {}
         for idx, path in enumerate(files, start=1):
             if progress_callback is not None:
                 progress_callback(idx, total, f"读取 {labels[path]}")
@@ -144,6 +146,8 @@ class ExcelMergeService(LoggableMixin):
         options: MergeOptions | None = None,
         progress_callback: ProgressCallback | None = None,
         cancel_check: CancelCheck | None = None,
+        *,
+        unresolved: set[str] | None = None,
     ) -> MergeResult:
         """把 files 的工作表依次合并进一个新建工作簿并写出。
 
@@ -163,7 +167,7 @@ class ExcelMergeService(LoggableMixin):
         try:
             with self._closing_workbook(self._new_workbook()) as dest:
                 result = self._merge_into(
-                    dest, files, output, options, progress_callback, cancel_check
+                    dest, files, output, options, progress_callback, cancel_check, unresolved
                 )
         except Exception as error:
             if result is None:
@@ -182,6 +186,7 @@ class ExcelMergeService(LoggableMixin):
         options: MergeOptions,
         progress_callback: ProgressCallback | None,
         cancel_check: CancelCheck | None,
+        unresolved: set[str] | None,
     ) -> MergeResult:
         """构建并提交输出;工作簿的关闭由调用方统一负责。"""
         namer = SheetNamer()
@@ -190,7 +195,7 @@ class ExcelMergeService(LoggableMixin):
         cancelled = False
         labels = _source_labels(files)
         total = len(files)
-        unavailable = check_later_sources(files, cancel_check)
+        unavailable = check_batch_sources(files, cancel_check, unresolved)
         for idx, path in enumerate(files, start=1):
             if unavailable is None or (cancel_check is not None and cancel_check()):
                 cancelled = True

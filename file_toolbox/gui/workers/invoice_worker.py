@@ -67,7 +67,10 @@ class InvoiceParseWorker(SourceWorker, LoggableMixin):
         originals = {
             str(path)
             for path in unique_paths(
-                self._files, self._cancel_check, on_duplicate=duplicates.record
+                self._files,
+                self._cancel_check,
+                on_duplicate=duplicates.record,
+                unresolved=self._unresolved,
             )
         }
         if self._cancel_check():
@@ -102,6 +105,7 @@ class InvoiceParseWorker(SourceWorker, LoggableMixin):
                 dedupe_strategy=self._dedupe_strategy,
                 progress_callback=lambda c, t: self.progress.emit(c, t),
                 cancel_check=self._cancel_check,
+                unresolved=self._unresolved or None,
             )
             self.logger.info("发票解析 worker 完成 files=%d", len(self._files))
             self.finished_ok.emit(result)

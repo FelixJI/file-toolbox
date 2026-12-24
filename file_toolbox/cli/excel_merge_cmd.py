@@ -42,7 +42,8 @@ def excel_merge(
     if directory is not None and not directory.is_dir():
         typer.secho(f"错误:--dir 不是目录: {directory}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
-    all_files = expand_files(files or [], directory, recursive)
+    unresolved: set[str] = set()
+    all_files = expand_files(files or [], directory, recursive, unresolved=unresolved)
     sources = [p for p in all_files if p.suffix.lower() in SUPPORTED_SUFFIXES]
     skipped = len(all_files) - len(sources)
     if skipped:
@@ -76,7 +77,7 @@ def excel_merge(
     svc = ExcelMergeService(history_store=JsonHistoryStore() if yes else None)
 
     if not yes:
-        plans, failed = svc.plan_sheets(sources, options)
+        plans, failed = svc.plan_sheets(sources, options, unresolved=unresolved)
         if mode == MODE_FORMULAS:
             typer.echo(
                 "公式模式会保留公式，把同一文件内的直接跨表引用改到合并后的工作表名。"
@@ -104,6 +105,7 @@ def excel_merge(
             sources,
             output,
             options,
+            unresolved=unresolved,
             progress_callback=lambda c, t, m: typer.echo(f"  [{c}/{t}] {m}"),
         )
     )

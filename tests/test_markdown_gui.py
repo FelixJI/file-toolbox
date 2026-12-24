@@ -59,6 +59,8 @@ class _FakeService:
         excel_mode="tables",
         progress_callback=None,
         cancel_check=None,
+        *,
+        unresolved=None,
     ):
         self.calls.append(
             {

@@ -36,7 +36,8 @@ def markdown_convert(
     if directory is not None and not directory.is_dir():
         typer.secho(f"错误:--dir 不是目录: {directory}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
-    all_files = expand_files(files or [], directory, recursive)
+    unresolved: set[str] = set()
+    all_files = expand_files(files or [], directory, recursive, unresolved=unresolved)
     sources = [p for p in all_files if p.suffix.lower() in SUPPORTED_SUFFIXES]
     ignored = len(all_files) - len(sources)
     if ignored:
@@ -65,6 +66,9 @@ def markdown_convert(
     if not yes:
         typer.echo("预览(路径计划,未解析内容):")
         for path in sources:
+            if str(path) in unresolved:
+                typer.secho(f"  {path} [失败] 无法确认源文件，请核对后再试", fg=typer.colors.YELLOW)
+                continue
             base = output_dir if output_dir is not None else path.parent
             typer.echo(f"  {path} -> {base / f'{path.stem}.{to}'}")
         mode_note = f"(--excel-mode {excel_mode})" if to == TARGET_XLSX else ""
@@ -81,6 +85,7 @@ def markdown_convert(
             sources,
             output_dir,
             target=to,
+            unresolved=unresolved,
             excel_mode=excel_mode,
             progress_callback=lambda current, total, message: typer.echo(
                 f"  [{current}/{total}] {message}"

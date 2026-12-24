@@ -118,17 +118,21 @@ def test_preflight_cancellation_before_first_file_keeps_outputs_empty(
     assert not history.get_records("markdown_convert")
 
 
-def test_merge_skips_missing_input_even_if_it_arrives_after_first_file(tmp_path, make_xlsx):
+@pytest.mark.parametrize("missing_at", [0, 1])
+def test_merge_skips_missing_input_even_if_it_arrives_during_progress(
+    tmp_path, make_xlsx, missing_at
+):
     from file_toolbox.core.excel_merge import ExcelMergeService
 
     first = make_xlsx("甲.xlsx", {"月报": [[740]]})
     last = make_xlsx("乙.xlsx", {"月报": [[230]]})
-    source = [first, tmp_path / "补件.xlsx", last]
+    source = [first, last]
+    source.insert(missing_at, tmp_path / "补件.xlsx")
     service = ExcelMergeService()
 
     def arrived(current, *_):
-        if current == 2:
-            source[1].write_bytes(first.read_bytes())
+        if current == missing_at + 1:
+            source[missing_at].write_bytes(first.read_bytes())
 
     result = service.merge(source, tmp_path / "全部.xlsx", progress_callback=arrived)
     assert len(result.failed) == 1 and "补件.xlsx" in result.failed[0].error
@@ -137,3 +141,41 @@ def test_merge_skips_missing_input_even_if_it_arrives_after_first_file(tmp_path,
     # 明确开启下一批时，独立补回的同内容文件仍能处理。
     plans, errors = service.plan_sheets(source)
     assert len(plans) == 3 and not errors
+
+
+@pytest.mark.parametrize("execute", [False, True])
+def test_excel_merge_keeps_missing_selection_until_a_new_batch(
+    tmp_path, make_xlsx, monkeypatch, execute
+):
+    from typer.testing import CliRunner
+
+    from file_toolbox.cli import excel_merge_cmd
+    from file_toolbox.cli.main import app
+
+    monthly = make_xlsx("月报.xlsx", {"月报": [[740]]})
+    missing = tmp_path / "补交.xlsx"
+    output = tmp_path / "汇总.xlsx"
+    expand = excel_merge_cmd.expand_files
+
+    def reconnect(*args, **kwargs):
+        files = expand(*args, **kwargs)
+        if not missing.exists():
+            missing.write_bytes(monthly.read_bytes())
+        return files
+
+    monkeypatch.setattr(excel_merge_cmd, "expand_files", reconnect)
+    runner = CliRunner()
+    args = ["excel-merge", str(missing), str(monthly), "-o", str(output)]
+    result = runner.invoke(app, args + (["--yes"] if execute else []))
+    assert result.exit_code == int(execute)
+    assert "补交.xlsx" in result.output and "失败" in result.output
+    if execute:
+        with closing(load_workbook(output, read_only=True)) as book:
+            assert book.sheetnames == ["月报-月报"] and book.active["A1"].value == 740
+    else:
+        assert "合并 1 个工作表" in result.output and not output.exists()
+
+    # 下一次主动选择时，补回的独立同内容原件可再处理，原有结果不参与输入。
+    later = runner.invoke(app, args)
+    assert later.exit_code == 0 and "合并 2 个工作表" in later.output
+    assert "补交.xlsx | 月报" in later.output

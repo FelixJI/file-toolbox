@@ -104,21 +104,32 @@ def path_spelling(name: str) -> str:
     return name
 
 
-def check_later_sources(
-    files: list[Path], cancel_check: Callable[[], bool] | None
+def check_batch_sources(
+    files: list[Path],
+    cancel_check: Callable[[], bool] | None,
+    unresolved: set[str] | None,
 ) -> dict[str, str] | None:
-    """首件处理前记下尚不可用的后续来源。取消时不再读目录。
+    """冻结交接时不可用的原件，避免首条进度、稍后补件或本批成品激活另一行。
 
-    首件由读取器直接检查。后面的路径可能因目录联接恢复或本批生成成品
-    而突然可读，不能再作为新来源。调用方仍须在每件开始前检查取消。
+    CLI 和桌面传入复核后仍未解析的路径。直接调用服务时也要在第一条进度前
+    确认首件。每件处理前调用方仍须检查取消。
     """
     errors: dict[str, str] = {}
-    for index in range(1, len(files)):
+    if len(files) < 2 and not unresolved:
+        return errors
+    for index, path in enumerate(files):
         if cancel_check and cancel_check():
             return None
-        path = files[index]
+        if unresolved and str(path) in unresolved:
+            errors[str(path)] = f"选定时无法确认源文件 {path}，请核对后再试"
+            continue
         try:
-            path.stat()
+            if index == 0:
+                # 首件紧接预检读取。直接传入路径时，先核实它不会是缺失的入口。
+                if unresolved is None:
+                    resolved_input(path)
+            else:
+                path.stat()
         except (OSError, ValueError) as exc:
             errors[str(path)] = f"批次开始时无法读取源文件 {path}（{exc}），请核对后再试"
     return errors
@@ -131,6 +142,7 @@ def expand_files(
     *,
     on_duplicate: Callable[[Path, Path], None] | None = None,
     follow_file_links: bool = True,
+    unresolved: set[str] | None = None,
 ) -> list[Path]:
     """扩展文件列表:合并显式 files 与 directory(可选递归),去重并保持顺序。"""
     result: list[Path] = list(files)
@@ -147,7 +159,12 @@ def expand_files(
         else:
             result.extend(p for p in directory.iterdir() if p.is_file())
     return list(
-        unique_paths(result, on_duplicate=on_duplicate, follow_file_links=follow_file_links)
+        unique_paths(
+            result,
+            on_duplicate=on_duplicate,
+            follow_file_links=follow_file_links,
+            unresolved=unresolved,
+        )
     )
 
 
@@ -218,13 +235,16 @@ class InputPaths:
         self._candidates: dict[str, list[tuple[Path, bool]]] = {}
 
     def already_scanned(
-        self, pending: Iterable[tuple[Path, str | None, Path | None]]
+        self, pending: Iterable[tuple[Path, str | None]]
     ) -> Iterator[tuple[Path, str | None]]:
-        """取消后仅凭初选及已取得的复核结果交付，不再探测磁盘或网络目录。"""
+        """取消后仅凭取得的解析结果和原拼写交付，不再探测磁盘或网络目录。"""
         known = set(self._resolved)
-        for path, key, first in pending:
-            if first is not None or (key is not None and key in known):
+        inputs = {str(path.absolute()) for group in self._candidates.values() for path, _ in group}
+        for path, key in pending:
+            name = str(path.absolute())
+            if name in inputs or (key is not None and key in known):
                 continue
+            inputs.add(name)
             if key is not None:
                 known.add(key)
             yield path, key
@@ -307,11 +327,14 @@ def unique_paths(
     *,
     on_duplicate: Callable[[Path, Path], None] | None = None,
     follow_file_links: bool = True,
+    unresolved: set[str] | None = None,
 ) -> Iterator[Path]:
     """保留首次输入。回调传递逐次合并，展示时用 DuplicateInputs 展开最终归属。"""
-    for path, _ in unique_inputs(
+    for path, key in unique_inputs(
         paths, cancel_check, on_duplicate=on_duplicate, follow_file_links=follow_file_links
     ):
+        if key is None and unresolved is not None:
+            unresolved.add(str(path))
         yield path
 
 
@@ -324,8 +347,7 @@ def unique_inputs(
 ) -> Iterator[tuple[Path, str | None]]:
     """同时返回首次选择时的解析结果，便于写入方只复核之后恢复的路径。"""
     seen = InputPaths()
-    pending: list[tuple[Path, str | None, Path | None]] = []
-    scanned = InputPaths() if cancel_check else None
+    pending: list[tuple[Path, str | None]] = []
     for path in paths:
         if cancel_check and cancel_check():
             yield from seen.already_scanned(pending)
@@ -339,16 +361,15 @@ def unique_inputs(
                 on_duplicate(path, first)
             continue
 
-        # 缺件可能是后续条目的首次来源。只有中途取消才使用初选时的结果。
-        first = scanned.remember(path, key, prefix=seen) if scanned is not None else None
-        pending.append((path, key, first))
+        # 缺件可能是后续条目的首次来源。先缓存解析结果，取消前不启动额外探测。
+        pending.append((path, key))
 
     def refresh_missing() -> bool:
-        for index, (item, key, prior) in enumerate(pending):
+        for index, (item, key) in enumerate(pending):
             if key is None:
                 if cancel_check and cancel_check():
                     return False
-                pending[index] = item, _try_resolve(item, follow_file_links), prior
+                pending[index] = item, _try_resolve(item, follow_file_links)
         return True
 
     # 末项复核也可能补回前面的文件。全部复核结束后才按原顺序交付这一段。
@@ -361,11 +382,11 @@ def unique_inputs(
         # 缺件尚未补回时，先处理可读路径的直接复选，再处理不同拼写。
         # 不在回调期间交付代表行。提示若使入口恢复，按原顺序把该组再归到早先入口。
         for direct_only in (True, False):
-            if not any(key is None for _, key, _ in pending):
+            if not any(key is None for _, key in pending):
                 break
             provisional = InputPaths()
             previous = len(reported)
-            for index, (path, key, _) in enumerate(pending):
+            for index, (path, key) in enumerate(pending):
                 if index in reported:
                     continue
                 if cancel_check and cancel_check():
@@ -380,7 +401,7 @@ def unique_inputs(
                 yield from seen.already_scanned(pending)
                 return
 
-    for index, (path, key, _) in enumerate(pending):
+    for index, (path, key) in enumerate(pending):
         if index in reported:
             continue
         if cancel_check and cancel_check():

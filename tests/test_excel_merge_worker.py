@@ -36,7 +36,9 @@ class _FakeService:
         self._error = error
         self.merge_calls: list[dict] = []
 
-    def merge(self, files, output, options, progress_callback=None, cancel_check=None):
+    def merge(
+        self, files, output, options, progress_callback=None, cancel_check=None, *, unresolved=None
+    ):
         self.merge_calls.append({"files": list(files), "output": output, "options": options})
         if self._error:
             raise self._error

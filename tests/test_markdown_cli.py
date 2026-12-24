@@ -226,6 +226,8 @@ def test_cancel_reports_completed_outputs(tmp_path, monkeypatch):
             excel_mode="tables",
             progress_callback=None,
             cancel_check=None,
+            *,
+            unresolved=None,
         ):
             return ConversionResult(
                 [

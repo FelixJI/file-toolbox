@@ -141,8 +141,8 @@ def test_pdf_real_worker_keeps_outputs_when_preference_fails(
 
     def run(*args, **kwargs):
         if cancelled:
-            checks = iter([False, True])
-            kwargs["cancel_check"] = lambda: next(checks)
+            # 在首份真实成品提交后请求取消，预检也会查询取消状态。
+            kwargs["cancel_check"] = (tmp_path / "outputs" / "source_排序.pdf").exists
         return sort(*args, **kwargs)
 
     execute = Mock(side_effect=run)

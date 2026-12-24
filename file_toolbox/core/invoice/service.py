@@ -5,7 +5,7 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 
-from file_toolbox.common.file_utils import check_later_sources
+from file_toolbox.common.file_utils import check_batch_sources
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.operation_errors import (
     HistorySaveError,
@@ -92,6 +92,8 @@ class InvoiceService:
         dedupe_strategy: str = KEEP_ALL,
         progress_callback: Callable[[int, int], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        *,
+        unresolved: set[str] | None = None,
     ) -> ParseResult:
         """解析文件列表,应用去重,返回 ParseResult。
 
@@ -111,7 +113,7 @@ class InvoiceService:
         failed: list[FailedFile] = []
         labels = _source_labels(files)
         total = len(files)
-        unavailable = check_later_sources(files, cancel_check)
+        unavailable = check_batch_sources(files, cancel_check, unresolved)
         for idx, fp in enumerate(files):
             if unavailable is None or (cancel_check is not None and cancel_check()):
                 break
