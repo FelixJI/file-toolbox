@@ -1,6 +1,7 @@
 """Only independent, unchanged choices may survive a new document scan."""
 
 import json
+import re
 from dataclasses import replace
 
 import pytest
@@ -10,6 +11,8 @@ from file_toolbox.cli.main import app
 from file_toolbox.core.document_batch import (
     DecisionGroup,
     ManualReview,
+    NamingRule,
+    NamingRules,
     ReviewSession,
     RootMap,
     ScanCancelled,
@@ -156,6 +159,8 @@ def test_scan_failures_rules_and_unstable_reads_refuse_resume(tmp_path):
     [
         "root",
         "duplicate_doc",
+        "root_as_file",
+        "malformed_fields",
         "repeated_member",
         "bad_ref",
         "foreign_rep",
@@ -177,6 +182,12 @@ def test_untrusted_choices_cannot_be_repaired_by_removing_an_input(tmp_path, def
     docs = data["binding"]["documents"]
     if defect == "root":
         docs[0]["source"]["root_id"] = "other"
+    elif defect == "root_as_file":
+        bad = {"root_id": "a", "relative_path": "."}
+        docs.append({**docs[0], "source": bad})
+        data["groups"].append({"members": [bad], "state": "reviewed", "representative": bad})
+    elif defect == "malformed_fields":
+        docs[0]["fields"] = {"title": None}
     elif defect == "duplicate_doc":
         docs.append(docs[0])
     elif defect == "repeated_member":
@@ -239,6 +250,7 @@ def test_cli_resume_preview_exclusion_write_and_strict_reload(tmp_path):
     preview = runner.invoke(app, cmd)
     assert preview.exit_code == 0
     assert "保留原分组 4" in preview.output and "2 组待定" in preview.output
+    assert "已选代表 2 组" in preview.output and "补充协议 1 组" in preview.output
     assert 'a:"晚到.txt"' in preview.output and "新增" in preview.output
     assert "OFFLINE_SECRET" not in preview.output
     assert snapshot() == before
@@ -262,3 +274,22 @@ def test_matching_title_without_extractable_text_still_undoes_choice(tmp_path):
     assert plan.decisions.groups[2] == DecisionGroup((D,))
     assert plan.cleared_reviews == 1
     assert any(c.source == D and "标题" in c.reason for c in plan.changes)
+
+
+def test_missing_members_must_have_fields_from_the_same_rules(tmp_path):
+    roots, _, original = _batch(tmp_path)
+    rules = NamingRules((NamingRule("stem", "filename", re.compile(r"(?P<title>.+)\.txt")),))
+    report = ReviewSession().build(roots, rules=rules)
+    path = tmp_path / "分类.json"
+    write_decisions(path, report, replace(original, binding=report.binding))
+    roots.path_for(B).unlink()
+    fresh = ReviewSession().build(roots, rules=rules)
+    assert resume_decisions(path, fresh).decisions.groups[0] == DecisionGroup((A,))
+    data = json.loads(path.read_text(encoding="utf-8"))
+    old = next(
+        d for d in data["binding"]["documents"] if d["source"]["relative_path"] == "copy.txt"
+    )
+    old["fields"]["title"]["conflict"] = 0  # 不能把数字 0 当成 JSON 的 false
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="命名字段"):
+        resume_decisions(path, fresh)

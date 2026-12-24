@@ -84,9 +84,14 @@ def _summary(report: ReviewReport) -> None:
 
 
 def _resume_summary(plan: ResumePlan) -> None:
-    representatives = sum(group.representative is not None for group in plan.decisions.groups)
+    representatives = sum(
+        group.state == "reviewed" and group.representative is not None
+        for group in plan.decisions.groups
+    )
+    supplements = sum(group.state == "supplement" for group in plan.decisions.groups)
     typer.echo(
-        f"续审草稿：保留原分组 {plan.retained_groups} 组，其中有代表 {representatives} 组；"
+        f"续审草稿：保留原分组 {plan.retained_groups} 组，其中已选代表 {representatives} 组，"
+        f"另有独立保留的补充协议 {supplements} 组；"
         f"当前共 {plan.pending_groups} 组待定，撤下人工确认 {plan.cleared_reviews} 条"
     )
     for change in plan.changes:

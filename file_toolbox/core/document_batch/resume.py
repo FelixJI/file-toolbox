@@ -5,7 +5,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 
-from .comparison import number_and_title
+from .comparison import InputVersion, number_and_title
 from .decisions import (
     DecisionGroup,
     ReviewDecisions,
@@ -18,7 +18,7 @@ from .decisions import (
 )
 from .models import SourceRef, validate_native_parts
 from .review import ReviewReport
-from .rules import _array, _object, _string
+from .rules import NamingRule, NamingRules, _array, _object, _string
 from .scanner import DOCUMENT_SUFFIXES, check_cancel
 
 
@@ -49,7 +49,7 @@ def _previous_inputs(
     config: dict[str, object],
     report: ReviewReport,
     cancel: Callable[[], bool] | None,
-) -> dict[SourceRef, dict[str, object]]:
+) -> dict[SourceRef, InputVersion]:
     binding = report.binding
     expected = asdict(replace(binding, documents=()))
     old = _object(config.get("binding"), set(expected), "原决定绑定").copy()
@@ -57,28 +57,45 @@ def _previous_inputs(
     del expected["documents"]
     if _canonical(old) != _canonical(expected):
         raise ValueError("根 ID、命名设置、审阅规则或扫描覆盖不一致，不能续审")
-    previous: dict[SourceRef, dict[str, object]] = {}
+    # 已移走的材料没有当前扫描记录。仅用本次扫描的规则和原相对名核对字段，
+    # 不执行旧 JSON 指定的表达式，也不从原来源构造物理路径。
+    naming = NamingRules(
+        tuple(
+            NamingRule(
+                rule.id,
+                "filename" if rule.target == "filename" else "relative_path",
+                re.compile(rule.pattern, rule.flags),
+            )
+            for rule in binding.naming_rules
+        ),
+        {entry.source: entry.fields for entry in binding.naming_overrides},
+    )
+    current = {doc.source: doc for doc in binding.documents}
+    previous: dict[SourceRef, InputVersion] = {}
     for version in versions:
         check_cancel(cancel)
         row = _object(version, {"source", "sha256", "format", "status", "fields"}, "原材料")
         source = _source_ref(row.get("source"))
-        if source.relative_path != ".":
-            validate_native_parts(source.relative_path.split("/"))
-        suffix = "." + _string(row, "format")
+        if source.relative_path == ".":
+            raise ValueError("原决定把根目录列成了文件，请检查原决定中的来源")
+        validate_native_parts(source.relative_path.split("/"))
+        suffix = PurePosixPath(source.relative_path).suffix.lower()
+        digest = _string(row, "sha256")
         if (
             source.root_id not in binding.root_ids
             or source in previous
-            or row.get("status") != "ok"
-            or not re.fullmatch("[0-9a-f]{64}", _string(row, "sha256"))
             or suffix not in DOCUMENT_SUFFIXES
-            or (
-                source.relative_path != "."
-                and PurePosixPath(source.relative_path).suffix.lower() != suffix
-            )
-            or not isinstance(row.get("fields"), dict)
+            or not re.fullmatch("[0-9a-f]{64}", digest)
         ):
             raise ValueError("原决定有重复、未知或无法核验的材料，不能续审")
-        previous[source] = row
+        recorded = (
+            replace(current[source], sha256=digest)
+            if source in current
+            else InputVersion(source, digest, suffix[1:], "ok", naming.extract(source))
+        )
+        if _canonical(row) != _canonical(asdict(recorded)):
+            raise ValueError("原决定的材料格式、状态或命名字段不符，不能续审")
+        previous[source] = recorded
     return previous
 
 
@@ -100,7 +117,7 @@ def _check_scan(report: ReviewReport) -> None:
 
 def _affected_sources(
     report: ReviewReport,
-    previous: dict[SourceRef, dict[str, object]],
+    previous: dict[SourceRef, InputVersion],
     cancel: Callable[[], bool] | None,
 ) -> tuple[dict[SourceRef, str], list[tuple[SourceRef, SourceRef]]]:
     current = {doc.source for doc in report.binding.documents}
@@ -110,7 +127,7 @@ def _affected_sources(
         old = previous.get(doc.source)
         if old is None:
             reasons[doc.source] = "新增材料"
-        elif _canonical(old) != _canonical(asdict(doc)):
+        elif old != doc:
             reasons[doc.source] = "内容或输入信息变化"
     # 只从新增和改件出发。两个旧组曾被建议合并，不足以推翻人工拆分。
     changed = current.intersection(reasons)
