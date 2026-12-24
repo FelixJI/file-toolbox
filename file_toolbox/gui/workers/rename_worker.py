@@ -66,7 +66,8 @@ class RenamePreviewWorker(QThread):
                 return True
             names.append(entry.disk_source or path)
         # 这里只筛出可能重叠的来源，最终仍由导入层核实，避免合并合法的独立文件。
-        return bool(conflicting_paths(names, self._cancel_check))
+        # 来源目录刚刚断开时，宽松解析会把缺失的入口当成另一个独立目录。
+        return bool(conflicting_paths(names, self._cancel_check, require_existing_parent=True))
 
     def run(self) -> None:
         try:
@@ -75,16 +76,26 @@ class RenamePreviewWorker(QThread):
                 self.failed.emit(message)
                 return
             plan = self.svc.plan_operations(self.files, self.operations, self._cancel_check)
-            # 已恢复的来源可能出现在不同输入行。只在合并后重排，确保编号没有空位。
+            # 确认首次来源后，清单长度和来源的可读性都有可能改变。
             if self._may_overlap(plan):
+                unresolved: set[str] = set()
                 self.sources = list(
-                    unique_paths(self.files, self._cancel_check, follow_file_links=False)
+                    unique_paths(
+                        self.files,
+                        self._cancel_check,
+                        follow_file_links=False,
+                        unresolved=unresolved,
+                    )
                 )
                 if self._cancel_check():
                     return
-                if len(self.sources) != len(self.files):
+                if len(self.sources) != len(self.files) or any(
+                    (entry.source_stat is None) != (str(path) in unresolved)
+                    for path, entry in plan.items()
+                ):
+                    # 复核后才接回的输入留在原位置报错，不能挤占其他原件的编号。
                     plan = self.svc.plan_operations(
-                        self.sources, self.operations, self._cancel_check
+                        self.sources, self.operations, self._cancel_check, unresolved=unresolved
                     )
             if self._cancel_check():
                 return

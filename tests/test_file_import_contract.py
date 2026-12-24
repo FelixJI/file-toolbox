@@ -1431,3 +1431,95 @@ def test_cancel_in_final_existing_selection_does_not_open_the_new_folder(
     assert worker.cancellation_observed and not worker.scanned_count
     assert not opened
     host.close()
+
+
+@pytest.mark.parametrize("timing", ["during_check", "after_check", "disconnected"])
+@pytest.mark.parametrize("rule", ["add_number", "add_prefix"])
+def test_rename_second_plan_reflects_the_final_input_check(
+    isolated, tmp_path, monkeypatch, timing, rule
+):
+    monkeypatch.chdir(tmp_path)
+    late, regular, other = Path("补交.txt"), Path("甲.txt"), Path("乙.txt")
+    regular.write_bytes(b"740")
+    other.write_bytes(b"230")
+    first = [late, regular, other]
+    expected = list(first)
+    if timing == "after_check":
+        # 选择时尚未核对别名。复查会合并乙，不能把随后到达的补交文件算进去。
+        first.append(other.absolute())
+    else:
+        # 一份始终缺失的材料要求复核全批，复核前后文件总数不变。
+        expected.append(Path("待收.txt"))
+        first = list(expected)
+        if timing == "disconnected":
+            late.write_bytes(b"012")
+
+    service = FileRenameService()
+    original = service.plan_operations
+    passes = []
+
+    def change_between_passes(files, *args, **kwargs):
+        passes.append(list(files))
+        if len(passes) == 2 and timing == "after_check":
+            late.write_bytes(b"012")
+        plan = original(files, *args, **kwargs)
+        if len(passes) == 1:
+            if timing == "disconnected":
+                late.rename("已取走.txt")
+            if timing == "during_check":
+                late.write_bytes(b"012")
+        return plan
+
+    monkeypatch.setattr(service, "plan_operations", change_between_passes)
+    parent = QWidget()
+    params = {"digits": 3} if rule == "add_number" else {"text": "已核-"}
+    worker = RenamePreviewWorker(service, first, [{"type": rule, "params": params}], {}, parent)
+    results = []
+    worker.preview_ok.connect(lambda plan, rows: results.append((plan, rows)))
+    worker.run()
+    ((plan, rows),) = results
+    assert list(plan) == worker.sources == expected
+    assert len(rows) == len(expected)
+    ready = [path for path in plan if plan[path].state == rename_execution.PlanState.READY]
+    assert ready == ([late, regular, other] if timing == "during_check" else [regular, other])
+    if timing != "during_check":
+        assert plan[late].state == rename_execution.PlanState.INVALID
+    assert plan[regular].target.name == ("甲[002].txt" if rule == "add_number" else "已核-甲.txt")
+    assert plan[other].target.name == ("乙[003].txt" if rule == "add_number" else "已核-乙.txt")
+    assert regular.read_bytes() == b"740" and other.read_bytes() == b"230"
+    parent.close()
+
+
+def test_rename_preview_rechecks_a_same_name_folder_lost_after_the_first_read(
+    isolated, tmp_path, monkeypatch
+):
+    first, second = tmp_path / "先交", tmp_path / "后交"
+    first.mkdir()
+    second.mkdir()
+    left, right = first / "复函.txt", second / "复函.txt"
+    left.write_bytes(b"740")
+    right.write_bytes(b"230")
+    service = FileRenameService()
+    original = service.plan_operations
+    offline = tmp_path / "离线"
+
+    def disconnect(*args, **kwargs):
+        plan = original(*args, **kwargs)
+        if not offline.exists():
+            first.rename(offline)
+        return plan
+
+    monkeypatch.setattr(service, "plan_operations", disconnect)
+    parent = QWidget()
+    worker = RenamePreviewWorker(
+        service, [left, right], [{"type": "add_number", "params": {"digits": 3}}], {}, parent
+    )
+    results = []
+    worker.preview_ok.connect(lambda plan, rows: results.append(plan))
+    worker.run()
+    (plan,) = results
+    assert plan[left].state == rename_execution.PlanState.INVALID
+    assert plan[right].state == rename_execution.PlanState.READY
+    assert plan[right].target == second / "复函[002].txt"
+    assert (offline / left.name).read_bytes() == b"740" and right.read_bytes() == b"230"
+    parent.close()

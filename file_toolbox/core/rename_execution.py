@@ -72,7 +72,10 @@ def _same_parent(source: Path, target: Path) -> bool:
 
 
 def conflicting_paths(
-    paths: Iterable[Path], cancel_check: Callable[[], bool] | None = None
+    paths: Iterable[Path],
+    cancel_check: Callable[[], bool] | None = None,
+    *,
+    require_existing_parent: bool = False,
 ) -> dict[str, str] | None:
     """只对同名候选核对实际父目录。返回各输入拼写的冲突原因，取消时返回 None。"""
     groups: dict[str, list[Path]] = {}
@@ -95,7 +98,9 @@ def conflicting_paths(
             key = str(parent)
             if key not in folders:
                 try:
-                    folders[key] = path_spelling(str(parent.resolve()))
+                    folders[key] = path_spelling(
+                        str(parent.resolve(strict=require_existing_parent))
+                    )
                 except (OSError, ValueError, RuntimeError) as exc:
                     conflicts[str(path)] = f"无法核对同名目标的目录（{exc}）"
                     continue
