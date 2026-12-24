@@ -34,9 +34,13 @@ def _detail(amount):
 
 def _detail_of(formula: str) -> str:
     """从 ='X'!$B$2 / =X!$B$2 / =SUM('X'!B2:B3) 这类引用里取出工作表名。"""
-    matched = re.match(r"^=(?:[A-Z]+\()?\x27?((?:[^\x27]|\x27\x27)+)\x27?!", formula)
-    assert matched, formula
-    return matched.group(1).replace("''", "'")
+    assert formula.startswith("=")
+    name, mark, address = formula[1:].removeprefix("SUM(").rpartition("!")
+    assert name and mark and address, formula
+    if name.startswith("'"):
+        assert name.endswith("'")
+        return name[1:-1].replace("''", "'")
+    return name
 
 
 # ==================== AC1:直接引用按实际分配的名称重定向 ====================
@@ -546,7 +550,8 @@ def test_strasse_and_strasse_are_distinct_sheets_even_when_hidden(make_xlsx, tmp
             assert (
                 ws["A1"].value == f"='{ss}'!B2+'{se}'!B2+'{se}'!C2"
             )  # STRASSE 回退到唯一的 Strasse
-            assert wb[_detail_of(ws["A1"].value)]["B2"].value == 120
+            first = ws["A1"].value.split("+", 1)[0]
+            assert wb[_detail_of(first)]["B2"].value == 120
         finally:
             wb.close()
     hidden = make_xlsx("h.xlsx", sheets)
@@ -735,6 +740,7 @@ def test_quoted_prefix_boundaries_are_legal_and_formulas_follow_assigned_titles(
         ('INDIRECT("Am"&"ount")', False),
         ("aMOUNT", False),
         ("Amount", True),
+        ("SUM(Amount:INDEX(明细!B:B,3))", False),
     ],
 )
 def test_references_to_definitions_are_not_silently_changed_to_zero(tmp_path, expression, local):
@@ -772,7 +778,13 @@ def test_unused_defined_name_does_not_block_unrelated_formulas(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "reference, hidden", [("Sales[Amount]", True), ("Sales[Amount]", False), ("sALes", False)]
+    "reference, hidden",
+    [
+        ("Sales[Amount]", True),
+        ("Sales[Amount]", False),
+        ("sALes", False),
+        ("Sales:INDEX(明细!B:B,3)", False),
+    ],
 )
 def test_summary_cannot_lose_its_excel_table(tmp_path, reference, hidden):
     path = tmp_path / "营业部.xlsx"
@@ -850,8 +862,11 @@ def test_unused_name_cannot_shadow_a_builtin_sum_call_in_an_imported_workbook(tm
         source.active["A1"] = "=SUM(明细!B2:B3)"
         source.create_sheet("明细")["B2"] = 120
         source.defined_names.add(DefinedName("SUM", attr_text="'明细'!$B$2"))
+        source.active["A2"] = "=SUM(B2:INDEX(B:B,3))"
+        source.defined_names.add(DefinedName("INDEX", attr_text="'明细'!$B$2"))
         source.save(src)
     result = ExcelMergeService().merge([src], tmp_path / "汇总.xlsx", FORMULAS)
     assert result.success
     with closing(load_workbook(result.output)) as merged:
         assert merged.active["A1"].value == "=SUM('分部-明细'!B2:B3)"
+        assert merged.active["A2"].value == "=SUM(B2:INDEX(B:B,3))"

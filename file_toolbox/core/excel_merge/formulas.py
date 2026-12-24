@@ -235,9 +235,13 @@ class FormulaRedirector:
         ):
             return
         ref = token.value.removesuffix("(")
-        function = ref.rsplit(":", 1)[-1].lstrip("@").upper().removeprefix("_XLFN.")
+        start, _, name = ref.rpartition(":")
+        function = name.lstrip("@").upper().removeprefix("_XLFN.")
         if token.type == Token.FUNC and function in FORMULAE:
-            return  # 内置函数调用并不引用同名定义。
+            # Amount:INDEX( 会合成一个标记。仅豁免函数名，区间起点仍可能丢失。
+            if not start:
+                return
+            ref = start
         if token.type == Token.OPERAND and function == "INDIRECT":
             # 函数名与括号之间的空白会被解析成分离的操作数，不能跳过安全检查。
             raise _fail(cell, formula, self._indirect("请去除函数名与括号之间的空格后再预览"))
