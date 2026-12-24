@@ -318,3 +318,118 @@ def test_missing_entry_during_undo_requires_removal_and_reselection(session, mon
     wait_page(page)
     assert page._preview_plan[alias].source_stat is not None
     assert page._ready_count == 2 and current.read_bytes() == b"new"
+
+
+@pytest.mark.parametrize("replaced", [True, False])
+def test_undo_rejection_does_not_authorize_another_file_under_the_same_name(session, replaced):
+    window, page, history, notices = session
+    (original,), (current,) = _archive(window, "结算.txt")
+    _preview(page, [current])
+    held = current.rename("暂存.txt")
+    if replaced:
+        current.write_bytes(b"230")
+    _undo(history())
+    if not replaced:
+        current.write_bytes(b"230")
+    page.ui.btn_refresh_preview.click()
+    wait_page(page)
+    assert not page.ui.btn_execute.isEnabled() and page._ready_count == 0
+    assert "移除后重新选择" in page._preview_plan[current].message
+    assert not original.exists() and held.read_text(encoding="utf-8") == "结算"
+    assert current.read_bytes() == b"230"
+
+
+def test_undo_when_history_name_cannot_be_confirmed_preserves_an_independent_file(
+    session, monkeypatch
+):
+    window, page, history, notices = session
+    (original,), (current,) = _archive(window, "交货单.txt")
+    Path("中转").mkdir()
+    alias = Path("中转") / ".." / current.name
+    other = Path("其他") / current.name
+    other.parent.mkdir()
+    other.write_bytes(b"230")
+    _preview(page, [alias, other])
+    resolve = Path.resolve
+
+    def unavailable(path, *args, **kwargs):
+        if str(path) == str(current) and kwargs.get("strict"):
+            raise PermissionError("历史路径暂时无法规范化")
+        return resolve(path, *args, **kwargs)
+
+    with monkeypatch.context() as restricted:
+        restricted.setattr(Path, "resolve", unavailable)
+        _undo(history())
+    assert original.read_text(encoding="utf-8") == "交货单" and not current.exists()
+    assert not page.ui.btn_execute.isEnabled()
+    current.write_bytes(b"new")
+    page.ui.btn_refresh_preview.click()
+    wait_page(page)
+    assert "移除后重新选择" in page._preview_plan[alias].message
+    assert page._ready_count == 1 and page._preview_plan[other].source_stat is not None
+    page.ui.btn_execute.click()
+    wait_page(page)
+    assert current.read_bytes() == b"new" and not other.exists()
+    assert other.with_name("归档-" + other.name).read_bytes() == b"230"
+
+
+def test_three_undos_cannot_transfer_an_unverified_row_to_another_original(session, monkeypatch):
+    window, page, history, notices = session
+    (a,), (shared,) = _archive(window, "甲.txt")
+    y, b = Path("已复核.txt").absolute(), Path("乙.txt").absolute()
+    b.write_bytes(b"230")
+    svc = FileRenameService(window._history)
+    assert svc.execute_rename({shared: y}) == (1, [])
+    assert svc.execute_rename({b: shared}) == (1, [])
+    Path("中转").mkdir()
+    alias = Path("中转") / ".." / shared.name
+    _preview(page, [alias])
+    dialog = history()
+    resolve = Path.resolve
+
+    def offline(path, *args, **kwargs):
+        if str(path) == str(alias):
+            raise FileNotFoundError("入口中断")
+        return resolve(path, *args, **kwargs)
+
+    with monkeypatch.context() as missing:
+        missing.setattr(Path, "resolve", offline)
+        _undo(dialog, 0)
+    assert b.read_bytes() == b"230" and not shared.exists()
+    _undo(dialog, 1)
+    assert shared.read_text(encoding="utf-8") == "甲" and not y.exists()
+    _undo(dialog, 2)
+    page.ui.btn_refresh_preview.click()
+    wait_page(page)
+    assert page.selected_files == [alias] and not page.ui.btn_execute.isEnabled()
+    assert "移除后重新选择" in page._preview_plan[alias].message
+    assert a.read_text(encoding="utf-8") == "甲" and not shared.exists()
+
+
+@pytest.mark.parametrize("alias", ["docs/É.txt", "Docs/E\u0301.txt"])
+def test_macos_history_alias_requires_the_same_directory_entry(tmp_path, monkeypatch, alias):
+    from types import SimpleNamespace
+
+    from file_toolbox.common import file_utils
+    from file_toolbox.gui.rename_undo import match_selection
+
+    monkeypatch.chdir(tmp_path)
+    target = Path("Docs/é.txt").absolute()
+    target.parent.mkdir()
+    target.write_bytes(b"740")
+    entry = Path(alias)
+    independent = Path("other") / entry.name
+    independent.parent.mkdir()
+    independent.write_bytes(b"230")
+    paths = {str(entry.absolute()): target, str(entry.absolute().parent): target.parent}
+    stat = Path.stat
+
+    def mapped_stat(path, *args, **kwargs):
+        return stat(paths.get(str(path.absolute()), path), *args, **kwargs)
+
+    # 模拟 realpath 保留同一项的用户拼写。独立的另一份不能被归入历史记录。
+    monkeypatch.setattr(file_utils, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(Path, "resolve", lambda path, **kwargs: path.absolute())
+    monkeypatch.setattr(Path, "stat", mapped_stat)
+    result = match_selection([entry, independent], [target])
+    assert list(result.matched.items()) == [(entry, target)] and not result.uncertain

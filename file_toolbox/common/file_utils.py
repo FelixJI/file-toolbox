@@ -220,7 +220,7 @@ class ResolvedSpellings:
         if sys.platform not in {"darwin", "win32"}:
             return resolved
         # 原始入口也可按同一规则查重。规范化只缩小范围，拼写不同时仍须核实目录项。
-        name = _fold_name(
+        name = folded_name(
             os.path.normpath(path_spelling(resolved)) if sys.platform == "win32" else resolved
         )
         group = self._groups.get(name, [])
@@ -238,7 +238,7 @@ class ResolvedSpellings:
         return resolved
 
 
-def _fold_name(name: str) -> str:
+def folded_name(name: str) -> str:
     return unicodedata.normalize("NFD", name).casefold()
 
 
@@ -266,12 +266,12 @@ def _same_entry(first: Path, other: Path, cancel_check: Callable[[], bool] | Non
         return True
     if cancel_check and cancel_check():
         return False
-    name = _fold_name(first.name)
+    name = folded_name(first.name)
     matches = 0
     for item in first.parent.iterdir():
         if cancel_check and cancel_check():
             return False
-        if _fold_name(item.name) == name:
+        if folded_name(item.name) == name:
             matches += 1
             if matches > 1:
                 return False
@@ -366,7 +366,7 @@ class InputPaths:
 
         # 非严格 realpath 只用于找出可能相同的路径。例如 POSIX 下
         # 缺失/../日报.txt 无法打开，不能因此吞掉有效的 日报.txt。
-        fold = _fold_name if sys.platform == "darwin" else os.path.normcase
+        fold = folded_name if sys.platform == "darwin" else os.path.normcase
         names = dict.fromkeys((fold(absolute), fold(canonical)))
         # 可取消的扫描还须匹配已交付的前缀，包括同一路径第二次访问时掉线的情况。
         match = prefix._prior_input(names, path, True) if prefix and key is None else None

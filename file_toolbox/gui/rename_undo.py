@@ -4,7 +4,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from file_toolbox.common.file_utils import path_spelling
+from file_toolbox.common.file_utils import ResolvedSpellings, folded_name, path_spelling
 from file_toolbox.common.path_map import PathMap
 
 
@@ -30,33 +30,46 @@ def match_selection(files: Iterable[Path], entries: Iterable[Path]) -> UndoSelec
     uncertain: list[Path] = []
     if not current:
         return UndoSelection(matched, uncertain)
-    leaves = {p.name.casefold() for p in current.values()}
+    leaves = {folded_name(p.name) for p in current.values()}
+    spellings = ResolvedSpellings()
     aliases: dict[str, list[Path]] = {}
+    by_name: dict[str, set[str]] = {}
     for path in files:
         source = current.get(path_spelling(str(path.absolute())))
         if source is not None:
             matched[path] = source
-        elif path.name.casefold() in leaves or "~" in path.name:
+        elif folded_name(path.name) in leaves or "~" in path.name:
             actual = _actual(path)
             if actual is None:
                 uncertain.append(path)
             else:
-                aliases.setdefault(actual, []).append(path)
+                key = spellings.key(actual)
+                aliases.setdefault(key, []).append(path)
+                by_name.setdefault(folded_name(Path(actual).name), set()).add(key)
 
-    if aliases:
-        candidates = {Path(key).name.casefold() for key in aliases}
-        for source in current.values():
-            if source.name.casefold() not in candidates:
-                continue
-            actual = _actual(source)
-            if actual is not None:
-                for path in aliases.get(actual, ()):
-                    matched[path] = source
+    for source in current.values():
+        candidates = by_name.get(folded_name(source.name))
+        if not candidates:
+            continue
+        actual = _actual(source)
+        if actual is not None:
+            for path in aliases.get(spellings.key(actual, register=False), ()):
+                matched[path] = source
+            continue
+        # 历史侧可能无法规范化，但核心仍能验证原件并完成撤销。仅排除确定不同的目录。
+        for key in candidates:
+            try:
+                if not source.parent.samefile(Path(key).parent):
+                    continue
+            except (OSError, ValueError):
+                pass
+            uncertain.extend(aliases[key])
+    uncertain = [p for p in PathMap((p, None) for p in uncertain) if p not in matched]
     return UndoSelection(matched, uncertain)
 
 
 def restored_selection(
-    files: list[Path], sources: UndoSelection, restored: Mapping[Path, Path]
+    files: list[Path], sources: UndoSelection, restored: Mapping[Path, Path], blocked: set[str]
 ) -> tuple[list[Path], int]:
     """已选的原名可能在撤销前是缺件。只合并已确认恢复的同一行，保留首次次序。"""
     changes = PathMap(
@@ -64,7 +77,8 @@ def restored_selection(
     )
     if not changes:
         return files, 0
-    other = match_selection((p for p in files if p not in changes), changes.values())
+    eligible = (p for p in files if p not in changes and str(p) not in blocked)
+    other = match_selection(eligible, changes.values())
     seen: set[str] = set()
     updated: list[Path] = []
     for path in files:
@@ -73,7 +87,7 @@ def restored_selection(
             updated.append(path)
             continue
         key = str(target)
-        if key in seen:
+        if key in seen or key in blocked:
             continue
         seen.add(key)
         # 保持用户原来的相对目录。入口不同的行采用历史已实际恢复的目录。

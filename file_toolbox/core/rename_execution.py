@@ -42,6 +42,7 @@ class RenameResult:
     errors: list[str] = field(default_factory=list)
     history_error: str | None = None
     cancelled: bool = False
+    unverified: list[Path] = field(default_factory=list)
 
     @property
     def count(self) -> int:
@@ -347,6 +348,7 @@ def undo_record(store: JsonHistoryStore, record_id: int) -> RenameResult:
                 else:
                     raise ValueError("无法确认上次撤销是否完成")
             except (OSError, ValueError) as exc:
+                result.unverified.append(new)
                 result.errors.append(f"撤销进度不确定,请人工核对: {exc}")
                 return result
         data["undo_remaining"] = remaining
@@ -358,10 +360,12 @@ def undo_record(store: JsonHistoryStore, record_id: int) -> RenameResult:
                 try:
                     if file_id(new) != identities[old_str]:
                         raise ValueError("文件已被替换,拒绝撤销")
-                    if os.path.lexists(old):
-                        raise FileExistsError(f"原路径已存在: {old}")
                 except (OSError, ValueError) as exc:
+                    result.unverified.append(new)
                     result.errors.append(f"{new} → {old}: {exc}")
+                    continue
+                if os.path.lexists(old):
+                    result.errors.append(f"{new} → {old}: 原路径已存在: {old}")
                     continue
                 data["undo_pending"] = old_str
                 store.update_record_data("rename", record_id, data)

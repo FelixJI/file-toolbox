@@ -23,7 +23,6 @@ from PySide6.QtWidgets import (
 from file_toolbox.common import tool_registry
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.core.batch_rename import FileRenameService
-from file_toolbox.gui.rename_undo import match_selection
 
 if TYPE_CHECKING:
     from file_toolbox.gui.dialogs.rename_tab import FileRenamerDialog
@@ -142,7 +141,7 @@ class HistoryDialog(QDialog):
                 for key in remaining
                 if isinstance(key, str) and isinstance(rename_map.get(key), str)
             )
-            selection = match_selection(page.selected_files, targets)
+            selection = page.match_history_targets(targets)
         svc = FileRenameService(self._history)
         outcome = svc.undo_record(rid)
         count, errors = outcome.count, outcome.messages
