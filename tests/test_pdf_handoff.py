@@ -88,6 +88,7 @@ def test_explicit_selected_output_preview_and_sort(
     source = _generate(window, monkeypatch, first, second, broken)
     assert cell(source.ui.table_files, 0, 3) == "成功"
     assert cell(source.ui.table_files, 1, 1) == "second_2.pdf"
+    assert cell(source.ui.table_files, 2, 1) == "未生成"
     assert cell(source.ui.table_files, 2, 3).startswith("失败")
     assert window._pdf_sort_tab is None  # 未点击不构造目标页
     assert not source.ui.btn_open_sort.isEnabled()

@@ -442,7 +442,9 @@ def test_invoice_export_uses_frozen_parse_batch(workspace, monkeypatch, zip_with
     assert exported["dedupe_strategy"] == "dedupe"
 
 
-def test_pdf_cancelled_retry_reports_actual_count_and_clears_old_rows(workspace, monkeypatch):
+def test_pdf_cancelled_retry_reports_actual_count_and_clears_old_rows(
+    workspace, monkeypatch, pdf_conversion
+):
     make, gate, _ = workspace
     win = make()
     win.navigate_to("pdf")
@@ -455,12 +457,12 @@ def test_pdf_cancelled_retry_reports_actual_count_and_clears_old_rows(workspace,
     entered, release = Event(), gate()
     calls = []
 
-    def fake_generate(source, *_):
+    def fake_generate(source, output, config):
         calls.append(source)
         if len(calls) == 4:
             entered.set()
             assert release.wait(5)
-        return True, ""
+        return pdf_conversion(source, output, config)
 
     monkeypatch.setattr(page._svc, "generate_pdf", fake_generate)
     page._generate()
@@ -480,13 +482,15 @@ def test_pdf_cancelled_retry_reports_actual_count_and_clears_old_rows(workspace,
     assert all("未处理" in cell(page.ui.table_files, i, 3) for i in (1, 2))
 
 
-def test_result_before_finished_cannot_cancel_from_original_page(workspace, monkeypatch):
+def test_result_before_finished_cannot_cancel_from_original_page(
+    workspace, monkeypatch, pdf_conversion
+):
     make, gate, _ = workspace
     win = make()
     win.navigate_to("pdf")
     page = win._pdf_tab
     page.selected_files = [Path("fake.png")]
-    monkeypatch.setattr(page._svc, "generate_pdf", lambda *_: (True, ""))
+    monkeypatch.setattr(page._svc, "generate_pdf", pdf_conversion)
     entered, release = Event(), gate()
 
     def close(*, strict=False):

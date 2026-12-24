@@ -397,12 +397,15 @@ def merge_pdfs(
     orientation: str = "auto",
     scale_mode: str = SCALE_DEFAULT,
     rotate: str = ROTATE_DEFAULT,
+    *,
+    skip_missing: bool = True,
 ) -> tuple[bool, str]:
     """
     合并多个PDF为一个
 
     Args:
         pdf_files: PDF文件列表
+        skip_missing: 是否允许略过缺失文件。批量生成的中间页必须齐全。
         output_path: 输出路径
         print_mode: 打印模式 ('single'单面, 'duplex'双面)
         paper_size: 纸张尺寸 ("auto"保持原样, 或 "A3"/"A4"/"A5"/"Letter"/"Legal");
@@ -416,6 +419,8 @@ def merge_pdfs(
     """
     try:
         existing_files = [pdf_file for pdf_file in pdf_files if pdf_file.exists()]
+        if not skip_missing and len(existing_files) != len(pdf_files):
+            return False, "待合并的 PDF 已丢失，未生成合订本。请重新生成。"
         if not existing_files:
             return False, "合并PDF失败: 没有可合并的PDF文件"
 

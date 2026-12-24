@@ -8,8 +8,11 @@ from typing import IO
 from file_toolbox.core.rename_execution import rename_no_replace
 
 
-def commit_numbered_output(staging: Path, output: Path) -> Path:
-    """排他移动已完成的暂存文件，目标被占用时依次尝试编号名称。"""
+def commit_numbered_output(
+    staging: Path, output: Path, *, numbered_suffix: str | None = None
+) -> Path:
+    """排他提交。只在重名时可指定编号文件的后缀，保留用户的原始首选名称。"""
+    suffix = output.suffix if numbered_suffix is None else numbered_suffix
     candidate = output
     counter = 0
     while True:
@@ -17,7 +20,7 @@ def commit_numbered_output(staging: Path, output: Path) -> Path:
             rename_no_replace(staging, candidate)
         except FileExistsError:
             counter += 1
-            candidate = output.with_name(f"{output.stem}_{counter}{output.suffix}")
+            candidate = output.with_name(f"{output.stem}_{counter}{suffix}")
         else:
             return candidate
 

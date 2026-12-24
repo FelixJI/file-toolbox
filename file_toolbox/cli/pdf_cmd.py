@@ -9,11 +9,13 @@ from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.core.batch_pdf import PDFGeneratorService
 from file_toolbox.core.batch_pdf.constants import (
     DPI_DEFAULT,
+    OUTPUT_MERGE,
     OUTPUT_SEPARATE,
     PAPER_SIZES,
     PDF_TYPE_EDITABLE,
     PRINT_MODE_SINGLE,
 )
+from file_toolbox.core.batch_pdf.service import available_pdf_path
 
 
 def pdf(
@@ -52,11 +54,32 @@ def pdf(
     for source in files:
         if not source.is_file():
             raise typer.BadParameter(f"不是文件: {source}", param_hint="files")
+    merge = output_mode == OUTPUT_MERGE
+    if merge and (not merge_name.strip() or Path(merge_name).name in ("", "..")):
+        raise typer.BadParameter("请填写合并文件名", param_hint="--merge-name")
     if not yes:
         typer.echo(f"预览: {len(files)} 个源文件, 输出模式 {output_mode}, PDF 类型 {pdf_type}")
-        for source in files:
-            typer.echo(f"  {source}")
-        typer.echo("(加 --yes 生成 PDF;输出在源文件旁,同名时自动加序号;此预览不运行转换)")
+        if merge:
+            destination = available_pdf_path(files[0].parent / merge_name)
+            typer.echo(f"  预计合并到 {destination}")
+    seen: dict[Path, int] = {}
+    reserved: set[Path] = set()
+    for index, source in enumerate(files, start=1):
+        first = seen.setdefault(source.resolve(), index)
+        if first != index:
+            typer.secho(
+                f"  第 {index} 项与第 {first} 项重复，仍按输入顺序处理：{source}",
+                fg=typer.colors.YELLOW,
+            )
+        if not yes:
+            if merge:
+                typer.echo(f"  {source}")
+            else:
+                target = available_pdf_path(source.with_suffix(".pdf"), reserved)
+                reserved.add(target.resolve())
+                typer.echo(f"  {source} -> {target}")
+    if not yes:
+        typer.echo("(预览不运行转换。加 --yes 生成 PDF，同名自动编号，以完成时的路径为准)")
         return
 
     config = {
@@ -81,9 +104,10 @@ def pdf(
         ok = sum(1 for r in results if r["success"])
         fail = sum(1 for r in results if not r["success"])
         for r in results:
-            mark = "OK" if r["success"] else "FAIL"
-            typer.echo(f"  {mark} {r['source'].name} -> {r['output'].name}")
-            if not r["success"]:
+            if r["success"]:
+                typer.echo(f"  OK {r['source']} -> {r['output']}")
+            else:
+                typer.echo(f"  FAIL {r['source']}（此项未写入 {r['output']}）")
                 typer.secho(f"      {r['error']}", fg=typer.colors.YELLOW)
         typer.secho(
             f"\n完成: 成功 {ok}, 失败 {fail}",

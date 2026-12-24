@@ -147,10 +147,12 @@ class ImageConverter:
             (是否成功, 错误消息)
         """
         try:
-            from PIL import Image
+            from PIL import Image, UnidentifiedImageError
 
-            # 打开图片
-            img: Image.Image = Image.open(file_path)
+            try:
+                img: Image.Image = Image.open(file_path)
+            except UnidentifiedImageError:
+                return False, "无法识别图片，请检查原图或重新扫描后单独生成。"
 
             # 转换为RGB（PDF不支持RGBA）
             if img.mode in ("RGBA", "LA", "P"):

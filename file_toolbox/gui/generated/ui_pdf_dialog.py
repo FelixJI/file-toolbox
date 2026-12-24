@@ -126,6 +126,10 @@ class Ui_PDFGeneratorDialog:
         self.table_files.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table_files.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table_files.setAlternatingRowColors(True)
+        self.table_files.setColumnWidth(0, 175)
+        self.table_files.setColumnWidth(1, 175)
+        self.table_files.setColumnWidth(2, 86)
+        self.table_files.horizontalHeader().setStretchLastSection(True)
         self.table_files.setAcceptDrops(True)
         self.table_files.setDragDropMode(QAbstractItemView.DragDropMode.DropOnly)
 
@@ -154,7 +158,6 @@ class Ui_PDFGeneratorDialog:
 
         self.radio_type_editable = QRadioButton(self.group_settings)
         self.radio_type_editable.setObjectName("radio_type_editable")
-        self.radio_type_editable.setChecked(True)
 
         self.typeLayout.addWidget(self.radio_type_editable)
 
@@ -200,7 +203,6 @@ class Ui_PDFGeneratorDialog:
 
         self.radio_engine_auto = QRadioButton(self.group_settings)
         self.radio_engine_auto.setObjectName("radio_engine_auto")
-        self.radio_engine_auto.setChecked(True)
 
         self.engineLayout.addWidget(self.radio_engine_auto)
 
@@ -330,7 +332,6 @@ class Ui_PDFGeneratorDialog:
 
         self.radio_separate = QRadioButton(self.group_settings)
         self.radio_separate.setObjectName("radio_separate")
-        self.radio_separate.setChecked(True)
 
         self.outputModeLayout.addWidget(self.radio_separate)
 
@@ -378,7 +379,6 @@ class Ui_PDFGeneratorDialog:
         self.radio_print_single = QRadioButton(self.group_settings)
         self.radio_print_single.setObjectName("radio_print_single")
         self.radio_print_single.setEnabled(False)
-        self.radio_print_single.setChecked(True)
 
         self.printModeLayout.addWidget(self.radio_print_single)
 
@@ -413,7 +413,6 @@ class Ui_PDFGeneratorDialog:
 
         self.radio_same_dir = QRadioButton(self.group_settings)
         self.radio_same_dir.setObjectName("radio_same_dir")
-        self.radio_same_dir.setChecked(True)
 
         self.outputDirLayout.addWidget(self.radio_same_dir)
 

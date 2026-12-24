@@ -155,6 +155,13 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         for rb in (self.ui.radio_print_single, self.ui.radio_print_duplex):
             self._print_group.addButton(rb)
 
+        # 分组之前设置的默认值会被同一个父控件下其他组的单选按钮取消。
+        self.ui.radio_type_editable.setChecked(True)
+        self.ui.radio_engine_auto.setChecked(True)
+        self.ui.radio_separate.setChecked(True)
+        self.ui.radio_print_single.setChecked(True)
+        self.ui.radio_same_dir.setChecked(True)
+
     def _init_combos(self) -> None:
         """填充设置区下拉框(DPI / 纸张 / 方向 / 缩放)。"""
         self.ui.combo_dpi.clear()
@@ -197,6 +204,8 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         self.ui.btn_browse_dir.clicked.connect(self._browse_output_dir)
         self.ui.btn_generate.clicked.connect(self._generate)
         self.ui.btn_refresh.clicked.connect(self._do_refresh_preview)
+        self.ui.radio_merge.toggled.connect(self._output_name_changed)
+        self.ui.edit_merge_filename.textChanged.connect(self._output_name_changed)
         self.ui.btn_cancel.clicked.connect(self._on_cancel)
         self.ui.btn_open_sort.clicked.connect(self.sort_output_requested)
         self.ui.table_files.selectionModel().selectionChanged.connect(self._sort_selection_changed)
@@ -379,6 +388,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         if self._task.busy:
             return
 
+        self._preview_timer.stop()  # 立即生成时不让待处理的设置变更覆盖完成结果
         config = self._build_config()
         self._reset_preview_rows()  # 每轮从待转换开始；取消不能留下上一轮的成功行。
         self.ui.label_progress.setText("处理中...")
@@ -480,6 +490,11 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         self.ui.label_progress.setText("正在取消...")
 
     # ---------- 预览 ----------
+
+    def _output_name_changed(self) -> None:
+        # 已生成的输出仍可选中交给排序。需要新预览时用户可点击刷新。
+        if self.selected_files and not self._task.busy and not self.ui.results_model.output_paths:
+            self._refresh_preview()
 
     def _pdf_preview_rows(self, paths: list[Path]) -> list[tuple[list[str], None]]:
         merge = self.ui.radio_merge.isChecked()
@@ -614,7 +629,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
                 break
             values = list(model.rows[row][0])
             values[0] = result["source"].name
-            values[1] = result["output"].name
+            values[1] = result["output"].name if result["success"] else "未生成"
             values[3] = "成功" if result["success"] else f"失败: {result['error']}"
             output = result["output"]
             if result["success"] and isinstance(output, Path):
@@ -672,7 +687,9 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         self.ui.btn_cancel.setEnabled(not enabled)
 
     def _update_status(self) -> None:
-        self.ui.label_status.setText(f"已选择 {len(self.selected_files)} 个文件")
+        count = len(self.selected_files)
+        hint = " · 重名自动编号" if count else ""
+        self.ui.label_status.setText(f"已选择 {count} 个文件{hint}")
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """任务未结束时延迟关闭:协作取消后等真实 finished 异步重关。
