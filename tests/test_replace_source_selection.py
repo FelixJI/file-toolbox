@@ -260,7 +260,7 @@ def test_failed_preview_keeps_older_version_when_first_row_rejoins_late(tmp_path
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("when", ["confirmed", "lookup", "selected"])
+@pytest.mark.parametrize("when", ["confirmed", "lookup", "selected", "folders", "shared_link"])
 def test_independent_archives_keep_their_selection_after_outer_directory_changes(
     tmp_path, monkeypatch, reverse, when
 ):
@@ -271,9 +271,18 @@ def test_independent_archives_keep_their_selection_after_outer_directory_changes
         _directory_link(folder / "档案", (folder / "原始").absolute())
     entry, next_month = Path("本月"), Path("下月")
     _directory_link(entry, a.absolute())
-    _directory_link(next_month, b.absolute())
     report = Path("档案/日报.txt")
     left, right, selected = a / report, b / report, entry / report
+    if when == "shared_link":
+        # 收件→本月→四月变为收件→本月→五月；用户也直接选了五月。
+        inbox, may = Path("收件"), Path("五月入口")
+        _directory_link(inbox, entry.absolute())
+        _directory_link(may, b.absolute())
+        _directory_link(next_month, may.absolute())
+        selected, right = inbox / report.name, may / report.name
+        left = a / report.name
+    else:
+        _directory_link(next_month, b.absolute())
     left.write_bytes(b"old A")
     right.write_bytes(b"old B old")
     files = [right, selected] if reverse else [selected, right]
@@ -290,6 +299,16 @@ def test_independent_archives_keep_their_selection_after_outer_directory_changes
         assert [str(p) for p in preview] == list(map(str, files))
         versions = PathMap((p, row["source_stat"]) for p, row in preview.items())
         switch()
+    elif when in {"folders", "shared_link"}:
+        resolve_folder = Path.resolve
+
+        def last_folder(path, *args, **kwargs):
+            directory = resolve_folder(path, *args, **kwargs)
+            if path == files[-1].parent and next_month.exists():
+                switch()
+            return directory
+
+        monkeypatch.setattr(Path, "resolve", last_folder)
     elif when == "selected":
         stat = Path.stat
         seen = 0
@@ -593,4 +612,71 @@ def test_unavailable_entry_cannot_override_confirmed_change(tmp_path, monkeypatc
     assert steps == [(n + 1, len(kept)) for n in range(len(kept))]
     assert [p.read_bytes() for p in service._backup_dir.iterdir()] == (
         [b"old B old"] if allowed else []
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("independent", [False, True])
+@pytest.mark.parametrize("when", ["first_folder", "month_withdrawn", "indirect", "shared_target"])
+def test_shared_month_switch_between_archive_spellings(
+    tmp_path, monkeypatch, reverse, independent, when
+):
+    monkeypatch.chdir(tmp_path)
+    a, b = Path("四月"), Path("五月")
+    for folder in (a, b):
+        (folder / "原始").mkdir(parents=True)
+        _directory_link(folder / "档案", (folder / "原始").absolute())
+    entry, next_month = Path("本月"), Path("下月")
+    _directory_link(entry, a.absolute())
+    _directory_link(next_month, b.absolute())
+    report = Path("原始/日报.txt")
+    files = [entry / "档案" / report.name, entry / report]
+    if when in {"indirect", "shared_target"}:
+        report = Path("日报.txt")
+        files = [Path(folder) / report for folder in ("收件", "分拣")]
+        for alias in files:
+            _directory_link(alias.parent, entry.absolute())
+    left, right = a / report, b / report
+    left.write_bytes(b"old A")
+    right.write_bytes(b"old B old")
+    if reverse:
+        files.reverse()
+    first = files[0]
+    if independent:
+        files.append(right)
+    resolve = Path.resolve
+
+    def switch(path, *args, **kwargs):
+        directory = resolve(path, *args, **kwargs)
+        observed = (
+            entry.absolute() if when in {"month_withdrawn", "shared_target"} else first.parent
+        )
+        if path == observed and next_month.exists():
+            entry.rename("原入口")
+            next_month.rename(entry)
+            if when == "month_withdrawn":
+                left.parent.rename(a / "旧原始")
+        return directory
+
+    history = Mock()
+    service = ContentReplaceService(history)
+    steps = []
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "resolve", switch)
+        result = service.execute_replace(
+            files, _RULES, progress_callback=lambda *n: steps.append(n)
+        )
+    assert not next_month.exists()
+    if when == "month_withdrawn":
+        assert not left.exists()
+        left = a / "旧原始" / report.name
+    assert left.read_bytes() == b"old A"
+    assert right.read_bytes() == (b"old-new B old-new" if independent else b"old B old")
+    assert result[:2] == ((1, 2) if independent else (0, 0))
+    assert len(result[2]) == 1 and str(first) in result[2][0] and "变化" in result[2][0]
+    kept = [first, right] if independent else [first]
+    assert history.add_record.call_args.args[1]["files"] == list(map(str, kept))
+    assert steps == [(n + 1, len(kept)) for n in range(len(kept))]
+    assert [p.read_bytes() for p in service._backup_dir.iterdir()] == (
+        [b"old B old"] if independent else []
     )

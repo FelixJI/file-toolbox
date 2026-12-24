@@ -96,17 +96,30 @@ class _Source:
         return self.error
 
 
+@dataclass
+class _Folder:
+    name: str | None = None
+    link_origin: Path | None = None
+    directory: stat_result | None = None
+    redirected: bool = False
+
+
 def _is_link(info: stat_result) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(
         getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     )
 
 
-def _nearest_link(path: Path, cancelled: Callable[[], bool]) -> stat_result | None:
-    """只在入口改指时核对实际经过的链接。外层目录也可能有另一种拼写。"""
+def _absolute(path: Path) -> Path:
     absolute = path.absolute()
     if os.name == "nt":
-        absolute = Path(os.path.normpath(path_spelling(str(absolute))))
+        return Path(os.path.normpath(path_spelling(str(absolute))))
+    return absolute
+
+
+def _nearest_link(path: Path, cancelled: Callable[[], bool]) -> stat_result | None:
+    """只在入口改指时核对实际经过的链接。外层目录也可能有另一种拼写。"""
+    absolute = _absolute(path)
     for part in (absolute, *absolute.parents):
         if cancelled():
             raise InterruptedError("已取消核对入口")
@@ -197,35 +210,139 @@ class SourceSelection:
     def _cancelled(self) -> bool:
         return bool(self._cancel_check and self._cancel_check())
 
-    def _capture(self, files: list[Path]) -> list[_Source]:
-        # 先固定整批父目录。登记第一件后目录改指，不能让它的另一种拼写选中后来件。
-        # 跨目录才需此步；同目录的相对与绝对路径仍按接收顺序立即登记版本。
-        parents = PathMap[str | None]()
-        if len({str(path.parent.absolute()) for path in files}) > 1:
-            spellings = ResolvedSpellings(self._cancel_check)
-            for path in files:
-                folder = path.parent
-                if folder in parents or self._groups.get(path):
-                    continue
-                if self._cancelled():
-                    return []
-                try:
-                    name = path_spelling(str(folder.resolve(strict=True)))
-                    parents[folder] = spellings.key(name)
-                except OSError:
-                    parents[folder] = None
+    def _folders(self, files: list[Path]) -> PathMap[_Folder]:
+        # 先登记上层位置。四月和五月都可能有“档案→原始”，月份一旦
+        # 改指，不能用另一种拼写引入五月，也不能吞掉独立选择的五月件。
+        folders = PathMap[_Folder]()
+        if len({str(path.parent.absolute()) for path in files}) <= 1:
+            return folders
+        anchors = PathMap[Path | None]()
+        cwd = _absolute(Path.cwd())
+        known = {str(part) for part in (cwd, *cwd.parents)}
+        for path in files:
+            folder = path.parent
+            if folder in folders or self._groups.get(path):
+                continue
+            folders[folder] = _Folder()
+            parent = _absolute(folder).parent
+            if str(parent) in known or parent in anchors:
+                continue
+            if self._cancelled():
+                raise InterruptedError
+            try:
+                anchors[parent] = parent.resolve(strict=True)
+            except OSError:
+                anchors[parent] = None
 
-        # 先完成所有目录解析，再比较目录，最后读取文件版本。过早比较会拆开同一个改指
-        # 入口的两个拼写，过晚比较又会吞掉改指前独立选中的文件。
-        directories = PathMap[stat_result]()
-        if len(parents) > 1:
-            for folder in parents:
-                if self._cancelled():
-                    return []
-                try:
-                    directories[folder] = folder.stat()
-                except OSError:
+        # 先固定联接最初的目标，再解析实际路径。两个不同的投递口可能都经“本月”
+        # 抵达原件；“本月”改指后又可能恰好经过另一个独立选中的入口。
+        links = PathMap[Path | None]()
+        for folder, observed in folders.items():
+            absolute = _absolute(folder)
+            parent = anchors.get(absolute.parent) or absolute.parent
+            path = parent / absolute.name
+            if path not in links:
+                links[path] = self._link_origin(path, anchors)
+            observed.link_origin = links[path]
+        spellings = ResolvedSpellings(self._cancel_check)
+        for folder, observed in folders.items():
+            if self._cancelled():
+                raise InterruptedError
+            try:
+                name = path_spelling(str(folder.resolve(strict=True)))
+                observed.name = spellings.key(name)
+            except OSError:
+                if observed.link_origin is None:
                     continue
+            if observed.link_origin is not None:
+                original = path_spelling(str(observed.link_origin))
+                if original != observed.name:
+                    observed.name = original
+                    observed.redirected = True
+
+        for folder, observed in folders.items():
+            if self._cancelled():
+                raise InterruptedError
+            try:
+                source = Path(observed.name) if observed.redirected and observed.name else folder
+                observed.directory = source.stat()
+            except OSError:
+                continue
+
+        self._restore_redirected(folders, anchors)
+        return folders
+
+    def _link_origin(self, path: Path, anchors: PathMap[Path | None]) -> Path | None:
+        # 入口和被引用的位置都必须沿用第一次登记。同一个“本月”可以同时
+        # 是两条联接的目标，以及第三件的上级目录。
+        if path in anchors:
+            return anchors[path]
+        if self._cancelled():
+            raise InterruptedError
+        try:
+            target = _absolute(path.parent / path_spelling(os.readlink(path)))
+        except OSError:
+            return None  # 普通目录或暂时离线的入口由后续位置核对处理。
+        if target not in anchors:
+            if self._cancelled():
+                raise InterruptedError
+            try:
+                anchors[target] = target.resolve(strict=True)
+            except OSError:
+                anchors[target] = None
+        return anchors[target]
+
+    def _restore_redirected(self, folders: PathMap[_Folder], anchors: PathMap[Path | None]) -> None:
+        # 恢复登记时的位置，只用于核对版本。实际写入仍必须复核用户原输入。
+        moved = PathMap[Path]()
+        for parent, anchor in anchors.items():
+            if anchor is None or str(parent) == str(anchor):
+                continue
+            if self._cancelled():
+                raise InterruptedError
+            try:
+                current = parent.stat()
+            except OSError:
+                moved[parent] = anchor
+                continue
+            if self._cancelled():
+                raise InterruptedError
+            try:
+                if not samestat(current, anchor.stat()):
+                    moved[parent] = anchor
+            except OSError:
+                moved[parent] = anchor
+
+        if not moved:
+            return
+        for folder, observed in folders.items():
+            absolute = _absolute(folder)
+            anchor = moved.get(absolute.parent)
+            if not anchor:
+                continue
+            observed.redirected = True
+            source = anchor / absolute.name
+            observed.directory = None
+            if self._cancelled():
+                raise InterruptedError
+            try:
+                source = source.resolve(strict=True)
+            except OSError:
+                observed.name = str(source)
+                continue
+            observed.name = path_spelling(str(source))
+            if self._cancelled():
+                raise InterruptedError
+            try:
+                observed.directory = source.stat()
+            except OSError:
+                continue
+
+    def _capture(self, files: list[Path]) -> list[_Source]:
+        try:
+            folders = self._folders(files)
+        except InterruptedError:
+            return []
 
         for path in files:
             if path in self._rows:
@@ -235,7 +352,8 @@ class SourceSelection:
                 continue
             if self._cancelled():
                 return []
-            origin = parents.get(path.parent)
+            folder = folders.get(path.parent)
+            origin = folder.name if folder else None
             source = Path(origin) / path.name if origin else path
             target = None
             info = None
@@ -253,14 +371,25 @@ class SourceSelection:
                     info = entry
             except OSError:
                 pass  # 暂时离线，留给后面的恢复检查。
-            self._rows[path] = _Source(
+            row = _Source(
                 path,
                 info,
                 bound_at=1,
                 origin=origin,
                 target=target,
-                directory=directories.get(path.parent),
+                directory=folder.directory if folder else None,
             )
+            if info is None and folder and folder.redirected:
+                # 原目录已下线，不能把改指后的同名件当作刚补齐的缺件。
+                # 非严格解析只合并原入口的重复报告，不作为可写路径。
+                if self._cancelled():
+                    return []
+                try:
+                    row.key = path_spelling(os.path.realpath(source))
+                except OSError:
+                    row.key = str(source)
+                row.error = "选定后目录已变化，无法核对原件，请重新预览"
+            self._rows[path] = row
         return list(self._rows.values())
 
     def _resolve(self, row: _Source, phase: int, late_lookup: Callable[[Path], str] | None) -> None:
