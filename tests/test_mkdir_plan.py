@@ -227,3 +227,49 @@ def test_macos_rejects_colliding_parent_spellings_before_creating_children(
     assert "名称冲突" in plan[1].issue and "第 1 行" in plan[1].issue
     assert not svc.create_folders(plan, root=str(root)).success
     assert not root.exists()
+
+
+def test_root_parent_resolution_is_shared_by_preview_and_conflict_reporting(tmp_path, monkeypatch):
+    effective = tmp_path / "十月"
+    (effective / "财务").mkdir(parents=True)
+    (effective / "票据").write_text("原件", encoding="utf-8")
+    root = tmp_path / "临时" / ".." / "十月"
+    stat = Path.stat
+
+    def require_parents(path, *args, **kwargs):
+        if ".." in path.parts and not (tmp_path / "临时").exists():
+            raise FileNotFoundError("临时")
+        return stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", require_parents)
+    svc = FolderCreatorService()
+    items = svc.build_folder_paths(root, [("财务",), ("票据",), ("合同",)])
+    assert [item.status for item in items] == ["已存在", "文件占位", "暂不创建"]
+    result = svc.create_folders(items, root=str(root))
+    assert "文件占位" in result.error_message and "第 2 行" in result.error_message
+    assert not (effective / "合同").exists() and not (tmp_path / "临时").exists()
+
+
+def test_failed_blocker_check_preserves_creation_error_and_progress(tmp_path, monkeypatch):
+    svc = FolderCreatorService()
+    target = tmp_path / "财务" / ("合" * 86)
+    plan = svc.build_folder_paths(tmp_path, [("财务", "合同"), ("财务", target.name), ("后续",)])
+    make = Path.mkdir
+    check = Path.is_dir
+
+    def make_directory(path, *args, **kwargs):
+        if path == target:
+            raise OSError("文件名过长")
+        return make(path, *args, **kwargs)
+
+    def is_dir(path):
+        if path == target:
+            raise OSError("无法检查名称")
+        return check(path)
+
+    monkeypatch.setattr(Path, "mkdir", make_directory)
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+    result = svc.create_folders(plan)
+    assert not result.success and result.created_count == 1
+    assert all(text in result.error_message for text in ("第 2 行", "文件名过长", "未处理 1 行"))
+    assert (tmp_path / "财务/合同").is_dir() and not (tmp_path / "后续").exists()

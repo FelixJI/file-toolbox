@@ -123,13 +123,16 @@ def _prefix_key(path: Path) -> Path:
     return path
 
 
+def _effective_path(path: Path) -> Path:
+    """解析到根路径中的最后一个 ..，避免递归创建被抵消的中间层，保留下游占位与断链。"""
+    if ".." not in path.parts:
+        return path
+    parent = path if path.name == ".." else next(p for p in path.parents if p.name == "..")
+    return parent.resolve() / path.relative_to(parent)
+
+
 def _create_directory(path: Path) -> bool:
     """返回是否新建了目标目录；同名普通文件仍是创建失败。"""
-    if ".." in path.parts:
-        # 根目录参数允许 ..，但递归 mkdir 不能顺带建出被 .. 抵消的中间层。
-        # 只解析到最后一个 ..，保留后续路径的原有文件占位及断链行为。
-        parent = next(p for p in path.parents if p.name == "..")
-        path = parent.resolve() / path.relative_to(parent)
     try:
         path.mkdir(parents=True)
     except FileExistsError:
@@ -258,10 +261,11 @@ class FolderCreatorService(LoggableMixin):
         root_block = None
         root_exists = False
         try:
-            anchor = root_path.resolve()
-            root_exists = root_path.is_dir()
+            effective_root = _effective_path(root_path)
+            anchor = effective_root.resolve()
+            root_exists = effective_root.is_dir()
             if not root_exists:
-                root_block = _blocking_file(root_path)
+                root_block = _blocking_file(effective_root)
         except (OSError, ValueError) as exc:
             anchor = None
             root_issue = f"无法核对根目录 {root_path}，请检查路径和权限。({exc})"
@@ -280,7 +284,7 @@ class FolderCreatorService(LoggableMixin):
                 item.issue = problem or root_issue
                 continue
             target, exists, item.blocked_by = anchor, root_exists, root_block
-            current = root_path
+            current = effective_root
             try:
                 for depth, level in enumerate(levels, 1):
                     current = current / level
@@ -418,7 +422,7 @@ class FolderCreatorService(LoggableMixin):
             return f"「{name}」含非法字符或使用了保留名称，请修改。"
         return ""
 
-    def _check_planned_item(self, item: FolderStructureItem, root: str | None) -> str:
+    def _check_planned_item(self, item: FolderStructureItem, root: str | None, path: Path) -> str:
         """拒绝未核对的层级和不再通向原目标的目录，仍按实际存在状态创建或合并。"""
         if root is not None and Path(root).joinpath(*item.levels) != item.path:
             return "路径与选定的根目录不符，请重新预览。"
@@ -429,10 +433,10 @@ class FolderCreatorService(LoggableMixin):
             base = item.path.parents[len(item.levels) - 1]
             if base.joinpath(*item.levels) != item.path:
                 return "路径与层级不符，请重新预览。"
-            target, anchor = item.path.resolve(), base.resolve()
+            target, anchor = path.resolve(), _effective_path(base).resolve()
             if target == anchor or not target.is_relative_to(anchor):
                 return "路径超出根目录，请重新预览。"
-        elif item.path.resolve() != item.destination:
+        elif path.resolve() != item.destination:
             return "目录指向在预览后改变，请检查根目录和链接并重新预览。"
         return ""
 
@@ -483,15 +487,24 @@ class FolderCreatorService(LoggableMixin):
                     duplicate_count += 1
                     continue
                 problem = ""
+                target = item.path
                 try:
-                    problem = self._check_planned_item(item, root)
+                    target = _effective_path(item.path)
+                    problem = self._check_planned_item(item, root, target)
                     if problem:
                         raise OSError(problem)
-                    created = _create_directory(item.path)
+                    created = _create_directory(target)
                 except (OSError, ValueError) as e:
                     self.logger.error(f"创建文件夹失败: {item.path}, {e}")
-                    blocker = _blocking_file(item.path) if not problem else None
-                    detail = f"文件占位「{blocker}」，请更改该行名称。" if blocker else str(e)
+                    detail = str(e)
+                    if not problem:
+                        try:
+                            blocker = _blocking_file(target)
+                        except (OSError, ValueError) as check_error:
+                            detail += f"（另无法检查占位：{check_error}）"
+                        else:
+                            if blocker is not None:
+                                detail = f"文件占位「{blocker}」，请更改该行名称。"
                     result = CreateResult(
                         created_count,
                         skipped_count,
