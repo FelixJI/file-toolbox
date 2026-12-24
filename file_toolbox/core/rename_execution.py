@@ -57,7 +57,10 @@ def path_key(path: Path) -> str:
 
 def _same_parent(source: Path, target: Path) -> bool:
     left, right = source.parent, target.parent
-    return left.parts == right.parts or left.resolve().parts == right.resolve().parts
+    try:
+        return left.parts == right.parts or left.resolve().parts == right.resolve().parts
+    except (OSError, ValueError):
+        return False
 
 
 def plan_mapping(
@@ -81,11 +84,12 @@ def plan_mapping(
             result[source] = PlanEntry(target, PlanState.INVALID, f"无法读取文件（{error}）")
             continue
         detail = ""
-        if path_key(source) == path_key(target):
+        if not _same_parent(source, target):
+            state, detail = PlanState.INVALID, "仅支持同目录内的重命名"
+        elif path_key(source) == path_key(target):
             state = PlanState.NOOP
         elif (
-            not _same_parent(source, target)
-            or not target.name
+            not target.name
             or any(c in target.name for c in "\\/:\x00")
             or (os.name == "nt" and os.path.isreserved(target.name))
             or not stat.S_ISREG(info.st_mode)

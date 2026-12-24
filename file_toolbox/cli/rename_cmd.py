@@ -54,10 +54,15 @@ def rename(
     rename_map = PathMap(
         (old, entry.target) for old, entry in result.items() if entry.state == PlanState.READY
     )
-    count, errors = svc.execute_rename(rename_map)
-    typer.secho(f"\n已重命名 {count} 个文件", fg=typer.colors.GREEN)
-    for e in errors:
+    preview_stats = PathMap(
+        (path, entry.source_stat)
+        for path, entry in result.items()
+        if entry.state == PlanState.READY and entry.source_stat is not None
+    )
+    executed = svc.execute_rename_result(rename_map, preview_stats=preview_stats)
+    typer.secho(f"\n已重命名 {executed.count} 个文件", fg=typer.colors.GREEN)
+    for e in executed.messages:
         typer.secho(f"  失败: {e}", fg=typer.colors.YELLOW)
 
-    if errors or conflict or error:
+    if executed.messages or conflict or error:
         raise typer.Exit(1)

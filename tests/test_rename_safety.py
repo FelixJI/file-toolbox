@@ -284,3 +284,47 @@ def test_distinct_folder_history_rejects_cross_parent_restore(tmp_path):
     result = FileRenameService(store).undo_record(entry)
     assert not result.count and result.errors
     assert not old.exists() and current.read_text() == "beta"
+
+
+def test_cli_checks_each_source_against_printed_plan(tmp_path, monkeypatch):
+    from file_toolbox.cli import rename_cmd
+
+    monkeypatch.chdir(tmp_path)
+    store = JsonHistoryStore(tmp_path / "history")
+    monkeypatch.setattr(rename_cmd, "JsonHistoryStore", lambda: store)
+    changed, kept = tmp_path / "设备.txt", tmp_path / "账目.txt"
+    changed.write_text("draft", encoding="utf-8")
+    kept.write_text("original", encoding="utf-8")
+    echo = rename_cmd.typer.echo
+
+    def edit_on_summary(message, *args, **kwargs):
+        echo(message, *args, **kwargs)
+        if "就绪 2" in str(message):
+            changed.write_text("corrected after plan", encoding="utf-8")
+
+    monkeypatch.setattr(rename_cmd.typer, "echo", edit_on_summary)
+    args = ["rename", str(changed), str(kept), "--op", "add_prefix:text=P_", "--yes"]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1 and "已重命名 1" in result.output and "设备" in result.output
+    assert changed.read_text(encoding="utf-8") == "corrected after plan"
+    assert not changed.with_name("P_设备.txt").exists()
+    target = kept.with_name("P_账目.txt")
+    assert target.read_text(encoding="utf-8") == "original" and not kept.exists()
+    assert store.get_record("rename", 1)["data"]["rename_map"] == {str(kept): str(target)}
+
+
+def test_noop_requires_same_resolved_parent(tmp_path, monkeypatch):
+    source = tmp_path / "a.txt"
+    source.write_text("original")
+    target = tmp_path / "link" / ".." / source.name
+    assert rename_execution.path_key(source) == rename_execution.path_key(target)
+    # 模拟 POSIX 上 link 指向另一目录的子目录，随后 .. 回到另一目录。
+    resolve = type(source).resolve
+
+    def resolve_link(path, *args, **kwargs):
+        return tmp_path / "other" if path == target.parent else resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(source), "resolve", resolve_link)
+    entry = rename_execution.plan_mapping({source: target})[source]
+    assert entry.state is PlanState.INVALID
+    assert source.read_text() == "original"

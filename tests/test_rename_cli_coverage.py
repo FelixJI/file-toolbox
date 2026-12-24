@@ -4,7 +4,7 @@
 - file_utils.expand_files 目录(recursive / 非递归)
 - 44-46: 无文件错误
 - 50-52: validate_operations 失败(无效操作类型)
-- 69-73: --yes 执行 + 失败输出(execute_rename 返回 errors)
+- 69-73: --yes 执行 + 失败输出(写入目标时权限不足)
 """
 
 from typer.testing import CliRunner
@@ -172,29 +172,24 @@ def test_rename_invalid_op_type_errors(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# rename:--yes 执行 + execute_rename 返回 errors(行 72-73)
+# rename:--yes 执行时逐条报告写入失败
 # ---------------------------------------------------------------------------
 
 
 def test_rename_execute_echoes_failures(tmp_path, monkeypatch):
-    """--yes 执行,execute_rename 返回 errors → 每条失败被 echo(行 72-73)。
+    """在实际改名时模拟权限不足。保留原件和具体的失败信息。"""
+    from file_toolbox.core import rename_execution
 
-    用 monkeypatch 让 FileRenameService.execute_rename 固定返回一条失败消息,
-    确保 "失败: ..." 行被输出(覆盖 line 73 的 YELLOW secho)。
-    """
-    from file_toolbox.core.batch_rename import FileRenameService
-
+    monkeypatch.chdir(tmp_path)
     f = tmp_path / "a.txt"
     f.write_text("x")
 
-    def fake_execute(self, rename_map):
-        # 返回 (成功数, 失败消息列表) —— 与真实 execute_rename 形状一致
-        return 0, ["权限不足: a.txt"]
+    def denied(source, target):
+        raise PermissionError("无法写入目标")
 
-    monkeypatch.setattr(FileRenameService, "execute_rename", fake_execute)
-
-    r = runner.invoke(app, ["rename", str(f), "--op", "add_prefix:text=P_", "--yes"])
+    monkeypatch.setattr(rename_execution, "rename_no_replace", denied)
+    r = runner.invoke(app, ["rename", f.name, "--op", "add_prefix:text=P_", "--yes"])
     assert r.exit_code == 1, r.output  # #81: 保留错误明细,同时返回失败
-    # 失败行被 echo(行 73)
+    assert f.read_text() == "x" and not (tmp_path / "P_a.txt").exists()
     assert "失败" in r.output
     assert "权限不足: a.txt" in r.output
