@@ -9,6 +9,7 @@ from contextlib import closing
 
 import pytest
 from openpyxl import Workbook, load_workbook
+from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.worksheet.formula import ArrayFormula
 
 from file_toolbox.core.excel_merge import (
@@ -704,3 +705,66 @@ def test_failure_identifies_source_directory_if_filenames_match(make_xlsx, tmp_p
     assert [row.file for row in plans] == [row.file for row in result.sheets] == [str(ok)] * 2
     assert len(failed) == 1 and failed == result.failed
     assert failed[0].file == str(bad) and "汇总!A1" in failed[0].error
+
+
+def test_quoted_prefix_boundaries_are_legal_and_formulas_follow_assigned_titles(
+    make_xlsx, tmp_path
+):
+    sources = [
+        make_xlsx(name, {"汇总": [["='O''Brien'!B2"]], "O'Brien": _detail(120)})
+        for name in ("a" * 28 + ".xlsx", "'新.xlsx")
+    ]
+    result = ExcelMergeService().merge(sources, tmp_path / "out.xlsx", FORMULAS)
+    assert result.success
+    with closing(load_workbook(result.output)) as merged:
+        for name in merged.sheetnames:
+            assert not name.startswith("'") and not name.endswith("'")
+        for summary, detail in ((0, 1), (2, 3)):
+            assert (
+                _detail_of(merged.worksheets[summary]["A1"].value)
+                == merged.worksheets[detail].title
+            )
+            assert merged.worksheets[detail]["B2"].value == 120
+
+
+@pytest.mark.parametrize(
+    "expression, local",
+    [
+        ('INDIRECT("Amount")', False),
+        ('INDIRECT("Am"&"ount")', False),
+        ("aMOUNT", False),
+        ("Amount", True),
+    ],
+)
+def test_references_to_definitions_are_not_silently_changed_to_zero(tmp_path, expression, local):
+    path = tmp_path / "分部.xlsx"
+    with closing(Workbook()) as source:
+        ws = source.active
+        ws.title = "汇总"
+        ws["A1"] = f"=IFERROR({expression},0)"
+        source.create_sheet("明细")["B2"] = 120
+        scope = ws if local else source
+        scope.defined_names.add(DefinedName("Amount", attr_text="'明细'!$B$2"))
+        source.save(path)
+    service = ExcelMergeService()
+    plans, failed = service.plan_sheets([path], FORMULAS)
+    result = service.merge([path], tmp_path / "归档.xlsx", FORMULAS)
+    assert not plans and not result.output and not (tmp_path / "归档.xlsx").exists()
+    assert len(failed) == 1 and failed == result.failed
+    assert "汇总!A1" in failed[0].error and "定义" in failed[0].error
+
+
+def test_unused_defined_name_does_not_block_unrelated_formulas(tmp_path):
+    path = tmp_path / "分部.xlsx"
+    with closing(Workbook()) as source:
+        ws = source.active
+        ws["A1"] = 120
+        ws["B1"] = '=IF("Amount"="Amount",INDIRECT("A"&ROW()),0)'
+        ws["C1"] = "=SUM(A1:B1)"
+        source.defined_names.add(DefinedName("Amount", attr_text="'Sheet'!$A$1"))
+        source.save(path)
+    result = ExcelMergeService().merge([path], tmp_path / "归档.xlsx", FORMULAS)
+    assert result.success and not result.failed
+    with closing(load_workbook(result.output)) as merged:
+        assert merged.active["B1"].value == '=IF("Amount"="Amount",INDIRECT("A"&ROW()),0)'
+        assert merged.active["C1"].value == "=SUM(A1:B1)"

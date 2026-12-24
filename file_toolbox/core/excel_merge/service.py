@@ -106,7 +106,7 @@ class ExcelMergeService(LoggableMixin):
                     stage = "无法枚举工作表"
                     entries = self._plan_source(src, path, options, next_namer)
                     stage = "无法重定向公式"
-                    rewrites = self._formula_rewrites(entries, options)
+                    rewrites = self._formula_rewrites(src, entries, options)
                     source_plans = [
                         SheetPlan(
                             labels[path],
@@ -200,7 +200,7 @@ class ExcelMergeService(LoggableMixin):
                     entries = self._plan_source(src, path, options, next_namer)
                     # 先核对全部公式再复制:失败源不留下部分工作表,也不占用名称
                     stage = "无法重定向公式"
-                    rewrites = self._formula_rewrites(entries, options)
+                    rewrites = self._formula_rewrites(src, entries, options)
                     stage = "无法复制工作表"
                     for entry in entries:
                         if entry.ws is None:
@@ -274,7 +274,7 @@ class ExcelMergeService(LoggableMixin):
         return f"重定向 {len(changes)} 处跨表公式" if changes else ""
 
     def _formula_rewrites(
-        self, entries: list[_SheetEntry], options: MergeOptions
+        self, src: Workbook, entries: list[_SheetEntry], options: MergeOptions
     ) -> dict[str, dict[tuple[int, int], object]]:
         """formulas 模式:核对每个保留工作表的公式,返回 工作表 -> (坐标 -> 新值)。
 
@@ -289,15 +289,17 @@ class ExcelMergeService(LoggableMixin):
             [entry.title for entry in entries if entry.ws is None],
         )
         rewrites: dict[str, dict[tuple[int, int], object]] = {}
+        workbook_names = frozenset(name.casefold() for name in src.defined_names)
         for entry in entries:
             if entry.ws is None:
                 continue
+            names = workbook_names.union(name.casefold() for name in entry.ws.defined_names)
             changes: dict[tuple[int, int], object] = {}
             for cell in entry.ws._cells.values():
                 if cell.data_type != "f":
                     continue
                 new_value = redirector.redirect_value(
-                    cell.value, f"{entry.title}!{cell.coordinate}"
+                    cell.value, f"{entry.title}!{cell.coordinate}", names
                 )
                 if new_value != cell.value:
                     changes[(cell.row, cell.column)] = new_value

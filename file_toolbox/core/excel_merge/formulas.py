@@ -2,7 +2,7 @@
 
 只用 openpyxl 自带的公式 Tokenizer 区分引用(OPERAND/RANGE)与文字(OPERAND/TEXT),
 按位置只替换引用里的工作表名,公式的其他字符(含空格与换行)保持原字面;不计算公式。
-INDIRECT 按单元格或动态参数生成的引用、带表名的定义名称、#REF!、外部工作簿、三维
+INDIRECT 按单元格或动态参数生成的引用、定义名称、#REF!、外部工作簿、三维
 引用的指向无法安全判断,合并后可能悄悄指向其他来源的数据,因此一律让该来源失败并
 给出位置与纠正方式,既不原样复制也不猜测改写。
 """
@@ -142,18 +142,20 @@ class FormulaRedirector:
     def __init__(self, targets: Mapping[str, str], hidden: Collection[str] = ()) -> None:
         self._index = _SheetIndex(targets, hidden)
 
-    def redirect_value(self, value: object, cell: str) -> object:
+    def redirect_value(
+        self, value: object, cell: str, defined_names: frozenset[str] = frozenset()
+    ) -> object:
         """改写单元格公式值:字符串公式返回新文本,数组公式返回新对象,其余原样。"""
         if isinstance(value, ArrayFormula):
-            text = self.redirect(value.text or "", cell)
+            text = self.redirect(value.text or "", cell, defined_names)
             return value if text == value.text else ArrayFormula(value.ref, text)
         if isinstance(value, str):
-            return self.redirect(value, cell)
+            return self.redirect(value, cell, defined_names)
         return value
 
-    def redirect(self, formula: str, cell: str) -> str:
+    def redirect(self, formula: str, cell: str, defined_names: frozenset[str] = frozenset()) -> str:
         """返回改到输出表名的公式文本;不能安全重定向时抛 FormulaRedirectError。"""
-        result = self._redirect(formula, cell)
+        result = self._redirect(formula, cell, defined_names)
         if len(result) > _MAX_FORMULA_LENGTH:
             raise _fail(
                 cell,
@@ -163,12 +165,16 @@ class FormulaRedirector:
             )
         return result
 
-    def _redirect(self, formula: str, cell: str) -> str:
+    def _redirect(self, formula: str, cell: str, defined_names: frozenset[str]) -> str:
         if not formula.startswith("="):
             return formula
-        if "!" not in formula and (
-            "indirect" not in formula.lower()
-            or not _INDIRECT_CALL.search(_LITERALS.sub("", formula))
+        if (
+            not defined_names
+            and "!" not in formula
+            and (
+                "indirect" not in formula.lower()
+                or not _INDIRECT_CALL.search(_LITERALS.sub("", formula))
+            )
         ):
             return formula
         source = _token_source(formula)
@@ -178,11 +184,12 @@ class FormulaRedirector:
             expression = _LITERALS.sub("", formula)
             if _INDIRECT_CALL.search(expression):
                 raise _fail(cell, formula, self._indirect("无法解析")) from None
-            if "!" in expression:
+            if "!" in expression or defined_names:
                 raise _fail(cell, formula, _UNPARSABLE) from None
             return formula
         pieces: list[str] = []
         cursor = 1  # 跳过开头的 =
+        indirect_start: int | None = None
         functions: list[str] = []  # 当前所在的函数名(casefold),用于识别 INDIRECT 的参数
         for index, token in enumerate(tokens):
             if not source.startswith(token.value, cursor):
@@ -194,10 +201,27 @@ class FormulaRedirector:
                     end += 1
                 pieces.append(formula[cursor:end])
             else:
+                if defined_names and (
+                    token.subtype == Token.RANGE
+                    or (token.type == Token.FUNC and token.subtype == Token.OPEN)
+                ):
+                    for part in token.value.removesuffix("(").split(":"):
+                        if part.lstrip("@").casefold() in defined_names:
+                            raise _fail(
+                                cell,
+                                formula,
+                                f"公式引用了不会复制的定义名称「{part}」，请改为直接引用{_VALUES}",
+                            )
                 new_text = self._token_text(token, index, tokens, functions, cell, formula)
+                if token.type == Token.FUNC:
+                    if token.subtype == Token.OPEN and functions[-1] == "indirect":
+                        indirect_start = end
+                    elif indirect_start is not None and "indirect" not in functions:
+                        self._check_indirect(source[indirect_start:cursor].strip(), cell, formula)
+                        indirect_start = None
                 pieces.append(new_text or token.value)
             cursor = end
-        if cursor != len(formula):
+        if cursor != len(formula) or indirect_start is not None:
             raise _fail(cell, formula, _UNPARSABLE)
         return "=" + "".join(pieces)
 
@@ -238,6 +262,20 @@ class FormulaRedirector:
                 if "!" in token.value:
                     return self._redirect_reference(token.value, cell, formula)
         return None
+
+    def _check_indirect(self, argument: str, cell: str, formula: str) -> None:
+        # 文字没有 ! 也可能指向丢失的定义名称，例如 INDIRECT("Amount")。
+        # 明确的本表坐标和 "A"&ROW() 依旧有效；不尝试计算任意字符串表达式。
+        literal = re.fullmatch(r'"([^"]+)"(?:\s*,\s*(?:TRUE|1))?', argument, re.IGNORECASE)
+        current_row = re.fullmatch(
+            r'"(\$?[a-zA-Z]{1,3})"\s*&\s*ROW\(\s*\)', argument, re.IGNORECASE
+        )
+        if literal:
+            self._require_direct(literal[1], "INDIRECT", cell, formula)
+        elif current_row:
+            self._require_direct(current_row[1] + "1", "INDIRECT", cell, formula)
+        else:
+            raise _fail(cell, formula, self._indirect("可能引用定义名称，无法确认本表坐标"))
 
     @staticmethod
     def _indirect(reason: str) -> str:
