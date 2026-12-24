@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import calendar
 import math
+import os
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import date, datetime
@@ -21,7 +22,7 @@ from typing import TYPE_CHECKING
 
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.loggable import LoggableMixin
-from file_toolbox.core.output_file import write_numbered_output
+from file_toolbox.core.output_file import OutputPreview, write_numbered_output
 from file_toolbox.core.plan_schedule.constants import (
     CELL_NAME,
     DATE_FORMATS_FULL,
@@ -252,11 +253,10 @@ class PlanScheduleService(LoggableMixin):
         months = self.plan(items)
         self._render(ws, months, progress_callback, cell_mode)
 
-        output_path = self._normalize_output(output)
         try:
-            output_path = write_numbered_output(output_path, wb.save)
+            output_path = write_numbered_output(self._normalize_output(output), wb.save)
         except Exception as e:
-            self.logger.error("排布输出写出失败: %s (%s)", output_path, e)
+            self.logger.error("排布输出写出失败: %s (%s)", output, e)
             return ScheduleResult(items=items, invalid=invalid, error_message=f"输出失败: {e}")
         self.logger.info(
             "计划排布完成: %d 个项点 / %d 个月 -> %s", len(items), len(months), output_path
@@ -435,11 +435,22 @@ class PlanScheduleService(LoggableMixin):
         for c in range(2, 33):  # B..AF 覆盖最长 31 天
             ws.column_dimensions[get_column_letter(c)].width = day_width
 
-    def _normalize_output(self, output: Path) -> Path:
-        """输出统一为 .xlsx。"""
-        if output.suffix.lower() != ".xlsx":
-            return output.with_suffix(".xlsx")
-        return output
+    @staticmethod
+    def _normalize_output(output: Path) -> Path:
+        """输出统一为 .xlsx。目录不能被改成与它并列的文件。"""
+        if not output.name or output.name == ".." or output.is_dir():
+            raise ValueError(f"请为输出指定文件名，如 {output / '排布.xlsx'}")
+        target = output if output.suffix.lower() == ".xlsx" else output.with_suffix(".xlsx")
+        for parent in target.parents:
+            if os.path.lexists(parent):
+                if not parent.is_dir():
+                    raise ValueError(f"输出文件的上级路径不是目录：{parent}")
+                break
+        return target
+
+    def preview_output(self, output: Path) -> Path:
+        """预计名称不占位，最终结果由写入时的排他提交决定。"""
+        return OutputPreview().reserve(self._normalize_output(output))
 
     def _record_history(self, result: ScheduleResult, month_count: int) -> None:
         """记录 plan_schedule 历史(若注入了 history_store 且生成成功)。"""

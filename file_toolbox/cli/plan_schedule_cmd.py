@@ -103,7 +103,12 @@ def plan_schedule(
             peak = PlanScheduleService.peak_parallel(months)
             if peak is not None:
                 typer.echo(f"最大并行 {peak[0]} 个项点({peak[1]})")
-        typer.echo(f"\n预览模式,加 --yes 生成 -> {output}(已存在时自动加序号,永不覆盖)")
+        try:
+            destination = svc.preview_output(output)
+        except (OSError, ValueError) as exc:
+            typer.secho(f"输出错误：{exc}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(1) from exc
+        typer.echo(f"\n预览模式,加 --yes 预计生成 -> {destination}（同名自动编号，以完成时为准）")
         return
 
     result = svc.generate_preview(

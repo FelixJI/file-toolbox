@@ -217,3 +217,37 @@ def test_history_directory_unavailable_cannot_block_preview_or_delivery(
     with closing(load_workbook(tmp_path / "计划排布.xlsx")) as book:
         assert book.active["A3"].value == "北线"
     assert occupied.read_text(encoding="utf-8") == "需保留"
+
+
+def test_preview_shows_effective_suffix_and_existing_numbered_result(
+    tmp_path, monkeypatch, make_xlsx
+):
+    monkeypatch.chdir(tmp_path)
+    src = make_xlsx("清单.xlsx", {"安排": [HEADER, ["北线", FIRST, LAST]]})
+    old = ["签收.xls", "签收.xlsx", "签收_1.xlsx", "签收_3.xlsx"]
+    for name in old:
+        (tmp_path / name).write_text(name, encoding="utf-8")
+    args = ["plan-schedule", str(src), "-o", old[0]]
+    out = tmp_path / "签收_2.xlsx"
+    preview = runner.invoke(app, args)
+    assert preview.exit_code == 0 and out.name in preview.output
+    assert not out.exists()
+    done = runner.invoke(app, [*args, "--yes"])
+    assert done.exit_code == 0 and out.name in done.output
+    with closing(load_workbook(out)) as book:
+        assert book.active["A3"].value == "北线"
+    assert all((tmp_path / name).read_text(encoding="utf-8") == name for name in old)
+
+
+@pytest.mark.parametrize("output", ["发给客户", ".", "..", "原件/本月/清单.xlsx"])
+def test_output_must_name_a_file_and_have_a_usable_parent(tmp_path, monkeypatch, make_xlsx, output):
+    monkeypatch.chdir(tmp_path)
+    src = make_xlsx("清单.xlsx", {"安排": [HEADER, ["南线", FIRST, LAST]]})
+    (tmp_path / "发给客户").mkdir()
+    (tmp_path / "原件").write_text("保留", encoding="utf-8")
+    before = set(tmp_path.rglob("*"))
+    for flags in ([], ["--yes"]):
+        result = runner.invoke(app, ["plan-schedule", str(src), "-o", output, *flags])
+        assert result.exit_code == 1 and "输出" in result.output and "文件" in result.output
+        assert set(tmp_path.rglob("*")) == before
+    assert (tmp_path / "原件").read_text(encoding="utf-8") == "保留"
