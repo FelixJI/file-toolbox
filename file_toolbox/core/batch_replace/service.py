@@ -124,6 +124,9 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
             office = False
             try:
                 for path in unique_paths(files, cancel_check):
+                    # 缺件后的输入可能已在预检中排队。取消后不再打开队列中的文件。
+                    if cancel_check and cancel_check():
+                        break
                     result[path] = self._preview_file(path, operations, error)
                     office |= result[path]["estimated"]
             finally:

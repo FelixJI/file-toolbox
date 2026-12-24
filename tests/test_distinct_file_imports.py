@@ -357,3 +357,86 @@ def test_recovered_aliases_share_one_write_progress_and_history(
         assert source.read_bytes() == b"old-new"
     else:
         assert office_inputs == [str(first)]
+
+
+@pytest.mark.parametrize("restored", [True, False])
+def test_expand_finishes_pending_sources_before_reporting_first_path(
+    tmp_path, monkeypatch, restored
+):
+    from file_toolbox.common import file_utils
+
+    monkeypatch.chdir(tmp_path)
+    source = Path("月报.xlsx")
+    folder = Path("入口")
+    folder.mkdir()
+    alias = folder / ".." / source
+    other = Path("补充.xlsx")
+    other.write_bytes(b"230")
+    events = []
+    resolve = file_utils.resolved_input
+    visited = []
+
+    def deliver(path):
+        visited.append(str(path))
+        if restored and len(visited) == 3:
+            source.write_bytes(b"740")
+        return resolve(path)
+
+    monkeypatch.setattr(file_utils, "resolved_input", deliver)
+    result = expand_files(
+        [source, alias, alias, other],
+        None,
+        False,
+        on_duplicate=lambda p, first: events.append((str(p), str(first))),
+    )
+    if restored:
+        assert list(map(str, result)) == [str(source), str(other)]
+        assert events == [(str(alias), str(source))] * 2
+    else:
+        assert list(map(str, result)) == list(map(str, (source, alias, other)))
+        assert events == [(str(alias), str(alias))]
+
+
+def test_expand_does_not_count_twice_after_another_duplicate_is_reported(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    first = Path("甲.xlsx")
+    folder = Path("子目录")
+    folder.mkdir()
+    second = folder / ".." / first
+    other = Path("乙.xlsx")
+    other.write_bytes(b"230")
+    events = []
+
+    def report(path, original):
+        events.append((str(path), str(original)))
+        if path == other:
+            first.write_bytes(b"740")
+
+    result = expand_files(
+        [first, second, other, other, second.absolute()], None, False, on_duplicate=report
+    )
+    assert list(map(str, result)) == [str(first), str(other)]
+    assert sum(int(p.read_bytes()) for p in result) == 970
+    assert sorted(events) == sorted(
+        [(str(second), str(first)), (str(other), str(other)), (str(second.absolute()), str(first))]
+    )
+
+
+def test_late_import_cancel_stops_preview_before_next_file(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    sources = [Path("未到.txt"), Path("次日.txt"), Path("末日.txt")]
+    for p in sources[1:]:
+        p.write_text("old")
+    service = ContentReplaceService()
+    observed = []
+    preview = service._preview_file
+
+    def cancel_after_first(path, *args):
+        observed.append(path)
+        return preview(path, *args)
+
+    monkeypatch.setattr(service, "_preview_file", cancel_after_first)
+    rules = [{"type": "simple_replace", "params": {"find": "old", "replace": "new"}}]
+    result = service.preview_replace(sources, rules, cancel_check=lambda: bool(observed))
+    assert observed == list(result) == sources[:1]
+    assert result[sources[0]]["failed"]

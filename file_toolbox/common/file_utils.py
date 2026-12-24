@@ -255,15 +255,53 @@ def unique_inputs(
 ) -> Iterator[tuple[Path, str | None]]:
     """同时返回首次选择时的解析结果，便于写入方只复核之后恢复的路径。"""
     seen = InputPaths()
-    for path in paths:
-        if cancel_check and cancel_check():
-            return
-        try:
-            key = resolved_input(path)
-        except OSError:
-            key = None
+    for path, key in _input_keys(paths, seen, cancel_check, on_duplicate):
         first = seen.remember(path, key)
         if first is None:
             yield path, key
         elif on_duplicate is not None:
             on_duplicate(path, first)
+
+
+def _try_resolve(path: Path) -> str | None:
+    try:
+        return resolved_input(path)
+    except OSError:
+        return None
+
+
+def _input_keys(
+    paths: Iterable[Path],
+    seen: InputPaths,
+    cancel_check: Callable[[], bool] | None,
+    on_duplicate: Callable[[Path, Path], None] | None,
+) -> Iterator[tuple[Path, str | None]]:
+    """遇到缺件才暂存余下的选择。清单结束时仅复核缺件，再按原顺序确定首次输入。"""
+    pending: list[tuple[Path, str | None]] = []
+    # 已确认的重复项仍及时通知调用方。涉及缺件的提示须等真实首次路径确定。
+    reported = InputPaths() if on_duplicate is not None else None
+    unresolved: set[str] = set()
+    cancelled = False
+    for path in paths:
+        if cancel_check and cancel_check():
+            cancelled = True
+            break
+        key = _try_resolve(path)
+        if key is not None and (not pending or seen.contains(key)):
+            yield path, key
+            continue
+        if reported is not None and on_duplicate is not None:
+            first = reported.remember(path, key)
+            if first is not None and str(first) not in unresolved:
+                on_duplicate(path, first)
+                continue
+            if key is None:
+                unresolved.add(str(path))
+        pending.append((path, key))
+
+    for path, key in pending:
+        if key is None and not cancelled:
+            cancelled = bool(cancel_check and cancel_check())
+            if not cancelled:
+                key = _try_resolve(path)
+        yield path, key
