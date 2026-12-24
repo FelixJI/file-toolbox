@@ -266,3 +266,63 @@ def test_history_warning_does_not_make_a_delivered_file_retryable(page, monkeypa
     assert all(p.is_file() for p in targets)
     assert not page.ui.btn_execute.isEnabled()
     assert not list(Path(".").glob("核-核-*"))
+
+
+def test_retry_does_not_approve_new_version_of_another_conflicting_row(page, monkeypatch):
+    sources = [Path(f"{n}.txt") for n in range(1, 4)]
+    for path in sources:
+        path.write_bytes(b"original")
+    second, third = Path("2[002].txt"), Path("3[003].txt")
+    for target in second, third:
+        target.write_bytes(b"occupied")
+    prepare(page, sources, [{"type": "add_number", "params": {"start": 1, "digits": 3}}])
+    apply(page)
+    sources[1].write_bytes(b"new version")
+    third.rename("old-3.txt")
+    refresh(page)
+    assert page._ready_count == 1
+    apply(page)
+    assert third.read_bytes() == b"original" and second.read_bytes() == b"occupied"
+
+    second.rename("old-2.txt")
+    refresh(page)
+    assert cell(page.ui.table_preview, 0, 1) == second.name
+    assert "来源已变化" in cell(page.ui.table_preview, 0, 4)
+    questions = []
+    monkeypatch.setattr(
+        QMessageBox, "question", lambda *a: questions.append(a[2]) or QMessageBox.StandardButton.No
+    )
+    apply(page)
+    assert "来源已变化" in questions[0] and sources[1].name in questions[0]
+    assert sources[1].read_bytes() == b"new version" and not second.exists()
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_recovered_unchanged_counts_once_even_if_nothing_to_write(page, extra):
+    first, same, last = Path("草稿甲.txt"), Path("乙.txt"), Path("草稿丙.txt")
+    first.write_bytes(b"A")
+    prepare(
+        page,
+        [first, same, last] if extra else [first, same],
+        [{"type": "replace_text", "params": {"find": "草稿", "replace": "定稿"}}],
+    )
+    apply(page)
+    assert Path("定稿甲.txt").read_bytes() == b"A"
+    same.write_bytes(b"B")
+    if extra:
+        last.write_bytes(b"C")
+    refresh(page)
+    status = page.ui.preview_hint.text()
+    assert "无变化 1 个" in status and f"未完成 {int(extra)} 个" in status
+    assert page.ui.btn_execute.isEnabled() == extra
+    if extra:
+        apply(page)
+        assert Path("定稿丙.txt").read_bytes() == b"C"
+        assert "无变化 1 个" in page.ui.preview_hint.text()
+    assert not page.ui.btn_refresh_preview.isEnabled() and page.ui.btn_replan.isEnabled()
+    assert not page.ui.btn_execute.isEnabled()
+    assert same.read_bytes() == b"B"
+    assert len(page._history.get_records("rename")) == 1 + int(extra)
+    page.ui.btn_replan.click()
+    wait_page(page)
+    assert len(page._preview_plan) == 2 + int(extra)

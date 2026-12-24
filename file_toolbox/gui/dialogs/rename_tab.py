@@ -125,7 +125,7 @@ class FileRenamerDialog(OperationDialog):
         self.ui.btn_execute.setText("补做未完成" if batch else "执行重命名")
         if batch is not None:
             if not batch.pending:
-                message = "本批已完成。要继续改名，请重新规划整批。"
+                message = self._retry_summary() + "。要继续改名，请重新规划整批。"
             elif not self._matches_inputs(self._retry_inputs):
                 message = "文件或规则已变化，补做已暂停。恢复原选择和规则，或重新规划整批。"
             else:
@@ -216,13 +216,14 @@ class FileRenamerDialog(OperationDialog):
         self._ready_count = ready
         unchanged = len(rows) - ready - invalid
         parts = [f"可重命名 {ready} 个"]
-        if unchanged:
+        if unchanged and self._remainder is None:
             parts.append(f"无变化 {unchanged} 个")
         if removed:
             parts.append(f"已保留首次选择，合并 {removed} 个重复项")
         if invalid:
             parts.append(f"冲突或错误 {invalid} 个")
         if self._remainder is not None:
+            self._remainder = self._remainder.finish_unchanged(plan)
             parts.insert(0, self._retry_summary())
             if isinstance(sender, RenamePreviewWorker):
                 self._changed = sender.changed

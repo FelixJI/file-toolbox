@@ -1,7 +1,7 @@
 """本次桌面批次中尚未交付的行。保留原序号及已预览的日期等动态结果。"""
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from os import stat_result
 from pathlib import Path
 
@@ -34,6 +34,16 @@ class RenameRemainder:
     unchanged: tuple[Path, ...]
     pending: Mapping[Path, PendingRename]
 
+    def finish_unchanged(self, plan: Mapping[Path, PlanEntry]) -> "RenameRemainder":
+        """恢复后已经符合规则的行不必等一次写入才能结清。"""
+        same = tuple(path for path, row in plan.items() if row.state == PlanState.NOOP)
+        if not same:
+            return self
+        pending = PathMap(self.pending.items())
+        for path in same:
+            del pending[path]
+        return replace(self, pending=pending, unchanged=self.unchanged + same)
+
     @classmethod
     def after_attempt(
         cls,
@@ -48,11 +58,14 @@ class RenameRemainder:
             if path in outcome.successful:
                 completed.append(outcome.successful[path])
             elif row.state == PlanState.NOOP:
-                unchanged.append(path)
+                if prior is None or path in prior.pending:
+                    unchanged.append(path)
             else:
                 previous = prior.pending[path] if prior else None
-                # 暂时离线时的无效行没有新目标，仍须保留之前确认的计划。
-                if previous is not None and row.state == PlanState.INVALID:
+                # 本次确认只适用于就绪项。其他行即使重新可读，也不能借此确认换件。
+                if previous is not None and row.state != PlanState.READY:
+                    if previous.target is None and row.state == PlanState.CONFLICT:
+                        previous = replace(previous, target=row.target)
                     pending[path] = previous
                     continue
                 pending[path] = PendingRename(
