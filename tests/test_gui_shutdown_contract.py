@@ -23,6 +23,7 @@ import pytest
         "registry",
         "orphan-thread",
         "finish-during-close",
+        "dispose-test-window",
     ],
 )
 def test_shutdown_contract_in_subprocess(tmp_path, scenario):
@@ -85,6 +86,36 @@ def exercise(scenario):
         p.start()
     window = None
     try:
+        if scenario == "dispose-test-window":
+            from threading import Timer
+
+            from gui_model_helpers import dispose_test_windows
+            from PySide6.QtWidgets import QWidget
+
+            class Preview(QThread):
+                def run(self):
+                    entered.set()
+                    release.wait(8)
+
+            page = QWidget()
+            worker = Preview(page)
+            workers.append(worker)
+            worker.start()
+            assert entered.wait(5)
+            calls = []
+            queued = QTimer(page)
+            queued.setSingleShot(True)
+            queued.timeout.connect(lambda: calls.append("新任务"))
+            queued.start(0)
+            done = Timer(0.15, release.set)
+            done.start()
+            try:
+                dispose_test_windows({page})
+                assert release.is_set() and not isValid(worker) and not isValid(page)
+                assert not calls, "清理不应触发排队中的业务"
+            finally:
+                done.cancel()
+            return
         if scenario in {"orphan-thread", "finish-during-close"}:
             window = main_window.MainWindow()
             window.navigate_to("pdf_sort")

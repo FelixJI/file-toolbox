@@ -51,15 +51,12 @@ def _qt_widget_gc():
     yield
     if "PySide6.QtCore" not in sys.modules:
         return
-    from PySide6.QtCore import QCoreApplication, QEvent
+    from PySide6.QtCore import QCoreApplication
 
-    app = QCoreApplication.instance()
-    if app is None:
-        return
-    for window in windows() - existing:
-        window.deleteLater()
-    # 这里只投递延迟删除。processEvents 还会在即将销毁的窗口中启动排队的任务。
-    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    if QCoreApplication.instance() is not None:
+        from gui_model_helpers import dispose_test_windows
+
+        dispose_test_windows(windows() - existing)
 
 
 @pytest.fixture(autouse=True)
