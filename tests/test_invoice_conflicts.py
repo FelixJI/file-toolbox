@@ -249,6 +249,29 @@ def test_mark_keeps_all_and_only_flags_clear_duplicates():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("number", ["&#x200B;", "---"])
+def test_number_placeholder_is_not_a_duplicate_key(tmp_path, number):
+    files = [_xml(tmp_path / name, number) for name in SOURCES[:2]]
+    for strategy in (DEDUPE, MARK):
+        result = InvoiceService().parse_files(files, strategy)
+        assert [inv.source_file for inv in result.pending] == SOURCES[:2]
+        assert not result.duplicates and not result.failed
+        assert not any(inv.is_duplicate for inv in result.pending)
+        assert result.invoices == (result.pending if strategy == MARK else [])
+
+
+@pytest.mark.parametrize("roots", [("X:/", "Y:/"), ("//甲/报销/", "//乙/报销/")])
+def test_source_labels_identify_roots_without_input_order_or_parent_names(monkeypatch, roots):
+    from pathlib import PureWindowsPath
+
+    from file_toolbox.core.invoice import service
+
+    monkeypatch.setattr(service, "Path", PureWindowsPath)
+    files = [PureWindowsPath(root, "财务", "一处", "原票.xml") for root in roots]
+    expected = {p: f"[{root}] 原票.xml" for p, root in zip(files, roots, strict=True)}
+    assert service._source_labels(files) == service._source_labels(files[::-1]) == expected
+
+
 def test_same_named_sources_are_distinguished_without_absolute_paths(tmp_path):
     a = _xml(tmp_path / "报销" / "甲.xml", total="1130.00")
     b = _xml(tmp_path / "转发" / "甲.xml", total="2260.00")

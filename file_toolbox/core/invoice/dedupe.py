@@ -61,7 +61,7 @@ def _comparable(raw: str, kind: str) -> Decimal | str:
 
 def _review_reason(group: list[Invoice]) -> str:
     """同组票据无法确认为同一张票时返回原因,否则空串。"""
-    if not group[0].invoice_number.strip():
+    if not any(char.isalnum() for char in group[0].invoice_number):
         return MISSING_NUMBER_REASON
     if len(group) == 1:
         return ""

@@ -82,23 +82,22 @@ def _source_labels(files: list[Path]) -> dict[Path, str]:
         if len(paths) < 2:
             labels[paths[0]] = paths[0].name
             continue
-        # 去掉盘符/根前缀,只比较相对尾部
-        tails = [p.parts[1:] if p.anchor else p.parts for p in paths]
+        # 尾部完全相同才需要区分盘符或共享根。调换导入顺序不能改变来源标签。
+        tails: dict[tuple[str, ...], list[Path]] = {}
+        for path in paths:
+            parts = path.parts[1:] if path.anchor else path.parts
+            tails.setdefault(parts, []).append(path)
         depth = 1
-        while depth < max(map(len, tails)) and len({"/".join(t[-depth:]) for t in tails}) < len(
-            tails
-        ):
+        while depth < max(map(len, tails)) and len({tail[-depth:] for tail in tails}) < len(tails):
             depth += 1
-        seen: set[str] = set()
-        for path, tail in zip(paths, tails, strict=True):
+        for tail, sources in tails.items():
             label = "/".join(tail[-depth:])
-            if label in seen:  # 不同根目录下相同的相对尾部:加序号区分
-                index = 2
-                while f"{label} ({index})" in seen:
-                    index += 1
-                label = f"{label} ({index})"
-            seen.add(label)
-            labels[path] = label
+            for path in sources:
+                if len(sources) == 1:
+                    labels[path] = label
+                else:
+                    root = path.anchor.replace("\\", "/") or "相对路径"
+                    labels[path] = f"[{root}] {label}"
     return labels
 
 
