@@ -9,6 +9,7 @@ from file_toolbox.common.file_utils import expand_files
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.core.excel_merge import (
     DEFAULT_OUTPUT_NAME,
+    MODE_FORMULAS,
     MODE_VALUES,
     NAMING_PREFIX,
     SUPPORTED_MODES,
@@ -26,8 +27,14 @@ def excel_merge(
     output: Path | None = typer.Option(
         None, "--output", "-o", help=f"输出文件(默认:首个源文件目录下的 {DEFAULT_OUTPUT_NAME})"
     ),
-    naming: str = typer.Option(NAMING_PREFIX, "--naming", help="prefix|keep"),
-    mode: str = typer.Option(MODE_VALUES, "--mode", help="values|formulas"),
+    naming: str = typer.Option(
+        NAMING_PREFIX, "--naming", help="prefix:文件名-工作表名(默认)|keep:保留原名,重名加 ~n"
+    ),
+    mode: str = typer.Option(
+        MODE_VALUES,
+        "--mode",
+        help="values:取公式计算结果(默认)|formulas:保留公式,直接跨表引用跟随表名",
+    ),
     include_hidden: bool = typer.Option(False, "--include-hidden", help="包含隐藏工作表"),
     yes: bool = typer.Option(False, "--yes", help="跳过预览直接执行(默认仅预览)"),
 ) -> None:
@@ -70,10 +77,16 @@ def excel_merge(
 
     if not yes:
         plans, failed = svc.plan_sheets(sources, options)
+        if mode == MODE_FORMULAS:
+            typer.echo(
+                "公式模式会保留公式，把同一文件内的直接跨表引用改到合并后的工作表名。"
+                "含未选的隐藏表引用、失效引用或无法确认去向的 INDIRECT 等公式时，跳过该文件并注明位置。"
+            )
         typer.echo("预览:")
         for p in plans:
             if p.included:
-                typer.echo(f"  {p.file} | {p.sheet} -> {p.target_name}")
+                note = f" [{p.note}]" if p.note else ""
+                typer.echo(f"  {p.file} | {p.sheet} -> {p.target_name}{note}")
             else:
                 typer.echo(f"  {p.file} | {p.sheet} [跳过:{p.note}]")
         for f in failed:

@@ -167,3 +167,74 @@ def test_output_close_failure_reports_saved_output(make_xlsx, tmp_path, monkeypa
         assert wb["source-Data"]["A1"].value == "kept"
     finally:
         wb.close()
+
+
+def test_formulas_preview_explains_redirect_and_yes_executes(make_xlsx, tmp_path):
+    """公式模式:预览说明重定向并标注每个表改写数量,--yes 后公式指向各自的明细表。"""
+    sheets = {"汇总": [["=明细!$B$2"]], "明细": [[120]]}
+    east = make_xlsx("东区.xlsx", sheets)
+    west = make_xlsx("西区.xlsx", {**sheets, "明细": [[980]]})
+    out = tmp_path / "汇总.xlsx"
+    args = [
+        "excel-merge",
+        str(east),
+        str(west),
+        "--mode",
+        "formulas",
+        "--naming",
+        "keep",
+        "-o",
+        str(out),
+    ]
+
+    preview = runner.invoke(app, args)
+
+    assert preview.exit_code == 0
+    assert "公式模式会保留公式，把同一文件内的直接跨表引用改到合并后的工作表名" in preview.output
+    assert "东区.xlsx | 汇总 -> 汇总\n" in preview.output  # 表名未变、无需改写:不加备注
+    assert "西区.xlsx | 汇总 -> 汇总~2 [重定向 1 处跨表公式]" in preview.output
+    assert "西区.xlsx | 明细 -> 明细~2\n" in preview.output  # 无跨表公式的表不加备注
+    assert not out.exists()
+
+    done = runner.invoke(app, [*args, "--yes"])
+
+    assert done.exit_code == 0
+    wb = load_workbook(out)
+    try:
+        assert (wb["汇总"]["A1"].value, wb["汇总~2"]["A1"].value) == (
+            "=明细!$B$2",
+            "='明细~2'!$B$2",
+        )
+    finally:
+        wb.close()
+
+
+def test_formulas_unsafe_reference_is_located_and_rest_merged(make_xlsx, tmp_path):
+    """引用未包含的隐藏表:预览与执行都给出位置与纠正方式,其余文件照常合并,退出码 1。"""
+    bad = make_xlsx("bad.xlsx", {"汇总": [["=隐藏!A1"]]}, extra_sheets={"隐藏": "hidden"})
+    good = make_xlsx("good.xlsx", {"汇总": [["=明细!A1"]], "明细": [[1]]})
+    out = tmp_path / "out.xlsx"
+    args = ["excel-merge", str(bad), str(good), "--mode", "formulas", "-o", str(out)]
+
+    preview = runner.invoke(app, args)
+
+    assert preview.exit_code == 0
+    assert (
+        "bad.xlsx [失败] 无法重定向公式: 汇总!A1 (=隐藏!A1): 引用了未进入输出的隐藏工作表「隐藏」"
+        in (preview.output)
+    )
+    assert "--include-hidden" in preview.output
+    assert "good.xlsx | 汇总 -> good-汇总 [重定向 1 处跨表公式]" in preview.output
+    assert not out.exists()
+
+    done = runner.invoke(app, [*args, "--yes"])
+
+    assert done.exit_code == 1
+    assert "失败: bad.xlsx - 无法重定向公式: 汇总!A1" in done.output
+    assert "完成: 2 个工作表" in done.output
+    wb = load_workbook(out)
+    try:
+        assert wb.sheetnames == ["good-汇总", "good-明细"]
+        assert wb["good-汇总"]["A1"].value == "='good-明细'!A1"
+    finally:
+        wb.close()
