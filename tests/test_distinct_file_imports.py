@@ -312,3 +312,48 @@ def test_unresolved_intermediate_directory_does_not_hide_a_valid_file(
     monkeypatch.setattr(Path, "stat", as_posix)
     monkeypatch.setattr(os.path, "realpath", lambda path, **kw: str(valid.absolute()))
     assert list(map(str, unique_paths(inputs))) == list(map(str, inputs))
+
+
+@pytest.mark.parametrize("when", ["last_input", "preparation"])
+@pytest.mark.parametrize("suffix", [".txt", ".xlsx"])
+def test_recovered_aliases_share_one_write_progress_and_history(
+    tmp_path, monkeypatch, when, suffix
+):
+    from unittest.mock import Mock
+
+    monkeypatch.chdir(tmp_path)
+    nested = Path("已存在")
+    nested.mkdir()
+    source = Path("Combo" + suffix)
+    first = nested / ".." / source
+    inputs = [first, source, source.absolute()]
+    history = Mock()
+    svc = ContentReplaceService(history)
+    calls = 0
+    progress = []
+    office_inputs = []
+
+    def restore():
+        nonlocal calls
+        calls += 1
+        if calls == len(inputs) + (when == "preparation"):
+            source.write_bytes(b"old")
+        return False
+
+    def replace(paths, *args, source_stats):
+        office_inputs.extend(map(str, paths))
+        return {"success_count": len(paths), "total_replacements": len(paths), "errors": []}
+
+    monkeypatch.setattr(svc._excel_handler, "batch_replace", replace)
+    rules = [{"type": "simple_replace", "params": {"find": "old", "replace": "old-new"}}]
+    result = svc.execute_replace(
+        inputs, rules, cancel_check=restore, progress_callback=lambda *n: progress.append(n)
+    )
+    assert result == (1, 1, [])
+    assert progress == [(1, 1)]
+    assert [p.read_bytes() for p in svc._backup_dir.iterdir()] == [b"old"]
+    assert history.add_record.call_args.args[1]["files"] == [str(first)]
+    if suffix == ".txt":
+        assert source.read_bytes() == b"old-new"
+    else:
+        assert office_inputs == [str(first)]

@@ -12,7 +12,14 @@ from tempfile import TemporaryDirectory
 from typing import Any, ClassVar
 
 from file_toolbox.common.base_operation import BaseOperationService
-from file_toolbox.common.file_utils import format_file_size, unique_paths, verify_file_version
+from file_toolbox.common.file_utils import (
+    ResolvedSpellings,
+    format_file_size,
+    resolved_input,
+    unique_inputs,
+    unique_paths,
+    verify_file_version,
+)
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.op_schema import regex_replacement_error, validate_params
@@ -234,10 +241,10 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
             return bool(cancel_check and cancel_check())
 
         # 在访问文件和进入各批次前响应取消。预览、备份、进度和历史使用同一组输入。
-        files = list(unique_paths(files, cancel_check))
-        if not files:
+        inputs = list(unique_inputs(files, cancel_check))
+        if not inputs:
             return 0, 0, []  # 首项之前已取消，不生成空历史。
-        total_files = len(files)
+        files = []
         processed = 0
 
         def progress(done: int) -> None:
@@ -250,13 +257,35 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         docx_files: list[Path] = []
         xlsx_files: list[Path] = []
         text_files: list[Path] = []
-        for file_path in files:
+        unavailable: set[str] = set()
+        for file_path, _ in inputs:
             if is_cancelled():
                 return 0, 0, errors
             if error := self._source_error(file_path):
                 errors.append(f"{file_path}: {error}")
-                progress(processed + 1)
+                unavailable.add(str(file_path))
+
+        # 初选时两条缺件路径可能都不可解析。补回后，在分组和备份前按首次路径合并。
+        spellings = ResolvedSpellings()
+        seen: set[str] = set()
+        for file_path, key in inputs:
+            if str(file_path) in unavailable:
+                files.append(file_path)
                 continue
+            if key is None:
+                if is_cancelled():
+                    return 0, 0, errors
+                try:
+                    key = resolved_input(file_path)
+                except OSError as exc:
+                    files.append(file_path)
+                    errors.append(f"{file_path}: 无法确认文件路径: {exc}")
+                    continue
+            key = spellings.key(key)
+            if key in seen:
+                continue
+            seen.add(key)
+            files.append(file_path)
             suffix = file_path.suffix.lower()
             if suffix in WORD_FORMATS:
                 docx_files.append(file_path)
@@ -264,6 +293,10 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
                 xlsx_files.append(file_path)
             else:
                 text_files.append(file_path)
+
+        total_files = len(files)
+        for done in range(1, len(errors) + 1):
+            progress(done)
 
         def prepare_write(path: Path) -> bool:
             if is_cancelled():

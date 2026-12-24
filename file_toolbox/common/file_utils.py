@@ -243,6 +243,17 @@ def unique_paths(
     on_duplicate: Callable[[Path, Path], None] | None = None,
 ) -> Iterator[Path]:
     """保留首次输入。可选回调依次收到重复项及其首次路径，无法解析的交由逐文件检查。"""
+    for path, _ in unique_inputs(paths, cancel_check, on_duplicate=on_duplicate):
+        yield path
+
+
+def unique_inputs(
+    paths: Iterable[Path],
+    cancel_check: Callable[[], bool] | None = None,
+    *,
+    on_duplicate: Callable[[Path, Path], None] | None = None,
+) -> Iterator[tuple[Path, str | None]]:
+    """同时返回首次选择时的解析结果，便于写入方只复核之后恢复的路径。"""
     seen = InputPaths()
     for path in paths:
         if cancel_check and cancel_check():
@@ -253,6 +264,6 @@ def unique_paths(
             key = None
         first = seen.remember(path, key)
         if first is None:
-            yield path
+            yield path, key
         elif on_duplicate is not None:
             on_duplicate(path, first)
