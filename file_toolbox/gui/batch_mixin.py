@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from file_toolbox.common.file_utils import is_pdf_staging_dir
+from file_toolbox.common.path_map import PathMap
 from file_toolbox.gui.file_models import FileListModel, table_model
 from file_toolbox.gui.task_lifecycle import TaskLifecycle
 from file_toolbox.gui.workers.file_scan_worker import FileScanWorker, ScannedFile
@@ -92,7 +93,7 @@ class FileImportMixin:
         self._import_resolved = resolved
         self._import_check_files = check_files
         self._import_metadata = metadata
-        self._file_metadata: dict[Path, ScannedFile] = {}
+        self._file_metadata = PathMap[ScannedFile]()
         self._reset_import_errors()
 
     def _reset_import_errors(self) -> None:
@@ -158,7 +159,7 @@ class FileImportMixin:
         ):
             return
         self._import_changed = True
-        self._file_metadata.update({item.path: item for item in batch})
+        self._file_metadata.update((item.path, item) for item in batch)
         self._file_model.append_paths([item.path for item in batch])
         self._task.report_progress(sender, 0, 0, f"列表中已有 {len(self._import_files)} 个文件")
         self._import_updated(batch)

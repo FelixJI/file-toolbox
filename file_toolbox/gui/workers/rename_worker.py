@@ -1,6 +1,7 @@
 """重命名冻结预览/实际写入；核心继续负责原子重验和成功历史。"""
 
 import stat
+from collections.abc import Mapping
 from copy import deepcopy
 from os import stat_result
 from pathlib import Path
@@ -8,6 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QWidget
 
+from file_toolbox.common.path_map import PathMap
 from file_toolbox.core.batch_rename import FileRenameService
 from file_toolbox.core.rename_execution import PlanState
 from file_toolbox.gui.workers.file_scan_worker import ScannedFile
@@ -29,14 +31,14 @@ class RenamePreviewWorker(QThread):
         svc: FileRenameService,
         files: list[Path],
         operations: list[dict[str, object]],
-        metadata: dict[Path, ScannedFile],
+        metadata: Mapping[Path, ScannedFile],
         parent: QWidget,
     ) -> None:
         super().__init__(parent)
         self.svc = svc
         self.files = list(files)
         self.operations = deepcopy(operations)
-        self.metadata = dict(metadata)
+        self.metadata = PathMap(metadata.items())
         self.cancellation_observed = False
 
     def cancel(self) -> None:
@@ -85,15 +87,15 @@ class RenameExecuteWorker(QThread):
     def __init__(
         self,
         svc: FileRenameService,
-        mapping: dict[Path, Path],
+        mapping: Mapping[Path, Path],
         parent: QWidget,
         *,
-        preview_stats: dict[Path, stat_result] | None = None,
+        preview_stats: Mapping[Path, stat_result] | None = None,
     ) -> None:
         super().__init__(parent)
         self.svc = svc
-        self.mapping = dict(mapping)
-        self._preview_stats = dict(preview_stats or {})
+        self.mapping = PathMap(mapping.items())
+        self._preview_stats = PathMap(preview_stats.items() if preview_stats else ())
 
     def cancel(self) -> None:
         self.requestInterruption()

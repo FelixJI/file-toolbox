@@ -7,6 +7,7 @@ import typer
 from file_toolbox.cli.op_parser import parse_ops
 from file_toolbox.common.file_utils import expand_files
 from file_toolbox.common.history import JsonHistoryStore
+from file_toolbox.common.path_map import PathMap
 from file_toolbox.core.batch_rename import FileRenameService
 from file_toolbox.core.rename_execution import PlanState
 
@@ -39,7 +40,7 @@ def rename(
 
     typer.echo("预览:")
     for old, entry in result.items():
-        typer.echo(f"  {old.name}  ->  {entry.target.name}   [{entry.message}]")
+        typer.echo(f"  {old}  ->  {entry.target.name}   [{entry.message}]")
 
     ready = sum(entry.state == PlanState.READY for entry in result.values())
     conflict = sum(entry.state == PlanState.CONFLICT for entry in result.values())
@@ -50,9 +51,9 @@ def rename(
         typer.echo("\n(预览模式,加 --yes 执行)")
         return
 
-    rename_map = {
-        old: entry.target for old, entry in result.items() if entry.state == PlanState.READY
-    }
+    rename_map = PathMap(
+        (old, entry.target) for old, entry in result.items() if entry.state == PlanState.READY
+    )
     count, errors = svc.execute_rename(rename_map)
     typer.secho(f"\n已重命名 {count} 个文件", fg=typer.colors.GREEN)
     for e in errors:

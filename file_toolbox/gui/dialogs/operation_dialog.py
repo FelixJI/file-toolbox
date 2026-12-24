@@ -202,9 +202,10 @@ class OperationDialog(QDialog, BatchDialogMixin):
         source = model.source_path(row)
         if source is None:
             return
-        try:
-            file_row = self.selected_files.index(source)
-        except ValueError:
+        file_row = next(
+            (i for i, path in enumerate(self.selected_files) if path.parts == source.parts), None
+        )
+        if file_row is None:
             self.ui.list_files.clearSelection()
             return
         self.ui.list_files.setCurrentIndex(self._file_model.index(file_row, 0))
@@ -212,10 +213,23 @@ class OperationDialog(QDialog, BatchDialogMixin):
     def _inputs(self) -> _Inputs:
         return list(self.selected_files), deepcopy(self.operations)
 
+    def _matches_inputs(self, inputs: _Inputs | None) -> bool:
+        if inputs is None:
+            return False
+        files, operations = inputs
+        return (
+            operations == self.operations
+            and len(files) == len(self.selected_files)
+            and all(
+                old.parts == current.parts
+                for old, current in zip(files, self.selected_files, strict=True)
+            )
+        )
+
     def _confirm_execution(self, title: str, message: str, inputs: _Inputs) -> bool:
         # 模态框内可以开始并结束新一轮预览。同一组路径和规则也可能出现新的结果。
         preview = self._preview_snapshot
-        if preview is not None and preview != inputs:
+        if preview is not None and (preview != inputs or not self._matches_inputs(preview)):
             self._refresh_preview()
             return False
         reply = QMessageBox.question(
@@ -231,7 +245,7 @@ class OperationDialog(QDialog, BatchDialogMixin):
             and self.isEnabled()
             and not self._preview_timer.isActive()
             and preview is self._preview_snapshot
-            and inputs == (self.selected_files, self.operations)
+            and self._matches_inputs(inputs)
         )
 
     def _clear_preview(self) -> None:

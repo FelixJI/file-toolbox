@@ -5,7 +5,7 @@ import errno
 import os
 import stat
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, MutableMapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
@@ -13,6 +13,7 @@ from pathlib import Path
 
 from file_toolbox.common.file_utils import verify_file_version
 from file_toolbox.common.history import JsonHistoryStore
+from file_toolbox.common.path_map import PathMap
 
 
 class PlanState(Enum):
@@ -36,7 +37,7 @@ class PlanEntry:
 
 @dataclass
 class RenameResult:
-    successful: dict[Path, Path] = field(default_factory=dict)
+    successful: MutableMapping[Path, Path] = field(default_factory=PathMap)
     errors: list[str] = field(default_factory=list)
     history_error: str | None = None
     cancelled: bool = False
@@ -54,17 +55,22 @@ def path_key(path: Path) -> str:
     return os.path.normcase(os.path.abspath(path))
 
 
+def _same_parent(source: Path, target: Path) -> bool:
+    left, right = source.parent, target.parent
+    return left.parts == right.parts or left.resolve().parts == right.resolve().parts
+
+
 def plan_mapping(
-    mapping: dict[Path, Path], cancel_check: Callable[[], bool] | None = None
-) -> dict[Path, PlanEntry]:
+    mapping: Mapping[Path, Path], cancel_check: Callable[[], bool] | None = None
+) -> PathMap[PlanEntry]:
     """只允许原目录内普通文件改名;批内重复目标全部拒绝。"""
     counts: dict[str, int] = {}
     for target in mapping.values():
         if cancel_check and cancel_check():
-            return {}
+            return PathMap()
         key = path_key(target)
         counts[key] = counts.get(key, 0) + 1
-    result = {}
+    result = PathMap[PlanEntry]()
     for source, target in mapping.items():
         if cancel_check and cancel_check():
             break
@@ -75,10 +81,10 @@ def plan_mapping(
             result[source] = PlanEntry(target, PlanState.INVALID, f"无法读取文件（{error}）")
             continue
         detail = ""
-        if source == target:
+        if path_key(source) == path_key(target):
             state = PlanState.NOOP
         elif (
-            (source.parent != target.parent and source.parent.resolve() != target.parent.resolve())
+            not _same_parent(source, target)
             or not target.name
             or any(c in target.name for c in "\\/:\x00")
             or (os.name == "nt" and os.path.isreserved(target.name))
@@ -134,11 +140,11 @@ def file_id(path: Path, expected: os.stat_result | None = None) -> list[int]:
 
 
 def execute(
-    mapping: dict[Path, Path],
+    mapping: Mapping[Path, Path],
     store: JsonHistoryStore | None,
     cancel_check: Callable[[], bool] | None = None,
     *,
-    preview_stats: dict[Path, os.stat_result] | None = None,
+    preview_stats: Mapping[Path, os.stat_result] | None = None,
 ) -> RenameResult:
     result = RenameResult()
     identities: dict[str, list[int]] = {}
@@ -222,7 +228,7 @@ def undo_record(store: JsonHistoryStore, record_id: int) -> RenameResult:
             if (
                 not Path(old).is_absolute()
                 or not Path(new).is_absolute()
-                or Path(old).parent.resolve() != Path(new).parent.resolve()
+                or not _same_parent(Path(old), Path(new))
                 or path_key(Path(old)) == path_key(Path(new))
                 or not isinstance(identity, list)
                 or len(identity) != 2

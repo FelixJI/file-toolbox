@@ -1,7 +1,7 @@
 """批量文件重命名核心逻辑。支持 7 种操作组合,预览-执行两段式。"""
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from enum import Enum
 from os import stat_result
@@ -12,6 +12,7 @@ from file_toolbox.common.base_operation import BaseOperationService
 from file_toolbox.common.file_utils import get_file_info
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.op_schema import ParamRule, regex_replacement_error, validate_params
+from file_toolbox.common.path_map import PathMap
 from file_toolbox.core.rename_execution import (
     PlanEntry,
     PlanState,
@@ -158,7 +159,7 @@ class FileRenameService(BaseOperationService):
 
     def apply_operations(
         self, files: list[Path], operations: list[dict[str, Any]]
-    ) -> dict[Path, tuple[Path, str]]:
+    ) -> PathMap[tuple[Path, str]]:
         """
         应用重命名操作
 
@@ -167,22 +168,22 @@ class FileRenameService(BaseOperationService):
             operations: 操作列表，格式: [{"type": "add_prefix", "params": {...}}, ...]
 
         Returns:
-            字典: {原路径: (新路径, 状态消息)}
+            路径映射: {原路径: (新路径, 状态消息)}
         """
-        return {
-            old: (entry.target, entry.message)
+        return PathMap(
+            (old, (entry.target, entry.message))
             for old, entry in self.plan_operations(files, operations).items()
-        }
+        )
 
     def plan_operations(
         self,
         files: list[Path],
         operations: list[dict[str, Any]],
         cancel_check: Callable[[], bool] | None = None,
-    ) -> dict[Path, PlanEntry]:
+    ) -> PathMap[PlanEntry]:
         """核心计划状态决定可执行项,中文消息只用于展示。"""
-        mapping: dict[Path, Path] = {}
-        errors: dict[Path, PlanEntry] = {}
+        mapping = PathMap[Path]()
+        errors = PathMap[PlanEntry]()
         for idx, file_path in enumerate(files):
             if cancel_check and cancel_check():
                 break
@@ -199,7 +200,7 @@ class FileRenameService(BaseOperationService):
                 errors[file_path] = PlanEntry(file_path, PlanState.INVALID, str(exc))
         plan = plan_mapping(mapping, cancel_check)
         plan.update(errors)
-        return {path: plan[path] for path in files if path in plan}
+        return PathMap((path, plan[path]) for path in files if path in plan)
 
     def _apply_single_operation(
         self,
@@ -395,15 +396,15 @@ class FileRenameService(BaseOperationService):
 
     def execute_rename_result(
         self,
-        rename_map: dict[Path, Path],
+        rename_map: Mapping[Path, Path],
         cancel_check: Callable[[], bool] | None = None,
         *,
-        preview_stats: dict[Path, stat_result] | None = None,
+        preview_stats: Mapping[Path, stat_result] | None = None,
     ) -> RenameResult:
         """返回实际成功映射、逐项错误和独立的历史保存错误。"""
         return execute(rename_map, self._history_store, cancel_check, preview_stats=preview_stats)
 
-    def execute_rename(self, rename_map: dict[Path, Path]) -> tuple[int, list[str]]:
+    def execute_rename(self, rename_map: Mapping[Path, Path]) -> tuple[int, list[str]]:
         """旧接口薄适配;计数只包含真实成功操作。"""
         result = self.execute_rename_result(rename_map)
         return result.count, result.messages

@@ -1,5 +1,6 @@
 """#140:事件同步扫描/冻结预览/真实写入取消，不依赖吞吐时间猜测。"""
 
+import os
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -979,3 +980,85 @@ def test_rename_workers_report_bad_rule_and_unavailable_target_without_writes(is
         and target.read_text(encoding="utf-8") == "目标"
     )
     parent.close()
+
+
+def _similar_names(tmp_path):
+    parents = ("İ", "i\u0307") if os.name == "nt" else ("甲", "乙")
+    paths = [tmp_path / p / "复函.txt" for p in parents]
+    for p, content in zip(paths, ("alpha", "beta"), strict=True):
+        p.parent.mkdir()
+        p.write_text(content)
+    return paths
+
+
+def _rename_preview(tmp_path, files):
+    page = FileRenamerDialog()
+    page.selected_files = files
+    page.operations = [{"type": "add_prefix", "params": {"text": "done-"}}]
+    page._history = JsonHistoryStore(tmp_path / "history")
+    page._svc = FileRenameService(page._history)
+    page._do_refresh_preview()
+    wait_page(page)
+    return page
+
+
+def test_rename_distinct_folders_keep_both_files_and_retry_undo(isolated, tmp_path, monkeypatch):
+    files = _similar_names(tmp_path)
+    targets = [p.with_name("done-复函.txt") for p in files]
+    page = _rename_preview(tmp_path, files)
+    assert page.ui.table_preview.model().rowCount() == 2
+    assert [p.read_text() for p in files] == ["alpha", "beta"]
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
+    page._execute()
+    wait_page(page)
+    assert list(map(str, page.selected_files)) == list(map(str, targets))
+    assert [p.read_text() for p in targets] == ["alpha", "beta"]
+    assert not any(p.exists() for p in files)
+    (record,) = page._history.get_records("rename")
+    assert record["data"]["rename_map"] == dict(
+        zip(map(str, files), map(str, targets), strict=True)
+    )
+    files[1].write_text("existing")
+    first = page._svc.undo_record(record["id"])
+    assert first.count == 1 and first.errors
+    assert files[0].read_text() == "alpha" and files[1].read_text() == "existing"
+    assert targets[1].read_text() == "beta"
+    files[1].rename(tmp_path / "existing.txt")
+    second = page._svc.undo_record(record["id"])
+    assert second.count == 1 and not second.messages
+    assert [p.read_text() for p in files] == ["alpha", "beta"]
+    assert not any(p.exists() for p in targets)
+
+
+def test_rename_distinct_folders_locate_conflict_and_recheck_first(isolated, tmp_path, monkeypatch):
+    files = _similar_names(tmp_path)
+    targets = [p.with_name("done-复函.txt") for p in files]
+    targets[1].write_text("existing")
+    page = _rename_preview(tmp_path, files)
+    page._next_issue()
+    assert page.ui.list_files.currentIndex().row() == 1
+    files[0].write_text("changed after preview")
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
+    page._execute()
+    wait_page(page)
+    assert not targets[0].exists() and targets[1].read_text() == "existing"
+    assert [p.read_text() for p in files] == ["changed after preview", "beta"]
+    assert not page._history.get_records("rename")
+
+
+def test_rename_distinct_folder_swap_during_confirmation_does_not_write(
+    isolated, tmp_path, monkeypatch
+):
+    files = _similar_names(tmp_path)
+    page = _rename_preview(tmp_path, files[:1])
+
+    def change(*args):
+        page.selected_files = files[1:]
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", change)
+    page._execute()
+    wait_page(page)
+    assert not page._task.busy
+    assert [p.read_text() for p in files] == ["alpha", "beta"]
+    assert not page._history.get_records("rename")

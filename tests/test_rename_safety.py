@@ -1,6 +1,7 @@
 """#78:真实临时文件的计划、结果、无覆盖与持久化撤销契约。"""
 
 import errno
+import os
 from unittest.mock import patch
 
 import pytest
@@ -230,3 +231,56 @@ def test_native_adapter_errors_do_not_fall_back_to_overwriting(tmp_path, monkeyp
             m.setattr(rename_execution.sys, "platform", platform)
             with pytest.raises(FileExistsError):
                 rename_execution.rename_no_replace(tmp_path / "a", tmp_path / "b")
+
+
+def _similar_parents(tmp_path):
+    # Windows 普通卷允许这两种不同的拼写，各自可以独立保存同名材料。
+    left, right = ("İ", "i\u0307") if os.name == "nt" else ("甲", "乙")
+    parents = tmp_path / left, tmp_path / right
+    for folder in parents:
+        folder.mkdir()
+    return parents
+
+
+def test_same_filename_in_distinct_folders_has_two_numbered_targets(tmp_path):
+    folders = _similar_parents(tmp_path)
+    files = [folder / "复函.txt" for folder in folders]
+    for index, path in enumerate(files):
+        path.write_text(f"answer {index}")
+    service = FileRenameService()
+    for group in (files, files[::-1]):
+        result = service.apply_operations(group, [{"type": "add_number", "params": {}}])
+        assert [(str(p), str(t)) for p, (t, _) in result.items()] == [
+            (str(p), str(p.with_name(f"复函[{n:03}].txt"))) for n, p in enumerate(group, 1)
+        ]
+    assert [path.read_text() for path in files] == ["answer 0", "answer 1"]
+
+
+def test_distinct_folder_mapping_cannot_move_a_file_across_parents(tmp_path):
+    a, b = _similar_parents(tmp_path)
+    source = a / "复函.txt"
+    target = b / "已收-复函.txt"
+    source.write_text("alpha")
+    store = JsonHistoryStore(tmp_path / "history")
+    result = FileRenameService(store).execute_rename_result({source: target})
+    assert not result.count and result.errors
+    assert source.read_text() == "alpha" and not target.exists()
+    assert store.get_records("rename") == []
+
+
+def test_distinct_folder_history_rejects_cross_parent_restore(tmp_path):
+    a, b = _similar_parents(tmp_path)
+    old, current = a / "复函.txt", b / "已收-复函.txt"
+    current.write_text("beta")
+    store = JsonHistoryStore(tmp_path / "history")
+    entry = store.add_record(
+        "rename",
+        {
+            "schema_version": 2,
+            "rename_map": {str(old): str(current)},
+            "file_ids": {str(old): rename_execution.file_id(current)},
+        },
+    )
+    result = FileRenameService(store).undo_record(entry)
+    assert not result.count and result.errors
+    assert not old.exists() and current.read_text() == "beta"
