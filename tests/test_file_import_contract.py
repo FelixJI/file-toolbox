@@ -1523,3 +1523,52 @@ def test_rename_preview_rechecks_a_same_name_folder_lost_after_the_first_read(
     assert plan[right].target == second / "复函[002].txt"
     assert (offline / left.name).read_bytes() == b"740" and right.read_bytes() == b"230"
     parent.close()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("follow_links", [False, True])
+def test_scan_repeated_alias_going_offline_keeps_only_genuine_error_rows(
+    isolated, tmp_path, monkeypatch, existing, follow_links
+):
+    parent = QWidget()
+    first, second = tmp_path / "甲.txt", tmp_path / "乙.txt"
+    first.write_bytes(b"740")
+    second.write_bytes(b"230")
+    alias = tmp_path / "入口" / first.name
+    missing = tmp_path / "待收.txt"
+    files = [alias, alias, second, missing]
+    worker = FileScanWorker(
+        1,
+        files if existing else [first, *files],
+        None,
+        False,
+        lambda p: True,
+        [first] if existing else [],
+        True,
+        False,
+        True,
+        parent,
+    )
+    worker.follow_file_links = follow_links
+    original = worker._key
+    seen = False
+
+    def disconnect(path):
+        nonlocal seen
+        if path == alias and not seen:
+            seen = True
+            return original(first)
+        return original(path)
+
+    monkeypatch.setattr(worker, "_key", disconnect)
+    rows = []
+    worker.batch.connect(lambda generation, batch: rows.extend(batch))
+    worker.run()
+    assert [row.path for row in rows] == (
+        [second, missing] if existing else [first, second, missing]
+    )
+    assert [row.path for row in rows if row.error] == [missing]
+    assert [row.path.read_bytes() for row in rows if not row.error] == (
+        [b"230"] if existing else [b"740", b"230"]
+    )
+    parent.close()

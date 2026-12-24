@@ -962,3 +962,78 @@ def test_known_alias_going_offline_still_points_to_the_original_selection(
     ]
     assert list(duplicates) == [(alias, source)] * 2
     assert missing == set(map(str, misses))
+
+
+@pytest.mark.parametrize("feedback", [False, True])
+@pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_feedback_keeps_the_readable_first_amount_when_only_one_spelling_resolves(
+    tmp_path, monkeypatch, feedback, prefix, reverse
+):
+    from file_toolbox.common import file_utils
+
+    monkeypatch.chdir(tmp_path)
+    Path("交接").mkdir()
+    source = Path("甲.xlsx")
+    alias = Path("交接") / ".." / source
+    other = Path("乙.xlsx")
+    source.write_bytes(b"740")
+    other.write_bytes(b"230")
+    resolve = file_utils.resolved_input
+
+    def fail_first_spelling(path):
+        if str(path) == str(alias):
+            raise PermissionError("无法规范化首次选择的拼写")
+        return resolve(path)
+
+    monkeypatch.setattr(file_utils, "resolved_input", fail_first_spelling)
+    missing = [Path("待收.xlsx")] if prefix else []
+    first, second = (source, alias) if reverse else (alias, source)
+    duplicates = file_utils.DuplicateInputs()
+    unresolved = set()
+    paths = expand_files(
+        [*missing, first, second, other],
+        None,
+        False,
+        on_duplicate=duplicates.record if feedback else None,
+        unresolved=unresolved,
+    )
+    assert list(map(str, paths)) == list(map(str, [*missing, first, other]))
+    assert unresolved == set(map(str, missing))
+    assert sum(int(p.read_bytes()) for p in paths if str(p) not in unresolved) == 970
+    assert list(duplicates) == ([(second, first)] if feedback else [])
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 实际目录项拼写")
+@pytest.mark.parametrize("reverse", [False, True])
+def test_invalid_directory_alias_uses_a_single_number(tmp_path, monkeypatch, reverse):
+    from typer.testing import CliRunner
+
+    from file_toolbox.cli.main import app
+    from file_toolbox.common.history import JsonHistoryStore
+    from file_toolbox.common.paths import GuiDataRootPolicy, use_data_root_policy
+
+    monkeypatch.chdir(tmp_path)
+    folder = Path("附件目录.TxT")
+    folder.mkdir()
+    (folder / "记录.txt").write_bytes(b"original")
+    actual = Path("有效件.txt")
+    actual.write_bytes(b"740")
+    aliases = [folder, Path("附件目录.TXT")]
+    if reverse:
+        aliases.reverse()
+    args = ["rename", *map(str, aliases), str(actual), "--op", "add_number:digits=3"]
+    runner = CliRunner()
+    with use_data_root_policy(GuiDataRootPolicy(tmp_path / "history")):
+        preview = runner.invoke(app, args)
+        assert preview.exit_code == 0 and actual.read_bytes() == b"740"
+        assert "就绪 1, 冲突 0, 错误 1" in preview.output
+        assert str(aliases[0]) in preview.output and str(aliases[1]) not in preview.output
+        result = runner.invoke(app, [*args, "--yes"])
+        assert result.exit_code == 1 and "已重命名 1 个文件" in result.output
+        assert Path("有效件[002].txt").read_bytes() == b"740" and not actual.exists()
+        assert (folder / "记录.txt").read_bytes() == b"original"
+        (record,) = JsonHistoryStore().get_records("rename")
+        assert list(record["data"]["rename_map"].values()) == [
+            str(Path("有效件[002].txt").absolute())
+        ]

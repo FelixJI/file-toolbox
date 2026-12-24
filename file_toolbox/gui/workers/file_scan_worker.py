@@ -246,7 +246,7 @@ class FileScanWorker(QThread):
                     ):
                         continue
                     item: ScannedFile | None = ScannedFile(path, error=self.last_error)
-                elif seen.first(key) is not None or self._stopping():
+                elif seen.remember_duplicate(path, key) or self._stopping():
                     continue
                 else:
                     item = self._read_file(path)

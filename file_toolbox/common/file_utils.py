@@ -178,9 +178,27 @@ def resolved_entry(path: Path, cancel_check: Callable[[], bool] | None = None) -
     mode = path.stat(follow_symlinks=False).st_mode
     if cancel_check and cancel_check():
         return None
-    if not stat.S_ISREG(mode):
-        return path_spelling(str(path.parent.resolve(strict=True) / path.name))
-    return resolved_input(path)
+    if stat.S_ISREG(mode) or path.name in {"", ".."}:
+        return resolved_input(path)
+    parent = path.parent.resolve(strict=True)
+    if cancel_check and cancel_check():
+        return None
+    name = _windows_leaf(parent / path.name) if os.name == "nt" else path.name
+    return path_spelling(str(parent / name))
+
+
+def _windows_leaf(path: Path) -> str:
+    """取目录项的长名和磁盘大小写，不把末端联接或符号链接解析为它的目标。"""
+    import pywintypes
+    import win32file
+
+    try:
+        entries = win32file.FindFilesW(str(path))
+    except pywintypes.error as exc:
+        raise OSError(f"无法核对目录项 {path}（{exc}）") from exc
+    if len(entries) != 1:
+        raise OSError(f"无法唯一确认目录项 {path}")
+    return entries[0][8]  # WIN32_FIND_DATA.cFileName
 
 
 class ResolvedSpellings:
@@ -288,6 +306,15 @@ class InputPaths:
 
     def first(self, key: str) -> Path | None:
         return self._resolved.get(self._aliases.key(key, register=False))
+
+    def remember_duplicate(self, path: Path, key: str) -> bool:
+        """扫描器跳过已知文件的元数据前，仍须记住本次可读的别名。"""
+        first = self.first(key)
+        if first is None:
+            return False
+        self._resolved[key] = first
+        self._duplicates[str(path.absolute())] = first
+        return True
 
     def remember(
         self, path: Path, key: str | None, *, prefix: "InputPaths | None" = None
@@ -433,6 +460,7 @@ def unique_inputs(
             if not any(key is None for _, key in pending):
                 break
             provisional = InputPaths(cancel_check)
+            offline: dict[str, int] = {}
             previous = len(reported)
             for index, (path, key) in enumerate(pending):
                 if index in reported:
@@ -441,8 +469,16 @@ def unique_inputs(
                     yield from seen.already_scanned(pending)
                     return
                 first = provisional.remember(path, key, prefix=seen)
-                if key is None or first is None or (direct_only and str(path) != str(first)):
+                if first is None:
+                    if key is None:
+                        offline[str(path)] = index
                     continue
+                if key is None or (direct_only and str(path) != str(first)):
+                    continue
+                # 已证实首件和本次选择是同一目录项。上报后将不再访问本行，
+                # 必须先把解析结果交回首件，避免提示重复反而把可读原件列成缺件。
+                if (slot := offline.pop(str(first), None)) is not None:
+                    pending[slot] = first, key
                 on_duplicate(path, first)
                 reported.add(index)
             if len(reported) != previous and not refresh_missing():
