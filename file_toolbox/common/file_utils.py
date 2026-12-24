@@ -155,8 +155,14 @@ class InputPaths:
         """登记实际接受的路径，返回它之前的首次输入。允许同批中路径重新可读。"""
         spelling = os.path.normcase(_input_spelling(str(path.absolute())))
         if key is None:
-            first = self._spellings.get(spelling)
-            self._offline[spelling] = first or path
+            # 缺件仍可能位于已知的目录联接下。保留能解析的父目录，但不能把
+            # 未核实的尾部拼写登记为已解析路径，否则补件后会再次写入。
+            try:
+                canonical = os.path.normcase(_input_spelling(os.path.realpath(path)))
+            except OSError:
+                canonical = spelling
+            first = self._spellings.get(spelling) or self._spellings.get(canonical)
+            self._offline[spelling] = self._offline[canonical] = first or path
         else:
             canonical = os.path.normcase(key)
             first = (
@@ -165,7 +171,7 @@ class InputPaths:
                 or self._offline.get(canonical)
             )
             self._resolved[key] = first or path
-            self._spellings.setdefault(canonical, first or path)
+        self._spellings.setdefault(canonical, first or path)
         self._spellings.setdefault(spelling, first or path)
         return first
 

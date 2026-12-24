@@ -152,3 +152,32 @@ def test_import_windows_alias_writes_and_backs_up_only_once(tmp_path, monkeypatc
     assert svc.execute_replace(paths, rules, cancel_check=resume) == (1, 1, [])
     assert source.read_text(encoding="utf-8") == "old-new"
     assert [p.read_bytes() for p in svc._backup_dir.iterdir()] == [b"old"]
+
+
+@pytest.mark.parametrize("reversed_order", [True, False])
+def test_import_missing_leaf_under_resolved_parent_recovers_once(
+    tmp_path, monkeypatch, reversed_order
+):
+    monkeypatch.chdir(tmp_path)
+    nested = Path("原件") / "子目录"
+    nested.mkdir(parents=True)
+    alias = nested / ".." / "月报" / "Combo.txt"
+    source = tmp_path / "原件" / "月报" / "Combo.txt"
+    paths = [alias, source]
+    if reversed_order:
+        paths.reverse()
+    calls = 0
+
+    def restore():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            source.parent.mkdir()
+            source.write_text("old", encoding="utf-8")
+        return False
+
+    svc = ContentReplaceService()
+    rules = [{"type": "simple_replace", "params": {"find": "old", "replace": "old-new"}}]
+    assert svc.execute_replace(paths, rules, cancel_check=restore) == (1, 1, [])
+    assert source.read_text(encoding="utf-8") == "old-new"
+    assert [p.read_bytes() for p in svc._backup_dir.iterdir()] == [b"old"]
