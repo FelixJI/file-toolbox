@@ -238,3 +238,77 @@ def test_macos_similar_actual_entries_remain_independent(tmp_path, monkeypatch, 
     assert first.name.casefold() == other.name.casefold()
     monkeypatch.setattr(sys, "platform", "darwin")
     assert list(map(str, unique_paths([first, other]))) == [str(first), str(other)]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_import_restores_macos_alias_before_second_selection(tmp_path, monkeypatch, reverse):
+    import posixpath
+    from types import SimpleNamespace
+
+    from file_toolbox.common import file_utils
+
+    monkeypatch.chdir(tmp_path)
+    source = Path("Docs/a.txt")
+    source.parent.mkdir()
+    alias = Path("docs/A.txt")
+    files = [alias, source] if reverse else [source, alias]
+    original_stat = Path.stat
+    original_resolve = Path.resolve
+
+    def restored_stat(path, *args, **kwargs):
+        if str(path.absolute()) == str(alias.absolute()):
+            path = source
+        return original_stat(path, *args, **kwargs)
+
+    def as_spelt(path, **kwargs):
+        if path.name.casefold() == "a.txt":
+            if not path.exists():
+                raise FileNotFoundError(path)
+            return path.absolute()
+        return original_resolve(path, **kwargs)
+
+    monkeypatch.setattr(file_utils, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(os.path, "normcase", posixpath.normcase)
+    monkeypatch.setattr(os.path, "realpath", lambda path, **kw: str(Path(path).absolute()))
+    monkeypatch.setattr(Path, "resolve", as_spelt)
+    monkeypatch.setattr(Path, "stat", restored_stat)
+
+    def selection():
+        yield files[0]
+        source.write_text("old", encoding="utf-8")
+        yield files[1]
+
+    repeats = []
+    kept = unique_paths(
+        selection(), on_duplicate=lambda path, first: repeats.append((str(path), str(first)))
+    )
+    assert list(map(str, kept)) == [str(files[0])]
+    assert repeats == [(str(files[1]), str(files[0]))]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_unresolved_intermediate_directory_does_not_hide_a_valid_file(
+    tmp_path, monkeypatch, reverse
+):
+    monkeypatch.chdir(tmp_path)
+    valid = Path("原件.txt")
+    valid.write_text("old", encoding="utf-8")
+    missing = Path("缺件/../原件.txt")
+    inputs = [valid, missing] if reverse else [missing, valid]
+    resolve, stat = Path.resolve, Path.stat
+
+    def strict(path, **kwargs):
+        if "缺件" in path.parts:
+            raise FileNotFoundError(path)
+        return resolve(path, **kwargs)
+
+    def as_posix(path, *args, **kwargs):
+        if "缺件" in path.parts:
+            raise FileNotFoundError(path)
+        return stat(path, *args, **kwargs)
+
+    # POSIX 下这个引用无法打开，但非严格 realpath 会消去不存在的中间目录。
+    monkeypatch.setattr(Path, "resolve", strict)
+    monkeypatch.setattr(Path, "stat", as_posix)
+    monkeypatch.setattr(os.path, "realpath", lambda path, **kw: str(valid.absolute()))
+    assert list(map(str, unique_paths(inputs))) == list(map(str, inputs))

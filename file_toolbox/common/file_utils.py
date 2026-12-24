@@ -189,35 +189,51 @@ class InputPaths:
     def __init__(self) -> None:
         self._aliases = ResolvedSpellings()
         self._resolved: dict[str, Path] = {}
-        self._offline: dict[str, Path] = {}
-        self._spellings: dict[str, Path] = {}
+        self._candidates: dict[str, list[tuple[Path, bool]]] = {}
 
     def contains(self, key: str) -> bool:
         return key in self._resolved
 
     def remember(self, path: Path, key: str | None) -> Path | None:
         """登记实际接受的路径，返回它之前的首次输入。允许同批中路径重新可读。"""
-        spelling = os.path.normcase(_input_spelling(str(path.absolute())))
+        absolute = _input_spelling(str(path.absolute()))
         if key is None:
-            # 缺件仍可能位于已知的目录联接下。保留能解析的父目录，但不能把
-            # 未核实的尾部拼写登记为已解析路径，否则补件后会再次写入。
             try:
-                canonical = os.path.normcase(_input_spelling(os.path.realpath(path)))
+                canonical = _input_spelling(os.path.realpath(path))
             except OSError:
-                canonical = spelling
-            first = self._spellings.get(spelling) or self._spellings.get(canonical)
-            self._offline[spelling] = self._offline[canonical] = first or path
+                canonical = absolute
         else:
-            canonical = os.path.normcase(key)
-            first = (
-                self._resolved.get(self._aliases.key(key))
-                or self._offline.get(spelling)
-                or self._offline.get(canonical)
-            )
-            self._resolved[key] = first or path
-        self._spellings.setdefault(canonical, first or path)
-        self._spellings.setdefault(spelling, first or path)
-        return first
+            canonical = self._aliases.key(key)
+            if canonical in self._resolved:
+                first = self._resolved[canonical]
+                self._resolved[key] = first
+                return first
+
+        # 非严格 realpath 只用于找出可能相同的路径。例如 POSIX 下
+        # 缺失/../日报.txt 无法打开，不能因此吞掉有效的 日报.txt。
+        fold = _mac_name if sys.platform == "darwin" else os.path.normcase
+        names = dict.fromkeys((fold(absolute), fold(canonical)))
+        match = self._prior_input(names, path, key is None)
+        if key is not None:
+            self._resolved[key] = match or path
+        if match is None:
+            for name in names:
+                self._candidates.setdefault(name, []).append((path, key is None))
+        return match
+
+    def _prior_input(self, names: Iterable[str], path: Path, offline: bool) -> Path | None:
+        for name in names:
+            for prior, missing in self._candidates.get(name, ()):
+                if not (offline or missing):
+                    continue
+                if str(prior.absolute()) == str(path.absolute()):
+                    return prior
+                try:
+                    if _same_entry(prior, path):
+                        return prior
+                except OSError:
+                    continue  # 仍无法确认的两条路径保留各自的读取结果。
+        return None
 
 
 def unique_paths(
