@@ -166,6 +166,17 @@ def expand_files(
     )
 
 
+def preview_name_key(name: str) -> str:
+    """按当前平台的默认卷预估未创建名称的冲突。实际写入仍由文件系统裁决。"""
+    # WindowsPath 对整个路径做 lower()，词尾的 Σ 会被转成 ς，偏离 Windows 文件名比较。
+    if sys.platform == "win32":
+        return os.path.normcase(name)
+    # macOS 的 Path 按 POSIX 比较，默认卷却可能把大小写和组合字符不同的名称视为相同。
+    if sys.platform == "darwin":
+        return unicodedata.normalize("NFD", name).casefold()
+    return name
+
+
 def resolved_input(path: Path) -> str:
     """只相信文件系统实际返回的拼写。缺件时不能把未解析的尾部当作已确认路径。"""
     return path_spelling(str(path.resolve(strict=True)))

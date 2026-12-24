@@ -190,3 +190,36 @@ def test_pdf_extended_input_keeps_both_pages_and_reports_first_source(
     assert done.exit_code == 0, done.output
     for name in ("原件.pdf", "原件_1.pdf", "原件_2.pdf"):
         assert "retained" in PdfReader(tmp_path / name).pages[0].extract_text()
+
+
+@pytest.mark.parametrize(
+    ("platform", "first", "second", "expected"),
+    [
+        ("darwin", "Report", "report", "report_1.pdf"),
+        ("darwin", "Été", "E\u0301te\u0301", "E\u0301te\u0301_1.pdf"),
+        ("linux", "Report", "report", "report.pdf"),
+    ],
+)
+def test_pdf_preview_reserves_names_on_default_posix_volumes(
+    tmp_path, monkeypatch, platform, first, second, expected
+):
+    import os
+    import posixpath
+
+    from PIL import Image
+    from typer.testing import CliRunner
+
+    from file_toolbox.cli.main import app
+
+    monkeypatch.chdir(tmp_path)
+    photos = [f"{first}.jpg", f"{second}.png"]
+    for name in photos:
+        Image.new("RGB", (10, 10), "red").save(name)
+    # 只模拟平台的路径比较，图片和命令行走实际入口。
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(os.path, "normcase", posixpath.normcase)
+    result = CliRunner().invoke(app, ["pdf", *photos])
+    assert result.exit_code == 0, result.output
+    assert f"{first}.pdf" in result.output
+    assert f"{photos[1]} -> {expected}" in result.output
+    assert not list(tmp_path.glob("*.pdf"))

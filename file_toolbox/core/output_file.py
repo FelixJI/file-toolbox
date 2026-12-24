@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import IO
 
-from file_toolbox.common.file_utils import path_spelling
+from file_toolbox.common.file_utils import path_spelling, preview_name_key
 from file_toolbox.core.rename_execution import rename_no_replace
 
 
@@ -47,7 +47,7 @@ class OutputPreview:
     @staticmethod
     def _key(path: Path) -> tuple[str, str]:
         # 父目录按实际解析的拼写区分。尚未创建的文件名按当前平台预估冲突。
-        return path_spelling(str(path.parent.resolve())), os.path.normcase(path.name)
+        return path_spelling(str(path.parent.resolve())), preview_name_key(path.name)
 
     def reserve(self, output: Path, *, numbered_suffix: str | None = None) -> Path:
         def available(candidate: Path) -> bool:

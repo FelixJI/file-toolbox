@@ -1,14 +1,13 @@
 """批量创建文件夹核心逻辑。解析 Excel 表格数据(Tab 分隔)、构建层级、处理冲突。"""
 
 import os
-import sys
-import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from typing import ClassVar
 
+from file_toolbox.common.file_utils import preview_name_key
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.operation_errors import preserve_history_result
@@ -121,16 +120,6 @@ def _below_root(target: Path, root: Path) -> bool:
     # 两边已按实际目录解析，边界只能按完整路径段逐字核对。
     depth = len(root.parts)
     return len(target.parts) > depth and target.parts[:depth] == root.parts
-
-
-def _prefix_key(path: Path) -> str:
-    # WindowsPath 对整个路径做 lower()，词尾的 Σ 会被转成 ς，偏离 Windows 文件名比较。
-    if sys.platform == "win32":
-        return os.path.normcase(str(path))
-    # macOS 的 Path 按 POSIX 比较，默认卷却可能把大小写和组合字符不同的名称视为相同。
-    if sys.platform == "darwin":
-        return unicodedata.normalize("NFD", str(path)).casefold()
-    return str(path)
 
 
 def _effective_path(path: Path) -> Path:
@@ -317,7 +306,9 @@ class FolderCreatorService(LoggableMixin):
                             planned_parents[resolved.parts] = line
                     target, exists, item.blocked_by = checked[current.parts]
                     source = original[:depth]
-                    owner, previous = prefixes.setdefault(_prefix_key(target), (line, source))
+                    owner, previous = prefixes.setdefault(
+                        preview_name_key(str(target)), (line, source)
+                    )
                     if previous != source:
                         item.issue = (
                             f"名称冲突：「{'/'.join(source)}」与第 {owner} 行的「{'/'.join(previous)}」"
