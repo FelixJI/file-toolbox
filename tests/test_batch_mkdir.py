@@ -43,13 +43,7 @@ def test_parse_inherits_empty_cell_from_prev_row():
 
 
 def test_parse_handles_crlf_line_endings():
-    """Windows 剪贴板常带 \\r\\n;锁定 strip 救场行为,单元格不残留 \\r。
-
-    parse_excel_table_data 用 split("\\n") 切行(行 98):Windows 从 Excel/剪贴板
-    粘贴的文本行尾是 \\r\\n,split 后每行末尾残留 \\r。该 \\r 由 cell.strip()
-    (行 113)去掉,但 \\r 不在 INVALID_CHARS 中(若 strip 被改掉,mkdir 会产出
-    带控制字符的目录名)。锁定此救场行为,防未来 split/strip 改动破。
-    """
+    """Windows 剪贴板的 CRLF 不应残留在文件夹名称中。"""
     text = "部门A\t项目1\r\n部门A\t项目2\r\n"
     r = _svc().parse_excel_table_data(text)
     assert r.valid
@@ -105,32 +99,26 @@ def test_validate_folder_name():
 
 
 # ---------------------------------------------------------------------------
-# validate_folder_name:锁定当前行为(仅拦截 ASCII \/:*?"<>|)
+# 预览与执行使用同一份名称规则，不把点层级或尾点折叠成其他目录。
 # ---------------------------------------------------------------------------
-# 注:当前策略只拦 ASCII 非法字符。下列输入(./../全角／：/尾点尾空格)目前**通过**校验。
-# 锁定该行为:未来若收紧策略(如禁止 .. 路径逃逸、禁止 Windows 尾点撞名),这些测试会
-# 变红,提醒有意更新。改安全策略属单独决策,不在本次范围。
 
 
-def test_validate_folder_name_dot_and_dotdot_currently_pass():
-    """'.' 与 '..' 不含 ASCII 非法字符 → 当前通过(已知:信任 Excel 数据时的弱点)。"""
+def test_validate_folder_name_rejects_current_and_parent_directory():
     svc = _svc()
-    assert svc.validate_folder_name(".") is True
-    assert svc.validate_folder_name("..") is True
+    assert not svc.validate_folder_name(".")
+    assert not svc.validate_folder_name("..")
 
 
-def test_validate_folder_name_fullwidth_chars_currently_pass():
-    """全角 ／(U+FF0F)与 ：(U+FF1C)非 ASCII 非法字符 → 当前通过。CJK 用户常从 Excel 粘贴。"""
+def test_validate_folder_name_rejects_trailing_dot_and_space():
     svc = _svc()
-    assert svc.validate_folder_name("a／b") is True
-    assert svc.validate_folder_name("a：b") is True
+    assert not svc.validate_folder_name("folder.")
+    assert not svc.validate_folder_name("folder ")
 
 
-def test_validate_folder_name_trailing_dot_space_currently_pass():
-    """尾随点/空格:Windows 会去尾点导致 'folder.' 与 'folder' 撞名,但校验当前通过。"""
+def test_validate_folder_name_allows_fullwidth_punctuation():
     svc = _svc()
-    assert svc.validate_folder_name("folder.") is True
-    assert svc.validate_folder_name("folder ") is True
+    assert svc.validate_folder_name("a／b")
+    assert svc.validate_folder_name("a：b")
 
 
 # ---------------------------------------------------------------------------
@@ -149,43 +137,27 @@ def test_parse_skips_blank_lines():
 
 
 # ---------------------------------------------------------------------------
-# parse_excel_table_data:空单元格且无上一行值 → break(行 118)
+# parse_excel_table_data:空单元格继承与缺口定位
 # ---------------------------------------------------------------------------
 
 
-def test_parse_empty_cell_no_prev_row_breaks():
-    """首行首列为空 → 无上一行可继承 → break,该行无结构。"""
-    text = "\t项目1\n部门A\t项目2"
-    r = _svc().parse_excel_table_data(text)
-    # 第一行无法构成结构(首列空,无 prev_row)→ 只有第二行
+def test_parse_preserves_missing_first_parent_for_validation():
+    r = _svc().parse_excel_table_data("\t项目1\n部门A\t项目2")
     assert r.valid
-    assert ("部门A", "项目2") in r.folder_structure
+    assert r.folder_structure == [("", "项目1"), ("部门A", "项目2")]
+    assert r.line_numbers == [1, 2]
 
 
-def test_parse_inherit_stops_when_prev_row_shorter():
-    """空单元格超出上一行长度 → break(行 118)。
-
-    上一行只有 1 列,当前行第 2 列空 → i=1 >= len(prev_row)=1 → break。
-    """
-    text = "部门A\n\t项目2"
-    r = _svc().parse_excel_table_data(text)
-    # 第二行首列空 → 继承 "部门A";第二列空但 prev_row 只 1 项 → break
-    assert ("部门A",) in r.folder_structure
+def test_parse_inherits_parent_from_shorter_row():
+    r = _svc().parse_excel_table_data("部门A\n\t项目2")
+    assert r.folder_structure == [("部门A",), ("部门A", "项目2")]
 
 
-# ---------------------------------------------------------------------------
-# parse_excel_table_data:无有效结构(行 127)
-# ---------------------------------------------------------------------------
-
-
-def test_parse_only_blank_lines_no_structure():
-    """行 127 为防御性兜底(text.strip() 非空保证至少一条结构),已标注 pragma: no cover。
-
-    此测试验证首行总会产生结构(text.strip 后首字符非空),确保该分支确实不可达。
-    """
-    text = "a\tb"
-    r = _svc().parse_excel_table_data(text)
-    assert r.valid  # 首行总产生结构,行 127 不可达
+def test_parse_keeps_original_line_number_after_blank_lines():
+    r = _svc().parse_excel_table_data("\n\na\tb\n")
+    assert r.valid
+    assert r.folder_structure == [("a", "b")]
+    assert r.line_numbers == [3]
 
 
 def test_parse_break_when_empty_cell_beyond_prev_row():
