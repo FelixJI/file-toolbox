@@ -966,3 +966,47 @@ def test_range_with_a_function_at_either_end_keeps_both_references(
             f"=SUM({ref}!B2: {ref}!B3)",
             f"=SUM(INDEX({ref}!B:B,2):INDEX({ref}!B:B,3))",
         ]
+
+
+def test_implicit_intersection_is_distinct_from_literal_at_in_sheet_name(tmp_path, make_xlsx):
+    expressions = [
+        "=@明细!B2:B10+'@明细'!B2",
+        "=@'明细 数据'!B2:B10",
+        "=+@'O''Brien!'!$B$2:$B$10",
+        "=@'@明细'!B2:B10",
+        "=_xlfn.SINGLE(明细!B2:B10)",
+        '=IF(1, @明细!B2:B10, "@明细!B2")',
+        "='@明细'!B2",
+    ]
+    source = make_xlsx(
+        "月报.xlsx",
+        {
+            "汇总": [[None], expressions],
+            "明细": _detail(120),
+            "@明细": _detail(980),
+            "明细 数据": _detail(248),
+            "O'Brien!": _detail(631),
+        },
+    )
+    service = ExcelMergeService()
+    plans, failed = service.plan_sheets([source], FORMULAS)
+    assert not failed and len(plans) == 5
+    result = service.merge([source], tmp_path / "合并.xlsx", FORMULAS)
+    assert result.success
+    with closing(load_workbook(result.output)) as merged:
+        assert [cell.value for cell in merged.worksheets[0][2]] == [
+            "=@'月报-明细'!B2:B10+'月报-@明细'!B2",
+            "=@'月报-明细 数据'!B2:B10",
+            "=+@'月报-O''Brien!'!$B$2:$B$10",
+            "=@'月报-@明细'!B2:B10",
+            "=_xlfn.SINGLE('月报-明细'!B2:B10)",
+            "=IF(1, @'月报-明细'!B2:B10, \"@明细!B2\")",
+            "='月报-@明细'!B2",
+        ]
+        assert merged["月报-明细"]["B2"].value + merged["月报-@明细"]["B2"].value == 1100
+
+
+def test_implicit_intersection_does_not_fall_back_to_the_at_named_sheet(tmp_path, make_xlsx):
+    source = make_xlsx("西区.xlsx", {"汇总": [["=@明细!B2:B10"]], "@明细": _detail(980)})
+    result = ExcelMergeService().merge([source], tmp_path / "归档.xlsx", FORMULAS)
+    assert not result.output and "明细" in result.failed[0].error
