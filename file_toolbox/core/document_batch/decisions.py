@@ -84,14 +84,27 @@ def validate_decisions(
         if doc.scan.sha256 is not None
         and not {"input_changed", "read_failed"}.intersection(doc.extraction.issues)
     }
+    _validate_partition(decisions.groups, decisions.manual_reviews, set(docs), verifiable)
+    check_accepted(report, decisions.ai_fields, roots=roots)
+    from .relations_decisions import check_pair_relations  # 延迟导入避免循环
+
+    check_pair_relations(decisions)
+
+
+def _validate_partition(
+    groups: tuple[DecisionGroup, ...],
+    reviews: tuple[ManualReview, ...],
+    sources: set[SourceRef],
+    verifiable: set[SourceRef],
+) -> None:
     covered: set[SourceRef] = set()
-    for group in decisions.groups:
+    for group in groups:
         if not group.members or group.state not in {"pending", "reviewed", "supplement"}:
             raise ValueError("人工分组须非空且状态有效")
         if group.state == "supplement" and len(group.members) != 1:
             raise ValueError("补充协议须为独立的单成员组")
         for source in group.members:
-            if source not in docs or source in covered:
+            if source not in sources or source in covered:
                 raise ValueError("人工分组引用未知来源或重复来源")
             covered.add(source)
         if group.state != "pending" and any(source not in verifiable for source in group.members):
@@ -102,10 +115,10 @@ def validate_decisions(
             or group.representative not in verifiable
         ):
             raise ValueError("检索代表须属于非待定组且有可核验的扫描指纹")
-    if covered != docs.keys():
+    if covered != sources:
         raise ValueError("人工分组须覆盖所有材料（包括未解析材料）")
     manually_reviewed: set[SourceRef] = set()
-    for review in decisions.manual_reviews:
+    for review in reviews:
         if review.source not in verifiable or review.source in manually_reviewed:
             raise ValueError("人工确认须引用不同且可核验的来源")
         if (
@@ -115,18 +128,13 @@ def validate_decisions(
         ):
             raise ValueError("签章、审批或有效性的人工值无效")
         manually_reviewed.add(review.source)
-    check_accepted(report, decisions.ai_fields, roots=roots)
-    from .relations_decisions import check_pair_relations  # 延迟导入避免循环
-
-    check_pair_relations(decisions)
 
 
 def _canonical(value: object) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
 
 
-def load_decisions(path: Path, report: ReviewReport) -> ReviewDecisions:
-    """Load only for a fresh, explicitly scanned report. Ignore no keys or stale entries."""
+def _read_decision_config(path: Path) -> dict[str, object]:
     with path.open("rb") as stream:
         data = stream.read(_MAX_DECISION_BYTES + 1)
     if len(data) > _MAX_DECISION_BYTES:
@@ -147,25 +155,17 @@ def load_decisions(path: Path, report: ReviewReport) -> ReviewDecisions:
         or config.get("type") != "document_review_decisions"
     ):
         raise ValueError("人工决定类型或版本不受支持")
-    # Compare value *and* JSON type (e.g. false is not 0), including field candidates.
-    try:
-        matches = _canonical(config.get("binding")) == _canonical(asdict(report.binding))
-    except RecursionError as error:
-        raise ValueError("人工决定绑定结构无效") from error
-    if not matches:
-        raise ValueError("人工决定与当前输入、命名规则或审阅规则版本不符；请重新审阅")
-    sources = {
-        (doc.scan.source.root_id, doc.scan.source.relative_path): doc.scan.source
-        for doc in report.documents
-    }
+    return config
 
-    def source(value: object) -> SourceRef:
-        item = _object(value, {"root_id", "relative_path"}, "来源")
-        key = (_string(item, "root_id"), _string(item, "relative_path"))
-        if key not in sources:
-            raise ValueError("人工决定含当前扫描中不存在的来源")
-        return sources[key]
 
+def _source_key(value: object) -> tuple[str, str]:
+    item = _object(value, {"root_id", "relative_path"}, "来源")
+    return _string(item, "root_id"), _string(item, "relative_path")
+
+
+def _parse_choices(
+    config: dict[str, object], source: Callable[[object], SourceRef]
+) -> tuple[tuple[DecisionGroup, ...], tuple[ManualReview, ...]]:
     groups = []
     for entry in _array(config.get("groups"), "groups"):
         item = _object(entry, {"members", "state", "representative"}, "人工分组")
@@ -200,6 +200,31 @@ def load_decisions(path: Path, report: ReviewReport) -> ReviewDecisions:
                 cast(Validity, validity),
             )
         )
+    return tuple(groups), tuple(reviews)
+
+
+def load_decisions(path: Path, report: ReviewReport) -> ReviewDecisions:
+    """Load only for a fresh, explicitly scanned report. Ignore no keys or stale entries."""
+    config = _read_decision_config(path)
+    # Compare value *and* JSON type (e.g. false is not 0), including field candidates.
+    try:
+        matches = _canonical(config.get("binding")) == _canonical(asdict(report.binding))
+    except RecursionError as error:
+        raise ValueError("人工决定绑定结构无效") from error
+    if not matches:
+        raise ValueError("人工决定与当前输入、命名规则或审阅规则版本不符；请重新审阅")
+    sources = {
+        (doc.scan.source.root_id, doc.scan.source.relative_path): doc.scan.source
+        for doc in report.documents
+    }
+
+    def source(value: object) -> SourceRef:
+        key = _source_key(value)
+        if key not in sources:
+            raise ValueError("人工决定含当前扫描中不存在的来源")
+        return sources[key]
+
+    groups, reviews = _parse_choices(config, source)
     accepted = []
     for entry in _array(config.get("ai_fields", []), "ai_fields"):
         item = _object(
@@ -244,9 +269,7 @@ def load_decisions(path: Path, report: ReviewReport) -> ReviewDecisions:
         except KeyError as error:
             raise ValueError("关系决定含当前扫描中不存在的来源") from error
         relations.append(replace(parsed, before=before, after=after))
-    decisions = ReviewDecisions(
-        report.binding, tuple(groups), tuple(reviews), tuple(accepted), tuple(relations)
-    )
+    decisions = ReviewDecisions(report.binding, groups, reviews, tuple(accepted), tuple(relations))
     validate_decisions(report, decisions)
     return decisions
 

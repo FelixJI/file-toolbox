@@ -271,6 +271,9 @@ def document_batch(
     decisions: Path | None = typer.Option(
         None, "--decisions", help="在审阅中加载并校验已有人工决定 JSON"
     ),
+    resume_decisions: Path | None = typer.Option(
+        None, "--resume-decisions", help="按新扫描预览续审；仅用 --decision-output 另存待复核草稿"
+    ),
     decision_output: Path | None = typer.Option(
         None, "--decision-output", help="人工决定草稿的新 .json 路径"
     ),
@@ -351,6 +354,19 @@ def document_batch(
 ) -> None:
     """按来源扫描文档、捕获命名字段并按字节归组；默认仅预览。"""
     try:
+        if resume_decisions is not None and (
+            not review
+            or decisions
+            or output
+            or compare
+            or export_dir
+            or export_report
+            or export_config
+            or ai_mode != "selected"
+        ):
+            raise ValueError(
+                "--resume-decisions 须指定 --review，仅可用 --decision-output 另存草稿"
+            )
         root_map = _roots(roots or []) if roots or not ai_cache_clear else None
         ai_inputs = [
             *(
@@ -390,7 +406,13 @@ def document_batch(
                 ai_output=ai_output,
                 yes=yes,
                 others=bool(
-                    output or decision_output or decisions or compare or export_dir or export_report
+                    output
+                    or decision_output
+                    or decisions
+                    or resume_decisions
+                    or compare
+                    or export_dir
+                    or export_report
                 ),
                 ai_batch_preview=ai_batch_preview,
                 ai_batch_send=ai_batch_send,
@@ -437,7 +459,11 @@ def document_batch(
         rules = load_rules(rules_path) if rules_path is not None else None
         excluded = [
             *(exclude or []),
-            *(p for p in (rules_path, output, decisions, decision_output) if p is not None),
+            *(
+                p
+                for p in (rules_path, output, decisions, resume_decisions, decision_output)
+                if p is not None
+            ),
         ]
         if review:
             run_review(
@@ -447,6 +473,7 @@ def document_batch(
                 output=output,
                 decision_output=decision_output,
                 decision_input=decisions,
+                resume_input=resume_decisions,
                 requested=compare or [],
                 yes=yes,
             )

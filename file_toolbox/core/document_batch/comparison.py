@@ -165,6 +165,12 @@ class Candidates:
     pair_limit_reached: bool
 
 
+def number_and_title(record: ScanRecord) -> tuple[str, str]:
+    """候选检索和续审共用的编号、标题；无标题时沿用文件干名。"""
+    title = _field(record, "title") or PurePosixPath(record.source.relative_path).stem.casefold()
+    return _field(record, "number"), title
+
+
 def block_candidates(
     records: Mapping[SourceRef, ScanRecord],
     texts: Mapping[SourceRef, PreparedText],
@@ -182,8 +188,7 @@ def block_candidates(
             bytes_by[record.sha256].append(ref)
         name = PurePosixPath(ref.relative_path)
         projects[ref] = project = _field(record, "project")
-        title = _field(record, "title") or name.stem.casefold()
-        number = _field(record, "number")
+        number, title = number_and_title(record)
         names_by[name.name.casefold()].append(ref)
         text = texts[ref]
         if not text.keys:

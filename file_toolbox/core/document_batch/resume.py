@@ -1,0 +1,195 @@
+"""在新扫描上生成续审草稿。旧来源只参与比对，不用于访问文件。"""
+
+import re
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path, PurePosixPath
+
+from .comparison import number_and_title
+from .decisions import (
+    DecisionGroup,
+    ReviewDecisions,
+    _canonical,
+    _parse_choices,
+    _read_decision_config,
+    _source_key,
+    _validate_partition,
+    validate_decisions,
+)
+from .models import SourceRef, validate_native_parts
+from .review import ReviewReport
+from .rules import _array, _object, _string
+from .scanner import DOCUMENT_SUFFIXES, check_cancel
+
+
+@dataclass(frozen=True)
+class ResumeChange:
+    source: SourceRef
+    reason: str
+
+
+@dataclass(frozen=True)
+class ResumePlan:
+    decisions: ReviewDecisions
+    retained_groups: int
+    cleared_reviews: int
+    changes: tuple[ResumeChange, ...]
+    weak_matches: tuple[tuple[SourceRef, SourceRef], ...]
+
+    @property
+    def pending_groups(self) -> int:
+        return sum(group.state == "pending" for group in self.decisions.groups)
+
+
+def _source_ref(value: object) -> SourceRef:
+    return SourceRef(*_source_key(value))
+
+
+def _previous_inputs(
+    config: dict[str, object],
+    report: ReviewReport,
+    cancel: Callable[[], bool] | None,
+) -> dict[SourceRef, dict[str, object]]:
+    binding = report.binding
+    expected = asdict(replace(binding, documents=()))
+    old = _object(config.get("binding"), set(expected), "原决定绑定").copy()
+    versions = _array(old.pop("documents", None), "原材料")
+    del expected["documents"]
+    if _canonical(old) != _canonical(expected):
+        raise ValueError("根 ID、命名设置、审阅规则或扫描覆盖不一致，不能续审")
+    previous: dict[SourceRef, dict[str, object]] = {}
+    for version in versions:
+        check_cancel(cancel)
+        row = _object(version, {"source", "sha256", "format", "status", "fields"}, "原材料")
+        source = _source_ref(row.get("source"))
+        if source.relative_path != ".":
+            validate_native_parts(source.relative_path.split("/"))
+        suffix = "." + _string(row, "format")
+        if (
+            source.root_id not in binding.root_ids
+            or source in previous
+            or row.get("status") != "ok"
+            or not re.fullmatch("[0-9a-f]{64}", _string(row, "sha256"))
+            or suffix not in DOCUMENT_SUFFIXES
+            or (
+                source.relative_path != "."
+                and PurePosixPath(source.relative_path).suffix.lower() != suffix
+            )
+            or not isinstance(row.get("fields"), dict)
+        ):
+            raise ValueError("原决定有重复、未知或无法核验的材料，不能续审")
+        previous[source] = row
+    return previous
+
+
+def _check_scan(report: ReviewReport) -> None:
+    if (
+        report.scan_summary.failed
+        or report.binding.scan_coverage_issues
+        or any(
+            doc.scan.status != "ok"
+            or doc.scan.sha256 is None
+            or {"input_changed", "read_failed", "scan_not_verified"}.intersection(
+                doc.extraction.issues
+            )
+            for doc in report.documents
+        )
+    ):
+        raise ValueError("当前扫描不完整或材料读取异常，请处理后重新扫描再续审")
+
+
+def _affected_sources(
+    report: ReviewReport,
+    previous: dict[SourceRef, dict[str, object]],
+    cancel: Callable[[], bool] | None,
+) -> tuple[dict[SourceRef, str], list[tuple[SourceRef, SourceRef]]]:
+    current = {doc.source for doc in report.binding.documents}
+    reasons = {ref: "本次未扫描到，已从草稿移除" for ref in previous if ref not in current}
+    for doc in report.binding.documents:
+        check_cancel(cancel)
+        old = previous.get(doc.source)
+        if old is None:
+            reasons[doc.source] = "新增材料"
+        elif _canonical(old) != _canonical(asdict(doc)):
+            reasons[doc.source] = "内容或输入信息变化"
+    # 只从新增和改件出发。两个旧组曾被建议合并，不足以推翻人工拆分。
+    changed = current.intersection(reasons)
+    for evidence in report.groups:
+        if not changed.isdisjoint(evidence.members):
+            for ref in evidence.members:
+                reasons.setdefault(ref, "与新增或改动材料同名或同内容")
+    # 编号和标题可直接从扫描取得，即使因高频、比较上限或缺少正文没有生成比较对。
+    keys = {doc.scan.source: number_and_title(doc.scan) for doc in report.documents}
+    numbers = {keys[ref][0] for ref in changed}
+    titles = {keys[ref][1] for ref in changed}
+    for ref, (number, title) in keys.items():
+        if number and number in numbers:
+            reasons.setdefault(ref, "与新增或改动材料编号相同")
+        elif title and title in titles:
+            reasons.setdefault(ref, "与新增或改动材料标题或文件干名相同")
+    weak = []
+    for pair in report.comparisons:
+        check_cancel(cancel)
+        if (pair.before in changed) == (pair.after in changed):
+            continue
+        old_ref, new_ref = (
+            (pair.after, pair.before) if pair.before in changed else (pair.before, pair.after)
+        )
+        # 短文中仅一个共用汉字也会触发检索。比较完整却没有关联证据时，只提示。
+        if pair.kind == "candidate_only" and not pair.issues:
+            weak.append((old_ref, new_ref))
+        else:
+            reasons.setdefault(old_ref, "与新增或改动材料近似，或候选比较不完整")
+    for members in report.suggested_groups:
+        if not changed.isdisjoint(members):
+            for ref in members:
+                reasons.setdefault(ref, "与新增或改动材料同属建议组")
+    return reasons, weak
+
+
+def resume_decisions(
+    path: Path, report: ReviewReport, *, cancel_check: Callable[[], bool] | None = None
+) -> ResumePlan:
+    """保留未受影响的原分组。任何新增、受影响组均无代表，须重新核对。"""
+    check_cancel(cancel_check)
+    _check_scan(report)
+    config = _read_decision_config(path)
+    if _array(config.get("ai_fields", []), "ai_fields") or _array(
+        config.get("relations", []), "relations"
+    ):
+        raise ValueError("原决定含已采纳的 AI 字段或材料关系，暂不能续审，请使用原批次精确加载")
+    try:
+        previous = _previous_inputs(config, report, cancel_check)
+        reasons, weak = _affected_sources(report, previous, cancel_check)
+    except RecursionError as error:
+        raise ValueError("人工决定绑定结构无效") from error
+    groups, reviews = _parse_choices(config, _source_ref)
+    sources = set(previous)
+    _validate_partition(groups, reviews, sources, sources)
+
+    current = {doc.source for doc in report.binding.documents}
+    result: list[DecisionGroup] = []
+    retained = 0
+    for group in groups:
+        check_cancel(cancel_check)
+        if not any(member in reasons for member in group.members):
+            result.append(group)
+            retained += 1
+            continue
+        remaining = tuple(member for member in group.members if member in current)
+        if remaining:
+            result.append(DecisionGroup(remaining))
+            for member in remaining:
+                reasons.setdefault(member, "原组有变化，整组重新核对")
+    result.extend(DecisionGroup((ref,)) for ref in sorted(current - sources))
+    retained_reviews = tuple(review for review in reviews if review.source not in reasons)
+    decisions = ReviewDecisions(report.binding, tuple(result), retained_reviews)
+    validate_decisions(report, decisions)
+    check_cancel(cancel_check)
+    return ResumePlan(
+        decisions,
+        retained,
+        len(reviews) - len(retained_reviews),
+        tuple(ResumeChange(ref, reason) for ref, reason in sorted(reasons.items())),
+        tuple((old, new) for old, new in weak if old not in reasons),
+    )
