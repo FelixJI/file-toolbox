@@ -181,3 +181,60 @@ def test_import_missing_leaf_under_resolved_parent_recovers_once(
     assert svc.execute_replace(paths, rules, cancel_check=restore) == (1, 1, [])
     assert source.read_text(encoding="utf-8") == "old-new"
     assert [p.read_bytes() for p in svc._backup_dir.iterdir()] == [b"old"]
+
+
+@pytest.mark.parametrize("alias", ["docs/a.txt", "Docs/A.txt", "docs/A.txt"])
+def test_macos_aliases_point_to_first_file_without_changing_content_twice(
+    tmp_path, monkeypatch, alias
+):
+    from types import SimpleNamespace
+
+    from file_toolbox.common import file_utils
+
+    monkeypatch.chdir(tmp_path)
+    first = Path("Docs/a.txt")
+    first.parent.mkdir()
+    first.write_text("old", encoding="utf-8")
+    second = Path(alias)
+    # POSIX realpath 会保留用户的拼写。将两种拼写的查询指向同一真实文件。
+    paths = {
+        str(second.absolute()): first.absolute(),
+        str(second.absolute().parent): first.absolute().parent,
+    }
+    stat = Path.stat
+
+    def mapped_stat(path, *args, **kwargs):
+        return stat(paths.get(str(path.absolute()), path), *args, **kwargs)
+
+    # 仅模拟来源判定平台，实际写回和备份仍使用测试机的排他提交。
+    monkeypatch.setattr(file_utils, "sys", SimpleNamespace(platform="darwin"), raising=False)
+    monkeypatch.setattr(Path, "resolve", lambda path, **kw: path.absolute())
+    monkeypatch.setattr(Path, "stat", mapped_stat)
+    duplicates = []
+    kept = unique_paths(
+        [first, second, second.absolute()],
+        on_duplicate=lambda path, original: duplicates.append(str(original)),
+    )
+    assert list(map(str, kept)) == [str(first)]
+    assert duplicates == [str(first), str(first)]
+    svc = ContentReplaceService()
+    rules = [{"type": "simple_replace", "params": {"find": "old", "replace": "old-new"}}]
+    assert svc.execute_replace([first, second], rules) == (1, 1, [])
+    assert first.read_text(encoding="utf-8") == "old-new"
+    assert [p.read_bytes() for p in svc._backup_dir.iterdir()] == [b"old"]
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_macos_similar_actual_entries_remain_independent(tmp_path, monkeypatch, linked):
+    import sys
+
+    first = tmp_path / "Straße.txt"
+    other = tmp_path / "Strasse.txt"
+    first.write_text("old", encoding="utf-8")
+    if linked:
+        other.hardlink_to(first)
+    else:
+        other.write_text("old", encoding="utf-8")
+    assert first.name.casefold() == other.name.casefold()
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert list(map(str, unique_paths([first, other]))) == [str(first), str(other)]

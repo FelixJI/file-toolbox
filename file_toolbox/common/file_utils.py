@@ -1,6 +1,8 @@
 """文件工具函数(不依赖 Qt)。"""
 
 import os
+import sys
+import unicodedata
 from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime
 from pathlib import Path
@@ -140,10 +142,52 @@ def resolved_input(path: Path) -> str:
     return _input_spelling(str(path.resolve(strict=True)))
 
 
+class ResolvedSpellings:
+    """为同批已解析路径保留第一次拼写。macOS 的 realpath 可能原样返回大小写别名。"""
+
+    def __init__(self) -> None:
+        self._groups: dict[str, list[str]] = {}
+
+    def key(self, resolved: str) -> str:
+        if sys.platform != "darwin":
+            return resolved
+        group = self._groups.setdefault(_mac_name(resolved), [])
+        for known in group:
+            if known == resolved:
+                return known
+            try:
+                if _same_entry(Path(known), Path(resolved)):
+                    return known
+            except OSError:
+                continue  # 已下线或无法核实的文件保持各自的路径，留给逐项检查。
+        group.append(resolved)
+        return resolved
+
+
+def _mac_name(name: str) -> str:
+    return unicodedata.normalize("NFD", name).casefold()
+
+
+def _same_entry(first: Path, other: Path) -> bool:
+    """近似拼写只缩小查找范围，区分大小写的卷仍可包含两个不同条目。"""
+    if not first.samefile(other):
+        return False
+    if first.is_dir() or first.stat().st_nlink <= 1:
+        return True
+    # 同一文件可以有多个硬链接。不同目录或同目录内的不同条目不能被当作一次选择。
+    if not first.parent.samefile(other.parent):
+        return False
+    if first.name == other.name:
+        return True
+    name = _mac_name(first.name)
+    return sum(_mac_name(p.name) == name for p in first.parent.iterdir()) == 1
+
+
 class InputPaths:
     """把输入关联到首次选择。仅在解析失败时才按原路径拼写匹配已知别名。"""
 
     def __init__(self) -> None:
+        self._aliases = ResolvedSpellings()
         self._resolved: dict[str, Path] = {}
         self._offline: dict[str, Path] = {}
         self._spellings: dict[str, Path] = {}
@@ -166,7 +210,7 @@ class InputPaths:
         else:
             canonical = os.path.normcase(key)
             first = (
-                self._resolved.get(key)
+                self._resolved.get(self._aliases.key(key))
                 or self._offline.get(spelling)
                 or self._offline.get(canonical)
             )
