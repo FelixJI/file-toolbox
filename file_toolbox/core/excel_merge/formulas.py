@@ -139,8 +139,15 @@ class FormulaRedirector:
     targets 不含、但属于 hidden 的标题是未进入输出的隐藏表,报错时提示包含隐藏表。
     """
 
-    def __init__(self, targets: Mapping[str, str], hidden: Collection[str] = ()) -> None:
+    def __init__(
+        self,
+        targets: Mapping[str, str],
+        hidden: Collection[str] = (),
+        *,
+        tables: Collection[str] = (),
+    ) -> None:
         self._index = _SheetIndex(targets, hidden)
+        self._tables = {name.casefold() for name in tables}
 
     def redirect_value(
         self, value: object, cell: str, defined_names: frozenset[str] = frozenset()
@@ -170,6 +177,8 @@ class FormulaRedirector:
             return formula
         if (
             not defined_names
+            and not self._tables
+            and "[" not in formula
             and "!" not in formula
             and (
                 "indirect" not in formula.lower()
@@ -184,7 +193,7 @@ class FormulaRedirector:
             expression = _LITERALS.sub("", formula)
             if _INDIRECT_CALL.search(expression):
                 raise _fail(cell, formula, self._indirect("无法解析")) from None
-            if "!" in expression or defined_names:
+            if "!" in expression or "[" in expression or defined_names or self._tables:
                 raise _fail(cell, formula, _UNPARSABLE) from None
             return formula
         pieces: list[str] = []
@@ -201,17 +210,7 @@ class FormulaRedirector:
                     end += 1
                 pieces.append(formula[cursor:end])
             else:
-                if defined_names and (
-                    token.subtype == Token.RANGE
-                    or (token.type == Token.FUNC and token.subtype == Token.OPEN)
-                ):
-                    for part in token.value.removesuffix("(").split(":"):
-                        if part.lstrip("@").casefold() in defined_names:
-                            raise _fail(
-                                cell,
-                                formula,
-                                f"公式引用了不会复制的定义名称「{part}」，请改为直接引用{_VALUES}",
-                            )
+                self._check_name(token, defined_names, cell, formula)
                 new_text = self._token_text(token, index, tokens, functions, cell, formula)
                 if token.type == Token.FUNC:
                     if token.subtype == Token.OPEN and functions[-1] == "indirect":
@@ -224,6 +223,40 @@ class FormulaRedirector:
         if cursor != len(formula) or indirect_start is not None:
             raise _fail(cell, formula, _UNPARSABLE)
         return "=" + "".join(pieces)
+
+    def _check_name(
+        self, token: Token, defined_names: frozenset[str], cell: str, formula: str
+    ) -> None:
+        """检查合并时不会带入的表格和定义名称，保留文本和整列区间。"""
+        if not (
+            (token.type == Token.OPERAND and token.subtype != Token.TEXT)
+            or (token.type == Token.FUNC and token.subtype == Token.OPEN)
+        ):
+            return
+        ref = token.value.removesuffix("(")
+        if "!" in ref:
+            return  # 带工作表名的引用交由 _redirect_reference 校验。
+        if "[" in ref or "]" in ref:
+            raise _fail(
+                cell,
+                formula,
+                f"合并不保留表格结构或外部工作簿引用「{ref}」，请改为直接引用{_VALUES}",
+            )
+        if not (defined_names or self._tables):
+            return
+        # B:B 是整列引用。INF、NaN 等定义名称可能被 Tokenizer 识别为数字。
+        if _DIRECT_REF.fullmatch(ref) and ":" in ref:
+            self._require_direct(ref, ref, cell, formula)
+            return
+        for part in ref.split(":"):
+            key = part.lstrip("@").casefold()
+            if key in self._tables or key in defined_names:
+                kind = "表格" if key in self._tables else "定义名称"
+                raise _fail(
+                    cell,
+                    formula,
+                    f"公式引用了不会复制的{kind}「{part}」，请改为直接引用{_VALUES}",
+                )
 
     def _token_text(
         self,

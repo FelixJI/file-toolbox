@@ -287,6 +287,7 @@ class ExcelMergeService(LoggableMixin):
         redirector = FormulaRedirector(
             {entry.title: entry.target for entry in entries if entry.ws is not None},
             [entry.title for entry in entries if entry.ws is None],
+            tables=[name for ws in src.worksheets for name in ws.tables],
         )
         rewrites: dict[str, dict[tuple[int, int], object]] = {}
         workbook_names = frozenset(name.casefold() for name in src.defined_names)

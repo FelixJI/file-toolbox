@@ -11,6 +11,7 @@ import pytest
 from openpyxl import Workbook, load_workbook
 from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.worksheet.formula import ArrayFormula
+from openpyxl.worksheet.table import Table
 
 from file_toolbox.core.excel_merge import (
     MODE_FORMULAS,
@@ -768,3 +769,55 @@ def test_unused_defined_name_does_not_block_unrelated_formulas(tmp_path):
     with closing(load_workbook(result.output)) as merged:
         assert merged.active["B1"].value == '=IF("Amount"="Amount",INDIRECT("A"&ROW()),0)'
         assert merged.active["C1"].value == "=SUM(A1:B1)"
+
+
+@pytest.mark.parametrize(
+    "reference, hidden", [("Sales[Amount]", True), ("Sales[Amount]", False), ("sALes", False)]
+)
+def test_summary_cannot_lose_its_excel_table(tmp_path, reference, hidden):
+    path = tmp_path / "营业部.xlsx"
+    with closing(Workbook()) as source:
+        ws = source.active
+        ws.title = "汇总"
+        ws["A1"] = f"=IFERROR(SUM({reference}),0)"
+        data = source.create_sheet("明细")
+        data.append(["Area", "Amount"])
+        data.append(["East", 120])
+        data.add_table(Table(displayName="Sales", ref="A1:B2"))
+        if hidden:
+            data.sheet_state = "hidden"
+        source.save(path)
+    service = ExcelMergeService()
+    plans, failures = service.plan_sheets([path], FORMULAS)
+    result = service.merge([path], tmp_path / "月报.xlsx", FORMULAS)
+    assert not plans and not result.output and not (tmp_path / "月报.xlsx").exists()
+    assert len(failures) == 1 and failures == result.failed
+    assert "汇总!A1" in failures[0].error and "表格" in failures[0].error
+
+
+@pytest.mark.parametrize("name", ["INF", "NaN"])
+def test_defined_name_looking_like_a_number_is_still_a_reference(tmp_path, name):
+    path = tmp_path / "数据.xlsx"
+    with closing(Workbook()) as source:
+        source.active["A1"] = f"=IFERROR({name},0)"
+        source.create_sheet("明细")["B2"] = 120
+        source.defined_names.add(DefinedName(name, attr_text="'明细'!$B$2"))
+        source.save(path)
+    plans, failed = ExcelMergeService().plan_sheets([path], FORMULAS)
+    assert not plans and len(failed) == 1 and "定义名称" in failed[0].error
+
+
+def test_column_range_and_text_are_not_defined_names_or_structured_references(tmp_path):
+    path = tmp_path / "数据.xlsx"
+    with closing(Workbook()) as source:
+        ws = source.active
+        ws["A1"] = "=SUM(明细!B:B)+SUM(B:B)"
+        ws["A2"] = '="Sales[Amount]"'
+        source.create_sheet("明细")["B2"] = 120
+        source.defined_names.add(DefinedName("B", attr_text="'明细'!$B$2"))
+        source.save(path)
+    result = ExcelMergeService().merge([path], tmp_path / "汇总.xlsx", FORMULAS)
+    assert result.success and not result.failed
+    with closing(load_workbook(result.output)) as merged:
+        assert merged.active["A1"].value == "=SUM('数据-明细'!B:B)+SUM(B:B)"
+        assert merged.active["A2"].value == '="Sales[Amount]"'
