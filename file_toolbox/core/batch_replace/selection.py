@@ -23,9 +23,39 @@ class _Source:
     selected: stat_result | None
     bound_at: int = 0
     directory: stat_result | None = None
+    origin: str | None = None
     key: str | None = None
     changed: bool = False
     error: str = ""
+
+    def same_origin(self, other: "_Source", cancelled: Callable[[], bool]) -> bool:
+        """仅在当前目标相同的行之间核对原目录项，末端的两个独立链接不能混淆。"""
+        if self.origin and other.origin:
+            if self.origin != other.origin:
+                return False
+        elif self.bound_at == other.bound_at == 1:
+            # 父目录暂时不能解析不代表有两个来源。用解析文件前登记的目录复核。
+            if str(self.path.parent) != str(other.path.parent):
+                if self.directory is None or other.directory is None:
+                    raise OSError("无法核对原目录")
+                if not samestat(self.directory, other.directory):
+                    return False
+        else:
+            return False
+        if self.path.name == other.path.name:
+            return True
+        # 同目录内的大小写别名和短文件名也可通向同一条目。不要跟随末端链接。
+        if cancelled():
+            raise InterruptedError("已取消核对入口")
+        first = (Path(self.origin) / self.path.name if self.origin else self.path).stat(
+            follow_symlinks=False
+        )
+        if cancelled():
+            raise InterruptedError("已取消核对入口")
+        second = (Path(other.origin) / other.path.name if other.origin else other.path).stat(
+            follow_symlinks=False
+        )
+        return first.st_nlink == 1 and samestat(first, second)
 
     def separately_selected(self, other: "_Source") -> bool:
         # 确认过的不同原件，或改指前已分属两个目录的独立选择，不能因末段联接重合而消失。
@@ -110,8 +140,10 @@ def _originals(sources: list[_Source], cancelled: Callable[[], bool]) -> dict[_S
         try:
             via = _nearest_link(row.path, cancelled)
             for link, prior in redirected[row.key]:
-                if link is not None and (
-                    via is None or not samestat(link, via) or row.separately_selected(prior)
+                if (
+                    link is not None
+                    and not row.same_origin(prior, cancelled)
+                    and (via is None or not samestat(link, via) or row.separately_selected(prior))
                 ):
                     continue
                 owners[row] = owners[prior]
@@ -141,6 +173,8 @@ class SourceSelection:
 
     def _capture(self, files: list[Path]) -> list[_Source]:
         # 先按接收顺序登记，不能因为更早的缺件待复核就推迟本件的版本确认。
+        across = len({str(path.parent.absolute()) for path in files}) > 1
+        parents = PathMap[str | None]()
         for path in files:
             if path in self._rows:
                 continue
@@ -149,11 +183,22 @@ class SourceSelection:
                 continue
             if self._cancelled():
                 return []
+            # 跨目录提交时先记下实际父目录，从第一次选定的位置取得原件版本。
+            # 两个入口先后看到不同文件，不能在换件后才推断它们是否本就通往同一目录。
+            if across and path.parent not in parents:
+                try:
+                    parents[path.parent] = path_spelling(str(path.parent.resolve(strict=True)))
+                except OSError:
+                    parents[path.parent] = None
+                if self._cancelled():
+                    return []
+            origin = parents.get(path.parent)
+            source = Path(origin) / path.name if origin else path
             try:
-                info = path.stat()
+                info = source.stat()
             except OSError:
                 info = None
-            self._rows[path] = _Source(path, info, bound_at=1)
+            self._rows[path] = _Source(path, info, bound_at=1, origin=origin)
         sources = list(self._rows.values())
         # 直接执行没有预览记录。解析可能跨越目录切换，先按每个实际输入目录保留一次观察。
         folders = PathMap[list[_Source]]()
@@ -186,7 +231,8 @@ class SourceSelection:
         if key is None or self._cancelled():
             return
         try:
-            current = Path(key).stat()
+            # 必须通过实际输入再次读取，联接可能在取得初始目录或完成解析后切换。
+            current = row.path.stat()
             row.key = key
             row.error = ""
             if row.selected is None:

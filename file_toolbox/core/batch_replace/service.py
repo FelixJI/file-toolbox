@@ -126,6 +126,8 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
                 for path, issue in observed.select(files):
                     if cancel_check and cancel_check():
                         break
+                    if issue and not error and observed.selected(path) is None:
+                        issue = self._source_error(path) or issue
                     result[path] = self._preview_file(path, operations, error or issue, observed)
                     office |= result[path]["estimated"]
             finally:

@@ -307,3 +307,65 @@ def test_independent_archives_keep_their_selection_after_outer_directory_changes
     assert left.read_bytes() == b"old A"
     assert right.read_bytes() == b"old-new B old-new"
     assert [p.read_bytes() for p in service._backup_dir.iterdir()] == [b"old B old"]
+
+
+@pytest.mark.parametrize(
+    "alternate",
+    [
+        False,
+        pytest.param(True, marks=pytest.mark.skipif(os.name != "nt", reason="Windows 大小写别名")),
+    ],
+)
+@pytest.mark.parametrize("other_alias", [True, False])
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("parent_offline", [False, True])
+def test_two_fixed_entries_never_accept_replacement_between_selections(
+    tmp_path, monkeypatch, other_alias, reverse, alternate, parent_offline
+):
+    monkeypatch.chdir(tmp_path)
+    source = Path("月报/日报.txt")
+    source.parent.mkdir()
+    source.write_bytes(b"old A")
+    first = Path("入口") / source.name
+    second = Path("复件") / source.name if other_alias else source
+    _directory_link(first.parent, source.parent.absolute())
+    if other_alias:
+        _directory_link(second.parent, source.parent.absolute())
+    files = [second, first] if reverse else [first, second]
+    if alternate:
+        files[1] = files[1].with_suffix(".TXT")
+    stat = Path.stat
+    moved = False
+
+    def arrive(path, *args, **kwargs):
+        nonlocal moved
+        info = stat(path, *args, **kwargs)
+        if path.name == source.name and not moved:
+            moved = True
+            source.rename("原件.txt")
+            source.write_bytes(b"old C")
+        return info
+
+    history = Mock()
+    service = ContentReplaceService(history)
+    steps = []
+    resolve = Path.resolve
+
+    def offline(path, *args, **kwargs):
+        if path == first.parent and not moved:
+            raise OSError("入口暂时无法解析")
+        return resolve(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        if parent_offline:
+            patch.setattr(Path, "resolve", offline)
+        patch.setattr(Path, "stat", arrive)
+        result = service.execute_replace(
+            files, _RULES, progress_callback=lambda *n: steps.append(n)
+        )
+    assert moved
+    assert source.read_bytes() == b"old C" and Path("原件.txt").read_bytes() == b"old A"
+    assert result[:2] == (0, 0)
+    assert len(result[2]) == 1 and str(files[0]) in result[2][0] and "变化" in result[2][0]
+    assert history.add_record.call_args.args[1]["files"] == [str(files[0])]
+    assert steps == [(1, 1)] and not list(service._backup_dir.iterdir())
