@@ -2460,7 +2460,12 @@ class DocumentBatchTab(QWidget):
         if self._pending is None or not self._task.accepts(sender):
             return
         kind, revision, _ = self._pending
-        if result is None:
+        # 续审仍未提交，接受取消后不能消费排队的预览或替换人工决定。
+        if result is None or (
+            kind in ("resume", "resume_apply")
+            and isinstance(sender, DocumentBatchWorker)
+            and sender.cancel_requested
+        ):
             self._on_cancelled(kind)
         elif kind == "review" and isinstance(result, ReviewOutcome):
             self._on_reviewed(result, revision)

@@ -23,8 +23,11 @@ from file_toolbox.cli.main import app as cli_app
 from file_toolbox.core.document_batch import (
     DecisionGroup,
     ReviewDecisions,
+    ReviewSession,
+    RootMap,
     ScanCancelled,
     draft_decisions,
+    write_decisions,
 )
 from file_toolbox.core.document_batch.models import SourceRef
 from file_toolbox.core.document_batch.resume import ResumeChange, ResumePlan, resume_decisions
@@ -37,6 +40,11 @@ from file_toolbox.gui.dialogs.document_batch_resume import (
     visible_text,
 )
 from file_toolbox.gui.task_lifecycle import TaskOutcome
+from file_toolbox.gui.workers.document_batch_worker import (
+    ResumeConflict,
+    confirm_resume_job,
+    resume_job,
+)
 
 ORDER = "Delivery to the warehouse must take place within seven days after payment."
 WARRANTY = "Warranty covers defects reported within 90 days; repairs are free of charge."
@@ -659,3 +667,82 @@ def test_cancel_during_confirmation_preserves_manual_work_and_preview(
     assert tab._decisions is decisions and tab._plan is preview
     assert any("人工修改" in note and "另存" in note for note in resume_dialog.shown[0].notes)
     assert snapshots[-1].finished and snapshots[-1].outcome is TaskOutcome.CANCELLED
+
+
+@pytest.mark.parametrize("stage", ["resume", "resume_apply"])
+def test_cancelling_queued_result_keeps_manual_work(
+    app, tmp_path, monkeypatch, resume_dialog, stage
+):
+    tab = make_tab(monkeypatch, tmp_path)
+    install_fake_preview(monkeypatch)
+    quiet_boxes(monkeypatch)
+    snapshots = []
+    tab._task.observe_session("document_batch", snapshots.append)
+    _twelve_groups(app, tab)
+    old = tmp_path / "旧决定.json"
+    _save_as(monkeypatch, tab, old)
+    _rescan_discarding(app, tab, monkeypatch)
+    tab.btn_preview.click()
+    settle(app, tab)
+    decisions, preview = tab._decisions, tab._plan
+    assert preview and tab.btn_export.isEnabled()
+    start = tab._start
+    accepted = []
+
+    def finish_before_consumption(kind, *args, **kwargs):
+        start(kind, *args, **kwargs)
+        if kind != stage:
+            return
+        # 主线程尚未处理排队信号，此时任务中心和页面都仍允许取消。
+        assert tab._worker.wait(20_000) and tab._task.busy
+        if stage == "resume":
+            tab._task.cancel_from_session(snapshots[-1].sequence)
+        else:
+            tab.btn_cancel.click()
+        accepted.append(snapshots[-1].cancelling)
+
+    monkeypatch.setattr(tab, "_start", finish_before_consumption)
+    resume_dialog.answer = QDialog.DialogCode.Accepted
+    _resume(app, tab, monkeypatch, old)
+    assert accepted == [True]
+    assert tab._decisions is decisions and tab._plan is preview and tab.btn_export.isEnabled()
+    assert snapshots[-1].finished and snapshots[-1].outcome is TaskOutcome.CANCELLED
+    assert len(resume_dialog.shown) == (0 if stage == "resume" else 1)
+
+
+@pytest.mark.parametrize("change", ["added", "removed", "edited", "ignored"])
+def test_confirmation_notices_changes_in_an_already_scanned_directory(tmp_path, change):
+    root = tmp_path / "收件"
+    root.mkdir()
+    for i in range(33):
+        (root / f"{i:02d}.txt").write_text(f"设备清单第 {i} 项", encoding="utf-8")
+    roots = RootMap({"r": root})
+    report = ReviewSession().build(roots)
+    old = tmp_path / "选定.json"
+    write_decisions(old, report, draft_decisions(report))
+    preview = resume_job(roots, report, old)(lambda: False, lambda *_: None)
+    source = root / "00.txt"
+    copy = root / "新转发.txt"
+    changed = []
+
+    def tick(count, total, message):
+        if count != 32 or changed:
+            return
+        changed.append(count)
+        if change == "added":
+            copy.write_bytes(source.read_bytes())
+        elif change == "removed":
+            source.rename(tmp_path / source.name)
+        elif change == "edited":
+            source.write_text("复核过后再次修改", encoding="utf-8")
+        else:
+            (root / "~$临时.docx").write_bytes(b"temp")
+            (root / "校验.log").write_bytes(b"log")
+
+    result = confirm_resume_job(roots, None, None, preview)(lambda: False, tick)
+    assert changed == [32]
+    if change == "ignored":
+        assert result is preview
+    else:
+        assert isinstance(result, ResumeConflict)
+        assert result.source == SourceRef("r", copy.name if change == "added" else source.name)

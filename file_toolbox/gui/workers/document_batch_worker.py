@@ -42,7 +42,7 @@ from file_toolbox.core.document_batch import (
     request_checked,
 )
 from file_toolbox.core.document_batch.resume import ResumePlan, resume_decisions
-from file_toolbox.core.document_batch.scanner import check_cancel
+from file_toolbox.core.document_batch.scanner import ScanInventory, check_cancel
 from file_toolbox.core.document_batch.suggestions import (
     PreparedScope,
     SuggestionSet,
@@ -183,11 +183,14 @@ def confirm_resume_job(
         total = len(expected)
         progress(0, total, "正在核对续审材料")
         completed = 0
+        exclude = (rules_path,) if rules_path else ()
+        inventory = ScanInventory()
         for record in iter_scan(
             roots,
             rules=rules,
-            exclude=[rules_path] if rules_path else [],
+            exclude=exclude,
             cancel_check=cancel_check,
+            inventory=inventory,
         ):
             if record.status == "skipped":
                 continue
@@ -212,6 +215,8 @@ def confirm_resume_job(
             != preview.plan
         ):
             raise ValueError("旧决定在预览后已改变，请重新选择并核对。")
+        if changed := inventory.first_change(roots, exclude=exclude, cancel_check=cancel_check):
+            return ResumeConflict(changed, "在确认期间发生了变化")
         check_cancel(cancel_check)
         return preview
 
@@ -261,6 +266,10 @@ class DocumentBatchWorker(QThread, LoggableMixin):
     def cancel(self) -> None:
         """请求取消（下一个核心检查点生效）。"""
         self._cancel = True
+
+    @property
+    def cancel_requested(self) -> bool:
+        return self._cancel
 
     def _cancel_check(self) -> bool:
         # 只有核心真正到达检查点才算观察到取消；单纯调用 cancel() 不算。
