@@ -94,12 +94,13 @@ def _token_source(formula: str) -> str:
     return _LITERAL_OR_BREAK.sub(lambda m: " " if len(m[0]) == 1 else m[0], formula)
 
 
-def _next_operand(tokens: Sequence[Token], index: int) -> Token | None:
-    """紧跟在 tokens[index] 之后(允许空白)的操作数 token;没有则 None。"""
-    for token in tokens[index + 1 :]:
-        if token.type == Token.WSPACE:
-            continue
-        return token if token.type == Token.OPERAND else None
+def _neighbor(tokens: Sequence[Token], index: int, step: int = 1) -> Token | None:
+    """取得前一个或后一个非空白标记，输出时保留原空白。"""
+    index += step
+    while 0 <= index < len(tokens):
+        if tokens[index].type != Token.WSPACE:
+            return tokens[index]
+        index += step
     return None
 
 
@@ -294,14 +295,16 @@ class FormulaRedirector:
         """返回 token 的新文本(无需改写时 None);不安全时抛 FormulaRedirectError。"""
         if token.type == Token.FUNC:
             if token.subtype == Token.OPEN:
-                if "!" in token.value:
+                # 明细!B2:INDEX( 的起点与函数在同一标记中，分别处理。
+                start, _, head = token.value[:-1].rpartition(":")
+                if "!" in head:
                     raise _fail(cell, formula, _UNPARSABLE)
-                # Tokenizer 会把 A1:INDIRECT( 的区间起点也合在函数名里。
-                head = token.value[:-1].rsplit(":", 1)[-1]
                 name = head.lstrip("@").casefold().removeprefix("_xlfn.")
                 if "indirect" in functions and name not in _NUMERIC_FUNCTIONS:
                     raise _fail(cell, formula, self._indirect(f"由函数 {name.upper()} 动态生成"))
                 functions.append(name)
+                if "!" in start:
+                    return f"{self._redirect_reference(start, cell, formula)}:{head}("
             elif functions:
                 functions.pop()
             return None
@@ -310,13 +313,27 @@ class FormulaRedirector:
                 if "indirect" in functions and "!" in token.value:
                     raise _fail(cell, formula, self._indirect(f"文字 {token.value} 含跨表引用"))
             elif token.subtype == Token.ERROR and token.value.startswith("#REF!"):
-                following = _next_operand(tokens, index)
-                ref = token.value + (following.value if following is not None else "")
+                following = _neighbor(tokens, index)
+                ref = token.value
+                if following is not None and following.type == Token.OPERAND:
+                    ref += following.value
                 raise _fail(cell, formula, _BROKEN.format(ref=ref))
             elif token.subtype == Token.RANGE:
                 if "indirect" in functions:
                     raise _fail(cell, formula, self._indirect(f"引用了单元格 {token.value}"))
                 if "!" in token.value:
+                    # INDEX(...):明细!B3 中的冒号与终点合并。冒号两侧的空白可能
+                    # 也会把区间拆开，仅在另一侧确有参数时拆出端点。
+                    if token.value.startswith(":"):
+                        before = _neighbor(tokens, index, -1)
+                        if before is not None and (
+                            before.subtype == Token.CLOSE or "!" in before.value
+                        ):
+                            return ":" + self._redirect_reference(token.value[1:], cell, formula)
+                    if token.value.endswith(":"):
+                        after = _neighbor(tokens, index)
+                        if after is not None and after.subtype in (Token.OPEN, Token.RANGE):
+                            return self._redirect_reference(token.value[:-1], cell, formula) + ":"
                     return self._redirect_reference(token.value, cell, formula)
         return None
 

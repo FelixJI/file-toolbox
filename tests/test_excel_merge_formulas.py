@@ -741,6 +741,7 @@ def test_quoted_prefix_boundaries_are_legal_and_formulas_follow_assigned_titles(
         ("aMOUNT", False),
         ("Amount", True),
         ("SUM(Amount:INDEX(明细!B:B,3))", False),
+        ("SUM(INDEX(明细!B:B,2):Amount)", False),
     ],
 )
 def test_references_to_definitions_are_not_silently_changed_to_zero(tmp_path, expression, local):
@@ -931,3 +932,37 @@ def test_missing_or_ambiguous_function_target_is_located_before_writing(make_xls
     plans, failed = ExcelMergeService().plan_sheets([src], FORMULAS)
     assert not plans and len(failed) == 1
     assert "汇总!A1" in failed[0].error and "values" in failed[0].error
+
+
+@pytest.mark.parametrize(
+    "sheet, address",
+    [
+        ("明细", "明细"),
+        ("明!'细", "'明!''细'"),
+    ],
+)
+def test_range_with_a_function_at_either_end_keeps_both_references(
+    make_xlsx, tmp_path, sheet, address
+):
+    formulas = [
+        f"=SUM({address}!$B$2:INDEX({address}!B:B,3))",
+        f"=SUM(INDEX({address}!B:B,2):{address}!$B$3)",
+        f"=SUM(INDEX({address}!B:B,2) :{address}!$B$3)",
+        f"=SUM({address}!B2: {address}!B3)",
+        f"=SUM(INDEX({address}!B:B,2):INDEX({address}!B:B,3))",
+    ]
+    src = make_xlsx("财务.xlsx", {"汇总": [formulas], sheet: _detail(120)})
+    service = ExcelMergeService()
+    plans, failed = service.plan_sheets([src], FORMULAS)
+    assert not failed and len(plans) == 2
+    result = service.merge([src], tmp_path / "总表.xlsx", FORMULAS)
+    assert result.success
+    with closing(load_workbook(result.output)) as merged:
+        ref = "'" + merged.worksheets[1].title.replace("'", "''") + "'"
+        assert [cell.value for cell in merged.worksheets[0][1]] == [
+            f"=SUM({ref}!$B$2:INDEX({ref}!B:B,3))",
+            f"=SUM(INDEX({ref}!B:B,2):{ref}!$B$3)",
+            f"=SUM(INDEX({ref}!B:B,2) :{ref}!$B$3)",
+            f"=SUM({ref}!B2: {ref}!B3)",
+            f"=SUM(INDEX({ref}!B:B,2):INDEX({ref}!B:B,3))",
+        ]
