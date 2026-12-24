@@ -7,7 +7,7 @@ import stat
 import sys
 from collections.abc import Callable, Iterable, Mapping, MutableMapping
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 
@@ -110,26 +110,36 @@ def conflicting_paths(
 def plan_mapping(
     mapping: Mapping[Path, Path],
     cancel_check: Callable[[], bool] | None = None,
-    *,
-    disk_sources: Mapping[Path, Path] | None = None,
 ) -> PathMap[PlanEntry]:
-    """只允许原目录内普通文件改名;批内重复目标全部拒绝。"""
-    conflicts = conflicting_paths(mapping.values(), cancel_check)
-    if conflicts is None:
-        return PathMap()
+    """对直接提交的映射重新核对来源和目标。"""
+    return plan_sources(mapping, lambda _, path: (mapping[path], None), cancel_check)
+
+
+def plan_sources(
+    sources: Iterable[Path],
+    destination: Callable[[int, Path], tuple[Path, Path | None]],
+    cancel_check: Callable[[], bool] | None = None,
+) -> PathMap[PlanEntry]:
+    """先确认普通文件，再计算目标和实际可改名行之间的冲突。"""
     result = PathMap[PlanEntry]()
-    for source, target in mapping.items():
+    for index, source in enumerate(sources):
         if cancel_check and cancel_check():
-            break
-        original = disk_sources.get(source) if disk_sources else None
-        # 一次读取同时供普通文件检查、预览信息展示和执行前复核。
+            return PathMap()
+        # 预览信息、普通文件检查和执行前版本复核共用此读数。不借用链接所指文件名。
         try:
             info = source.stat(follow_symlinks=False)
-        except (OSError, ValueError) as error:
-            result[source] = PlanEntry(
-                target, PlanState.INVALID, f"无法读取文件（{error}）", disk_source=original
-            )
+        except (OSError, ValueError) as exc:
+            result[source] = PlanEntry(source, PlanState.INVALID, f"无法读取文件（{exc}）")
             continue
+        if not stat.S_ISREG(info.st_mode):
+            result[source] = PlanEntry(source, PlanState.INVALID, "仅支持普通文件", info)
+            continue
+        try:
+            target, original = destination(index, source)
+        except Exception as exc:
+            result[source] = PlanEntry(source, PlanState.INVALID, str(exc), info)
+            continue
+
         detail = ""
         if not _same_parent(source, target):
             state, detail = PlanState.INVALID, "仅支持同目录内的重命名"
@@ -139,25 +149,35 @@ def plan_mapping(
             not target.name
             or any(c in target.name for c in "\\/:\x00")
             or (os.name == "nt" and os.path.isreserved(target.name))
-            or not stat.S_ISREG(info.st_mode)
         ):
             state, detail = PlanState.INVALID, "仅支持同目录内普通文件的有效文件名"
-        elif (collision := conflicts.get(str(target))) or os.path.lexists(target):
-            # 直接执行只有映射。出现冲突时也要先确认是否仍为原名，包括 8.3 短名。
-            if disk_sources is None:
+        elif os.path.lexists(target):
+            # 直接执行没有预览中的原名。遇到已有目标时核实是否是原件的长名。
+            if original is None:
                 try:
-                    actual = source_spelling(source)
-                    if actual.name != source.name:
-                        original = actual
+                    original = source_spelling(source)
                 except (OSError, ValueError):
-                    original = None  # 无法确认时仍按冲突处理。
+                    original = None  # 未确认时仍拒绝已有目标。
             if original is not None and path_key(original) == path_key(target):
                 state = PlanState.NOOP
             else:
-                state, detail = PlanState.CONFLICT, collision or "目标已存在"
+                state, detail = PlanState.CONFLICT, "目标已存在"
         else:
             state = PlanState.READY
-        result[source] = PlanEntry(target, state, detail, info, disk_source=original)
+        alias = original if original is not None and original.name != source.name else None
+        result[source] = PlanEntry(target, state, detail, info, disk_source=alias)
+
+    conflicts = conflicting_paths(
+        (row.target for row in result.values() if row.state == PlanState.READY), cancel_check
+    )
+    if conflicts is None:
+        return PathMap()
+    if conflicts:
+        for source, row in result.items():
+            if cancel_check and cancel_check():
+                return PathMap()
+            if row.state == PlanState.READY and (reason := conflicts.get(str(row.target))):
+                result[source] = replace(row, state=PlanState.CONFLICT, detail=reason)
     return result
 
 

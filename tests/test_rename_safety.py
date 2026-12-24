@@ -564,3 +564,55 @@ def test_undo_distinguishes_same_folder_unicode_names_after_numbering(tmp_path):
     undone = service.undo_record(record["id"])
     assert undone.count == 2 and not undone.messages
     assert {p.name: p.read_bytes() for p in tmp_path.glob("*.txt")} == originals
+
+
+def test_non_regular_source_does_not_borrow_another_name_or_block_it(tmp_path, monkeypatch):
+    from file_toolbox.core import batch_rename
+
+    # 文件链接是否可创建取决于宿主权限。目录也应当在解析名称之前被拒绝。
+    invalid = tmp_path / "Link.txt"
+    invalid.mkdir()
+    other = tmp_path / "其它"
+    other.mkdir()
+    foreign = other / "Actual.txt"
+    foreign.write_bytes(b"foreign")
+    source = tmp_path / "Actual.txt"
+    source.write_bytes(b"original")
+    target = tmp_path / "P_Actual.txt"
+    store = JsonHistoryStore(tmp_path / "history")
+    service = FileRenameService(store)
+    operations = [{"type": "add_prefix", "params": {"text": "P_"}}]
+    lookups = []
+    reads = []
+    stat = type(source).stat
+
+    def read(path, *args, **kwargs):
+        if path in (invalid, source):
+            reads.append((path, kwargs.get("follow_symlinks", True)))
+        return stat(path, *args, **kwargs)
+
+    def disk_name(path):
+        lookups.append(path)
+        return path.with_name(foreign.name) if path == invalid else path
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(type(source), "stat", read)
+        scoped.setattr(batch_rename, "_confirmed_spellings", lambda *_: set())
+        scoped.setattr(batch_rename, "source_spelling", disk_name)
+        for paths in ([source, invalid], [invalid, source]):
+            reads.clear()
+            plan = service.plan_operations(paths, operations)
+            assert list(plan) == paths
+            assert plan[invalid].state == PlanState.INVALID
+            assert plan[invalid].disk_source is None and plan[invalid].target == invalid
+            assert plan[source].state == PlanState.READY and plan[source].target == target
+            assert reads == [(p, False) for p in paths]
+        assert lookups == [source, source]
+    assert source.read_bytes() == b"original" and not target.exists()
+    result = service.execute_rename_result({invalid: target, source: target})
+    assert result.count == 1 and len(result.errors) == 1 and invalid.name in result.errors[0]
+    assert invalid.is_dir() and target.read_bytes() == b"original"
+    (record,) = store.get_records("rename")
+    assert record["data"]["rename_map"] == {str(source): str(target)}
+    assert service.undo_record(record["id"]).count == 1
+    assert source.read_bytes() == b"original" and foreign.read_bytes() == b"foreign"

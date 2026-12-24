@@ -17,10 +17,9 @@ from file_toolbox.common.op_schema import ParamRule, regex_replacement_error, va
 from file_toolbox.common.path_map import PathMap
 from file_toolbox.core.rename_execution import (
     PlanEntry,
-    PlanState,
     RenameResult,
     execute,
-    plan_mapping,
+    plan_sources,
     source_spelling,
     undo_record,
 )
@@ -215,29 +214,19 @@ class FileRenameService(BaseOperationService):
     ) -> PathMap[PlanEntry]:
         """核心计划状态决定可执行项,中文消息只用于展示。"""
         confirmed = _confirmed_spellings(files, cancel_check)
-        aliases = PathMap[Path]()
-        mapping = PathMap[Path]()
-        errors = PathMap[PlanEntry]()
-        for idx, file_path in enumerate(files):
-            if cancel_check and cancel_check():
-                break
-            try:
-                original = file_path if str(file_path) in confirmed else source_spelling(file_path)
-                if original.name != file_path.name:
-                    aliases[file_path] = original
-                name = original.stem
-                for operation in operations:
-                    name = self._apply_single_operation(
-                        name, original.suffix, operation, idx, len(files), file_path
-                    )
-                if not name or any(c in name for c in "\\/\x00"):
-                    raise ValueError("输出必须是非空文件名,不能包含路径")
-                mapping[file_path] = file_path.parent / (name + original.suffix)
-            except Exception as exc:
-                errors[file_path] = PlanEntry(file_path, PlanState.INVALID, str(exc))
-        plan = plan_mapping(mapping, cancel_check, disk_sources=aliases)
-        plan.update(errors)
-        return PathMap((path, plan[path]) for path in files if path in plan)
+
+        def destination(idx: int, file_path: Path) -> tuple[Path, Path]:
+            original = file_path if str(file_path) in confirmed else source_spelling(file_path)
+            name = original.stem
+            for operation in operations:
+                name = self._apply_single_operation(
+                    name, original.suffix, operation, idx, len(files), file_path
+                )
+            if not name or any(c in name for c in "\\/\x00"):
+                raise ValueError("输出必须是非空文件名,不能包含路径")
+            return file_path.parent / (name + original.suffix), original
+
+        return plan_sources(files, destination, cancel_check)
 
     def _apply_single_operation(
         self,
