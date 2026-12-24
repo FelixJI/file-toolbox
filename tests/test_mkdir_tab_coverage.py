@@ -426,3 +426,19 @@ def test_trimmed_parent_collision_requires_explicit_correction(dlg, tmp_path):
     assert dlg.ui.btn_create_folders.isEnabled()
     assert dlg.ui.tree_preview.topLevelItemCount() == 1
     assert not (tmp_path / "本月").exists()
+
+
+def test_root_picker_keeps_final_ideographic_space(dlg, tmp_path, monkeypatch):
+    chosen = tmp_path / "十二月\u3000"
+    other = tmp_path / "十二月"
+    chosen.mkdir()
+    other.mkdir()
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *a: str(chosen))
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
+    monkeypatch.setattr(QMessageBox, "information", lambda *a: None)
+    dlg.ui.btn_browse_root.click()
+    _fill_row(dlg, 0, "财务")
+    target = chosen / "财务"
+    assert Path(dlg.ui.tree_preview.topLevelItem(0).toolTip(0)) == target
+    dlg.ui.btn_create_folders.click()
+    assert target.is_dir() and not (other / "财务").exists()

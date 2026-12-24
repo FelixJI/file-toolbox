@@ -185,7 +185,8 @@ class BatchFolderCreatorDialog(QDialog):
             self.ui.line_edit_root_path.setText(d)
 
     def _root_path(self) -> Path:
-        return Path(self.ui.line_edit_root_path.text().strip() or ".")
+        # 选择器返回的前后空白可能是合法目录名的一部分。
+        return Path(self.ui.line_edit_root_path.text() or ".")
 
     def _clear(self) -> None:
         self._paste_table().clearContents()
