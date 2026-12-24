@@ -330,6 +330,44 @@ def test_export_success(tab, monkeypatch, tmp_path):
     assert info_calls
 
 
+@pytest.mark.parametrize("failure", ["json", "history", "settings"])
+def test_export_warning_keeps_real_paths(tab, tmp_path, monkeypatch, failure):
+    """第二种格式或收尾失败时仍能找到已提交的文件。"""
+    from file_toolbox.common import settings
+
+    monkeypatch.chdir(tmp_path)
+    source = _xml(tmp_path / "1.xml", "001")
+    tab._file_model.replace_paths([source])
+    tab._parse()
+    wait_page(tab)
+    tab.ui.rb_both.setChecked(True)
+    tab.ui.edit_outdir.setText(str(tmp_path))
+    report = tmp_path / "发票结果.json"
+
+    def fault(*args, **kwargs):
+        raise OSError("无剩余空间")
+
+    if failure == "json":
+        report.mkdir()
+    elif failure == "history":
+        monkeypatch.setattr(JsonHistoryStore, "add_record", fault)
+    else:
+        monkeypatch.setattr(settings, "set", fault)
+    messages = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: messages.append(args[2]))
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: pytest.fail(str(args[2])))
+    monkeypatch.setattr(QMessageBox, "information", lambda *args: pytest.fail(str(args[2])))
+    tab._export()
+    workbook = tmp_path / "发票结果.xlsx"
+    assert workbook.is_file() and len(messages) == 1
+    assert str(workbook) in messages[0] and str(report) in messages[0]
+    if failure == "json":
+        assert report.is_dir() and "导出失败" in messages[0]
+        assert settings.get("invoice/last_output_dir") is None
+    else:
+        assert report.is_file() and "无剩余空间" in messages[0]
+
+
 def test_export_failure_critical(tab, monkeypatch, tmp_path):
     """导出抛异常 → critical 提示(行 160-162)。"""
     f1 = _xml(tmp_path / "1.xml", "1")

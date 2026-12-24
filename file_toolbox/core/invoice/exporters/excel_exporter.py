@@ -6,6 +6,7 @@
 from pathlib import Path
 
 from file_toolbox.core.invoice.types import Invoice
+from file_toolbox.core.output_file import write_numbered_output
 
 try:
     from openpyxl import Workbook
@@ -86,6 +87,8 @@ def _append_invoice_row(ws: Worksheet, values: list[str], is_duplicate: bool) ->
 def export_excel(invoices: list[Invoice], output_path: Path) -> Path:
     """导出为双 Sheet Excel。返回输出路径。"""
     output_path = Path(output_path)
+    if output_path.is_dir():
+        raise IsADirectoryError("同名文件夹已存在，请换一个导出位置。")
     wb = Workbook()
 
     # Sheet1 发票汇总
@@ -116,6 +119,4 @@ def export_excel(invoices: list[Invoice], output_path: Path) -> Path:
                 inv.is_duplicate,
             )
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    wb.save(output_path)
-    return output_path
+    return write_numbered_output(output_path, wb.save)

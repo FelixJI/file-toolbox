@@ -112,6 +112,18 @@ Word 和 Excel 的预览匹配数仅供估算。Word 正则替换使用 Word 通
 uv run file-toolbox replace ./月报.md --op "simple_replace:find=草稿,replace=定稿"
 ```
 
+### 发票导出与补录
+
+先解析发票，检查号码、金额和失败文件。桌面端选择 Excel、JSON 或两种格式后点「导出」。命令行默认预览文件和预计输出路径，确认后追加 `--yes`。
+
+```powershell
+uv run file-toolbox invoice ./本月.xml --format both --output ./汇总/本月.xlsx
+```
+
+已有汇总会保留。两种格式一起导出时，会选用同一组可用文件名，例如 `本月_1.xlsx` 和 `本月_1.json`。预览不占用文件名，请以完成提示中的实际路径为准。如果第二个文件写入失败，保留已导出的 Excel，可单独选 JSON 补导。
+
+部分发票无法解析时，仍可导出有效发票，JSON 的 `failed` 列出失败文件及原因。修正后可只选这些文件另存一批。命令行执行有失败时返回非零状态，全部解析失败时不生成空汇总。
+
 ### 生成 PDF 后按文字层排序
 
 Windows 默认打印机使用 WSD 网络端口时，工具会尝试让专属 Excel 实例使用已安装的 Microsoft Print to PDF 进行排版，减少等待网络打印机的时间。若 Excel 拒绝切换或切换未生效，将停止该文件的导出并提示检查本地打印设备。系统默认打印机和 WPS 会话保持原样。不同设备的可打印区域可能有差异，重要报表请检查分页。
