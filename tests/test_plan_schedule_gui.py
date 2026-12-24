@@ -705,6 +705,8 @@ def test_review_output_change_or_failure_requires_new_review(
     chosen.mkdir()
     settings.set("plan_schedule/last_output_dir", str(chosen))
     ui.btn_generate.click()
+    _wait_worker_done(review_page, app)
+    assert "重新预览" in ui.lbl_status.text()
     assert not review_page._task.busy and not ui.btn_generate.isEnabled()
     assert not list(chosen.iterdir())
     ui.edit_outdir.setText(str(src))
@@ -764,6 +766,7 @@ def test_review_cannot_read_last_directory(
     if fail_at == 3:
         assert ui.btn_generate.isEnabled()
         review_page._generate()
+        _wait_worker_done(review_page, app)
     assert not ui.btn_generate.isEnabled()
     assert "设置不可读" in ui.lbl_status.text() and "输出目录" in ui.lbl_status.text()
     assert not (tmp_path / "计划排布.xlsx").exists()
@@ -771,3 +774,85 @@ def test_review_cannot_read_last_directory(
     _review(review_page, app)
     assert ui.btn_generate.isEnabled() and "手选" in ui.lbl_status.text()
     assert not (tmp_path / "手选").exists()
+
+
+def test_new_duplicate_column_requires_selection_after_automatic_choice(
+    review_page, app, make_xlsx, tmp_path
+):
+    def write_sheet(duplicate):
+        return make_xlsx(
+            "排班.xlsx",
+            {
+                "三月": [
+                    ["项点名称", "开始", "开始" if duplicate else "备注", "结束"],
+                    ["南段", "3-5" if duplicate else "3-1", "3-1", "3-6"],
+                ]
+            },
+        )
+
+    ui = review_page.ui
+    ui.edit_input.setText(str(write_sheet(False)))
+    _review(review_page, app)
+    assert ui.cmb_start.currentData() == "B" and ui.table.item(0, 3).text() == "6天"
+    write_sheet(True)
+    ui.btn_generate.click()
+    _wait_worker_done(review_page, app)
+    assert not ui.btn_generate.isEnabled()
+    _review(review_page, app)
+    assert not ui.btn_generate.isEnabled() and ui.cmb_start.currentIndex() == -1
+    assert all(cell in ui.lbl_status.text() for cell in ("B1", "C1"))
+    assert not (tmp_path / "交付").exists()
+    ui.cmb_start.setCurrentIndex(ui.cmb_start.findData("C"))
+    _review(review_page, app)
+    write_sheet(True)
+    _review(review_page, app)
+    assert ui.cmb_start.currentData() == "C" and ui.table.item(0, 3).text() == "6天"
+    assert ui.btn_generate.isEnabled()
+
+
+@pytest.mark.parametrize("operation", ["get", "set"])
+def test_schedule_settings_wait_never_holds_gui_thread(
+    review_page, app, make_xlsx, monkeypatch, tmp_path, operation
+):
+    from threading import Event
+
+    from PySide6.QtCore import QTimer
+
+    from file_toolbox.common import settings
+
+    ui = review_page.ui
+    src = make_xlsx("工作.xlsx", {"三月": [["项点名称", "开始", "结束"], ["甲", "3-1", "3-6"]]})
+    ui.edit_input.setText(str(src))
+    ui.edit_outdir.clear()
+    if operation == "set":
+        _review(review_page, app)
+    original = getattr(settings, operation)
+    entered, release, tick = Event(), Event(), Event()
+    thread = app.thread()
+    calls = []
+
+    def waiting(*args):
+        calls.append(QThread.currentThread() is thread)
+        entered.set()
+        if not calls[-1]:
+            assert release.wait(10)
+        return original(*args)
+
+    monkeypatch.setattr(settings, operation, waiting)
+    action = ui.btn_preview if operation == "get" else ui.btn_generate
+    action.click()
+    try:
+        deadline = time.monotonic() + 5
+        while not entered.is_set() and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.005)
+        assert entered.is_set() and not any(calls)
+        QTimer.singleShot(0, tick.set)
+        app.processEvents()
+        assert tick.is_set() and review_page._task.busy
+        assert not ui.btn_preview.isEnabled() and not ui.btn_generate.isEnabled()
+    finally:
+        release.set()
+        _wait_worker_done(review_page, app)
+    assert not any(calls)
+    assert (tmp_path / "计划排布.xlsx").is_file() == (operation == "set")

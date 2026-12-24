@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from file_toolbox.common import settings
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.core.plan_schedule import (
     DEFAULT_OUTPUT_NAME,
@@ -40,13 +39,12 @@ from file_toolbox.gui.workers.plan_schedule_worker import (
     PlanScheduleWorker,
     ScheduleInspection,
     SchedulePreviewWorker,
+    resolve_directory,
 )
 
-type _Request = tuple[str, str, ScheduleOptions]
+type _Request = tuple[str, str | None, ScheduleOptions]
 
 _FAIL_COLOR = QColor(255, 242, 204)  # 浅黄(无效行)
-# 上次输出目录的 settings key:输出框留空时默认复用,避免每次落到程序目录
-_LAST_OUTDIR_KEY = "plan_schedule/last_output_dir"
 _logger = logging.getLogger(__name__)
 
 
@@ -120,7 +118,11 @@ class PlanScheduleTab(QWidget):
 
     def _export_template(self) -> None:
         """导出输入清单模板(表头 + 两行示例),避免用户猜输入格式。"""
-        suggested = Path(self._resolve_outdir()) / TEMPLATE_NAME
+        try:
+            suggested = self._resolve_outdir() / TEMPLATE_NAME
+        except ValueError as exc:
+            QMessageBox.warning(self, "无法确认输出目录", str(exc))
+            return
         path, _ = QFileDialog.getSaveFileName(
             self, "导出清单模板", str(suggested), "Excel 文件 (*.xlsx)"
         )
@@ -139,15 +141,8 @@ class PlanScheduleTab(QWidget):
         text = self.ui.edit_outdir.text()
         if text.strip():
             return Path(text)
-        last = settings.get(_LAST_OUTDIR_KEY)
-        if isinstance(last, str) and last.strip() and Path(last).is_dir():
-            return Path(last)
-        input_text = self.ui.edit_input.text()
-        if input_text.strip():
-            input_dir = Path(input_text).parent
-            if input_dir.is_dir():
-                return input_dir
-        return Path(".")
+        source = self.ui.edit_input.text()
+        return resolve_directory(Path(source) if source.strip() else None)
 
     @property
     def _columns(self) -> tuple[QComboBox, ...]:
@@ -157,19 +152,31 @@ class PlanScheduleTab(QWidget):
         base = self._controller.build_options(
             self.ui.spin_year.value(), self.ui.cmb_cell.currentIndex()
         )
+
+        def chosen(combo: QComboBox) -> str | None:
+            # 唯一匹配是自动识别。下次出现同名候选时，仍须让用户亲自选择。
+            return (
+                str(combo.currentData())
+                if combo.count() > 1 and combo.currentIndex() >= 0
+                else None
+            )
+
         return replace(
             base,
             sheet=self.ui.cmb_sheet.currentData(),
-            name_col=self.ui.cmb_name.currentData(),
-            start_col=self.ui.cmb_start.currentData(),
-            end_col=self.ui.cmb_end.currentData(),
+            name_col=chosen(self.ui.cmb_name),
+            start_col=chosen(self.ui.cmb_start),
+            end_col=chosen(self.ui.cmb_end),
         )
 
     def _request(self) -> _Request:
         # 保留用户的精确拼写，包括尾部的全角空格。Path 判等会折叠部分不同的目录名。
         source = Path(self.ui.edit_input.text()).absolute()
-        output = self._resolve_outdir().absolute() / DEFAULT_OUTPUT_NAME
-        return str(source), str(output), self._options()
+        directory = self.ui.edit_outdir.text()
+        output = (
+            str(Path(directory).absolute() / DEFAULT_OUTPUT_NAME) if directory.strip() else None
+        )
+        return str(source), output, self._options()
 
     def _set_controls(self) -> None:
         ui = self.ui
@@ -277,17 +284,22 @@ class PlanScheduleTab(QWidget):
                 f"不支持的格式 {input_path.suffix},仅支持 {'/'.join(SUPPORTED_SUFFIXES)}",
             )
             return
+        output = Path(target) if target is not None else None
         worker: SchedulePreviewWorker | PlanScheduleWorker
         if preview:
             self._request_at_review = request
-            worker = SchedulePreviewWorker(
-                self._svc, input_path, Path(target), options, parent=self
-            )
+            worker = SchedulePreviewWorker(self._svc, input_path, output, options, parent=self)
             worker.finished_ok.connect(self._on_review)
             worker.failed.connect(self._on_review_failed)
         else:
             worker = PlanScheduleWorker(
-                self._svc, input_path, Path(target), options, parent=self, expected=self._inspection
+                self._svc,
+                input_path,
+                output,
+                options,
+                parent=self,
+                expected=self._inspection,
+                remember_output=True,
             )
             worker.progress.connect(self._on_progress)
             worker.finished_ok.connect(self._on_generate_ok)
@@ -353,14 +365,6 @@ class PlanScheduleTab(QWidget):
             self._task.report_warning(self.sender(), result.warning_message)
         self.ui.lbl_status.setText(summary)
         if result.success:
-            assert result.output is not None
-            try:
-                settings.set(_LAST_OUTDIR_KEY, str(result.output.parent))
-            except Exception as exc:
-                warning = f"输出已生成，但未能记住输出目录。{exc}"
-                self._task.report_warning(self.sender(), warning)
-                summary += "\n" + warning
-                self.ui.lbl_status.setText(summary)
             if not self._task.close_pending:
                 QMessageBox.information(self, "生成完成", summary)
         elif not self._task.close_pending:
