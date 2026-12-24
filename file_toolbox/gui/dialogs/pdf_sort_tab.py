@@ -80,7 +80,9 @@ class PdfSortTab(QWidget, FileImportMixin):
         self._preview_displayed = False
         self._preview_request: _PreviewInput | None = None
         self._approved_preview: _ApprovedPreview | None = None
-        self._init_import(self._files, self.ui.list_files, resolved=True, check_files=True)
+        self._init_import(
+            self._files, self.ui.list_files, resolved=True, check_files=True, recheck_existing=True
+        )
         self._scan_cancel = QPushButton("取消扫描", self)
         layout = self.layout()
         assert layout is not None
@@ -267,8 +269,18 @@ class PdfSortTab(QWidget, FileImportMixin):
             if not self._task.closing and self._business_generation == self._import_generation:
                 self.ui.lbl_status.setText("输入或选项已变更，请重新预览。")
             return
+        notice = self._sync_rechecked_sources()
+        if notice:
+            # 模型重置推进了交接版本。保留读取前的文件版本，不借用后来换入的文件。
+            versions = request.known_versions()
+            request = _PreviewInput(
+                self.handoff_revision,
+                tuple(self._files),
+                tuple(versions.get(path) for path in self._files),
+                request.options,
+            )
         usable = sum(plan.order is not None for plan in plans)
-        summary = f"预览：{usable}/{len(request.files)} 个 PDF 可排序，未写文件。"
+        summary = f"预览：{usable}/{len(request.files)} 个 PDF 可排序，未写文件。" + notice
         self._task.report_result(
             sender, summary, success=usable > 0, partial=usable < len(request.files)
         )
@@ -381,7 +393,7 @@ class PdfSortTab(QWidget, FileImportMixin):
     def _on_sort_ok(self, result: SortResult) -> None:
         if not self._task.accepts(self.sender()):
             return
-        summary = self._controller.summarize(result)
+        summary = self._controller.summarize(result) + self._sync_rechecked_sources()
         self._task.report_result(
             self.sender(),
             summary,

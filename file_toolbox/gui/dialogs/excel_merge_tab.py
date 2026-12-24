@@ -48,7 +48,9 @@ class ExcelMergeTab(QWidget, FileImportMixin):
         self._svc = ExcelMergeService(history_store=self._history)
         self._controller = ExcelMergeController()
         self._files: list[Path] = []
-        self._init_import(self._files, self.ui.list_files, resolved=True, check_files=True)
+        self._init_import(
+            self._files, self.ui.list_files, resolved=True, check_files=True, recheck_existing=True
+        )
         self._scan_cancel = QPushButton("取消扫描", self)
         layout = self.layout()
         assert layout is not None
@@ -179,7 +181,7 @@ class ExcelMergeTab(QWidget, FileImportMixin):
     def _on_merge_ok(self, result: MergeResult) -> None:
         if not self._task.accepts(self.sender()):
             return
-        summary = self._controller.summarize(result)
+        summary = self._controller.summarize(result) + self._sync_rechecked_sources()
         self._task.report_result(
             self.sender(),
             summary,

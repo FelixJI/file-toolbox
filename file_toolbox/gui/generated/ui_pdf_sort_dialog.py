@@ -139,13 +139,11 @@ class Ui_PdfSortDialog:
         self.btn_sort.setObjectName("btn_sort")
         btn_row.addWidget(self.btn_sort)
 
-        btn_row.addStretch(1)
-
         self.lbl_status = QLabel("就绪", PdfSortDialog)
         self.lbl_status.setObjectName("lbl_status")
         self.lbl_status.setTextFormat(Qt.TextFormat.PlainText)
         self.lbl_status.setWordWrap(True)
-        btn_row.addWidget(self.lbl_status)
+        btn_row.addWidget(self.lbl_status, 1)
 
         layout.addLayout(btn_row)
 

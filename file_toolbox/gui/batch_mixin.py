@@ -21,7 +21,12 @@ from file_toolbox.common.file_utils import is_pdf_staging_dir
 from file_toolbox.common.path_map import PathMap
 from file_toolbox.gui.file_models import FileListModel, table_model
 from file_toolbox.gui.task_lifecycle import TaskLifecycle
-from file_toolbox.gui.workers.file_scan_worker import FileScanWorker, ScannedFile
+from file_toolbox.gui.workers.file_scan_worker import (
+    FileScanWorker,
+    RejoinedSources,
+    ScannedFile,
+    SourceWorker,
+)
 
 
 class _PreviewTimer(QTimer):
@@ -79,6 +84,7 @@ class FileImportMixin:
         resolved: bool = False,
         check_files: bool = False,
         metadata: bool = False,
+        recheck_existing: bool = False,
     ) -> None:
         self._import_files = files
         self._file_model = FileListModel(files, full_path, cast(QObject, self))
@@ -93,6 +99,7 @@ class FileImportMixin:
         self._import_resolved = resolved
         self._import_check_files = check_files
         self._import_metadata = metadata
+        self._recheck_existing = recheck_existing
         self._file_metadata = PathMap[ScannedFile]()
         self._reset_import_errors()
 
@@ -130,6 +137,7 @@ class FileImportMixin:
             cast(QWidget, self),
         )
         worker.deduplicate = not unchecked
+        worker.recheck_existing = self._recheck_existing and not unchecked
         worker.expand_folders = expand_folders
         self._import_pending.append(worker)
         self._resume_import()
@@ -180,6 +188,20 @@ class FileImportMixin:
         )
         self._import_status(f"扫描失败: {message}")
 
+    def _apply_rejoined_sources(self, change: RejoinedSources) -> None:
+        count = len(change.original)
+        # 追加扫描可能已交付后续行。清空、换批或旧任务晚到时不能写回旧路径。
+        if list(map(str, self._import_files[:count])) == list(map(str, change.original)):
+            self._file_model.replace_paths(change.kept + self._import_files[count:])
+
+    def _sync_rechecked_sources(self) -> str:
+        worker = cast(QObject, self).sender()
+        if not isinstance(worker, SourceWorker) or worker.rejoined is None:
+            return ""
+        if self._accept_business_result() and not self._task.closing:
+            self._apply_rejoined_sources(worker.rejoined)
+        return "\n" + worker.rejoined.notice()
+
     def _report_scan_result(self, sender: QObject | None, worker: FileScanWorker) -> None:
         summary = f"扫描发现 {worker.scanned_count} 个文件。"
         if worker.error_count:
@@ -199,6 +221,9 @@ class FileImportMixin:
         sender = cast(QObject, self).sender()
         cancelled = worker.cancel_requested
         current = worker.generation == self._import_generation
+        change = worker.rejoined if current and not cancelled else None
+        if change and self._task.accepts(sender) and not self._task.closing:
+            self._apply_rejoined_sources(change)
         self._report_scan_result(sender, worker)
         if not self._task.finish(sender):
             return
@@ -214,7 +239,9 @@ class FileImportMixin:
                 self._after_import()
                 self._after_import_queue_drained()
             self._import_changed = False
-            if self._import_error_count:
+            if change:
+                self._import_status(f"{self._import_summary()}\n{change.notice()}")
+            elif self._import_error_count:
                 self._import_status(self._import_summary())
 
     def _import_summary(self) -> str:

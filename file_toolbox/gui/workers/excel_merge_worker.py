@@ -14,15 +14,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QWidget
 
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.operation_errors import OperationResultError
 from file_toolbox.core.excel_merge import ExcelMergeService, MergeOptions
+from file_toolbox.gui.workers.file_scan_worker import SourceWorker
 
 
-class ExcelMergeWorker(QThread, LoggableMixin):
+class ExcelMergeWorker(SourceWorker, LoggableMixin):
     """Excel 合并后台线程。
 
     用法(主线程):
@@ -46,9 +47,8 @@ class ExcelMergeWorker(QThread, LoggableMixin):
         options: MergeOptions,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(files, parent)
         self._svc = svc
-        self._files = list(files)
         self._output = output
         self._options = options
         self._cancel = False
@@ -63,6 +63,7 @@ class ExcelMergeWorker(QThread, LoggableMixin):
     def run(self) -> None:  # noqa: D401 (QThread 命名)
         """worker 入口(在后台线程执行)。"""
         try:
+            self._recheck_sources(self._cancel_check)
             self.logger.info("Excel 合并 worker 开始 files=%d", len(self._files))
             result = self._svc.merge(
                 self._files,

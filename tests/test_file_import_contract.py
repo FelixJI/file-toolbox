@@ -1269,3 +1269,95 @@ def test_replace_confirms_only_the_files_in_the_refreshed_preview(isolated, tmp_
         ]
     finally:
         page.close()
+
+
+@pytest.mark.parametrize("append", [None, "new", "again"])
+def test_merged_workbook_counts_rejoined_sources_once(isolated, tmp_path, make_xlsx, append):
+    from contextlib import closing
+
+    from openpyxl import load_workbook
+
+    from file_toolbox.core.excel_merge import DEFAULT_OUTPUT_NAME
+
+    first = make_xlsx("甲.xlsx", {"流水": [[740]]})
+    second = make_xlsx("乙.xlsx", {"流水": [[230]]})
+    (tmp_path / "入口").mkdir()
+    alias = tmp_path / "入口" / ".." / first.name
+    out = tmp_path / "待核"
+    page = ExcelMergeTab()
+    page.ui.edit_outdir.setText(str(out))
+    # 等价于导入时两个目录不连通，执行前第一个入口恢复指向甲。
+    page._file_model.replace_paths([alias, first, second])
+    amounts = [740, 230]
+    expected = [alias, second]
+    if append:
+        extra = first
+        if append == "new":
+            extra = make_xlsx("丙.xlsx", {"流水": [[30]]})
+            amounts.append(30)
+            expected.append(extra)
+        page._add_paths([extra])
+        wait_page(page)
+        assert page._files == expected
+        assert "重复" in page.ui.lbl_status.text()
+    page.ui.btn_merge.click()
+    wait_page(page)
+    with closing(load_workbook(out / DEFAULT_OUTPUT_NAME, read_only=True)) as workbook:
+        assert [sheet["A1"].value for sheet in workbook.worksheets] == amounts
+    assert page._files == expected
+    (record,) = page._history.get_records("excel_merge")
+    assert record["data"]["file_count"] == len(expected)
+    if not append:
+        assert "重复" in page.ui.lbl_status.text()
+    page.close()
+
+
+def test_conversion_rechecks_rejoined_sources_before_writing(isolated, tmp_path):
+    src = tmp_path / "流水.md"
+    src.write_text("|单位|金额|\n|---|---|\n|甲|0007|\n", encoding="utf-8")
+    (tmp_path / "入口").mkdir()
+    alias = tmp_path / "入口" / ".." / src.name
+    out = tmp_path / "交付"
+    page = MarkdownConvertTab()
+    page.ui.cmb_target.setCurrentIndex(1)
+    page.ui.edit_outdir.setText(str(out))
+    page._file_model.replace_paths([alias, src])
+    page.ui.btn_convert.click()
+    wait_page(page)
+    assert list(out.iterdir()) == [out / "流水.xlsx"]
+    assert page._files == [alias]
+    assert "重复" in page.ui.lbl_status.text()
+    page.close()
+
+
+@pytest.mark.parametrize("handoff", [True, False])
+def test_sort_rejoined_sources_keeps_chosen_folder_and_first_plan(
+    isolated, tmp_path, make_text_pdf, handoff
+):
+    src = make_text_pdf("流水.pdf", ["No: 7", "No: 2"])
+    (tmp_path / "入口").mkdir()
+    alias = tmp_path / "入口" / ".." / src.name
+    out = tmp_path / "本月交付"
+    page = PdfSortTab()
+    page.ui.edit_pattern.setText(r"No: (\d+)")
+    page.ui.edit_outdir.setText(str(out))
+    if handoff:
+        page.accept_handoff(alias, object())
+        page._file_model.append_paths([src])
+        assert not page.ui.btn_sort.isEnabled()
+        page.ui.btn_preview.click()
+        wait_page(page)
+        assert page.ui.table.model().rowCount() == 2
+        assert page._approved_preview.inputs.files == (alias,)
+        assert "重复" in page.ui.lbl_status.text()
+        assert not out.exists()
+    else:
+        page._file_model.replace_paths([alias, src])
+    page.ui.btn_sort.click()
+    wait_page(page)
+    assert page._files == [alias]
+    assert list(out.iterdir()) == [out / "流水_排序.pdf"]
+    assert not out.with_suffix(".pdf").exists()
+    if handoff:
+        assert not page.ui.btn_sort.isEnabled()
+    page.close()

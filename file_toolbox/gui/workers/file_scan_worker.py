@@ -17,7 +17,9 @@ from file_toolbox.common.file_utils import (
     format_file_size,
     is_pdf_staging_dir,
     resolved_input,
+    unique_paths,
 )
+from file_toolbox.common.source_labels import source_labels
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,48 @@ class ScannedFile:
             modified = "未知"
             error = f"修改时间不可用: {exc}"
         return cls(path, format_file_size(info.st_size), modified, error)
+
+
+@dataclass(frozen=True)
+class RejoinedSources:
+    """在当前列表中仍匹配原批次时，才可用复核后的首选来源替换它。"""
+
+    original: list[Path]
+    kept: list[Path]
+    example: tuple[Path, Path]
+
+    def notice(self) -> str:
+        duplicate, first = self.example
+        labels = source_labels(self.example)
+        count = len(self.original) - len(self.kept)
+        detail = f"保留 {labels[first]}，忽略 {labels[duplicate]}"
+        if count > 1:
+            detail = "例如" + detail
+        return f"跳过 {count} 个重复输入（{detail}）"
+
+
+class SourceWorker(QThread):
+    """合表、文档转换和 PDF 排序在读取前再核对跨批次恢复的别名。"""
+
+    def __init__(self, files: list[Path], parent: QWidget | None) -> None:
+        super().__init__(parent)
+        self._files = list(files)
+        self.rejoined: RejoinedSources | None = None
+
+    def _recheck_sources(self, cancel_check: Callable[[], bool] | None = None) -> None:
+        if len(self._files) < 2:
+            return
+        example: tuple[Path, Path] | None = None
+
+        def repeated(path: Path, first: Path) -> None:
+            nonlocal example
+            if example is None:
+                example = path, first
+
+        kept = list(unique_paths(self._files, cancel_check, on_duplicate=repeated))
+        if example is not None and not (cancel_check and cancel_check()):
+            self.rejoined = RejoinedSources(self._files, kept, example)
+            self._files = kept
 
 
 class FileScanWorker(QThread):
@@ -66,6 +110,8 @@ class FileScanWorker(QThread):
         self.check_files = check_files
         self.metadata = metadata
         self.deduplicate = True
+        self.recheck_existing = False
+        self.rejoined: RejoinedSources | None = None
         self.expand_folders = False
         self.cancel_requested = False
         self.cancellation_observed = False
@@ -148,10 +194,19 @@ class FileScanWorker(QThread):
         pending: list[ScannedFile] = []
         try:
             seen = InputPaths()
+            kept: list[Path] = []
+            example: tuple[Path, Path] | None = None
             for path in self.existing if self.deduplicate else ():
                 if self._stopping():
                     return
-                seen.remember(path, self._key(path))
+                first = seen.remember(path, self._key(path))
+                if self.recheck_existing:
+                    if first is None:
+                        kept.append(path)
+                    elif example is None:
+                        example = path, first
+            if example:
+                self.rejoined = RejoinedSources(self.existing, kept, example)
             for path in self._candidates():
                 if self._stopping():
                     break
