@@ -326,3 +326,29 @@ def test_manual_naming_override_requires_an_old_document(tmp_path):
     path.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(ValueError, match="人工命名"):
         resume_decisions(path, report)
+
+
+@pytest.mark.parametrize(("repeats", "keep"), [(50, True), (170, False)])
+def test_shortened_summary_alone_does_not_reset_an_unrelated_choice(tmp_path, repeats, keep):
+    roots = RootMap({"a": tmp_path / "交付"})
+    roots.paths["a"].mkdir()
+    old = SourceRef("a", "采购.txt")
+    new = SourceRef("a", "运输.txt")
+    roots.path_for(old).write_text("按要求" + "设备采购清单" * repeats, encoding="utf-8")
+    report = ReviewSession().build(roots)
+    reviewed = replace(
+        draft_decisions(report),
+        groups=(DecisionGroup((old,), "reviewed", old),),
+        manual_reviews=(ManualReview(old, "present"),),
+    )
+    path = tmp_path / "原决定.json"
+    write_decisions(path, report, reviewed)
+    roots.path_for(new).write_text("按要求" + "运输合同条款" * repeats, encoding="utf-8")
+    fresh = ReviewSession().build(roots)
+    (pair,) = fresh.comparisons
+    assert pair.kind == "candidate_only" and "excerpt_limit" in pair.issues
+    assert ("diff_work_limit" in pair.issues) != keep
+    plan = resume_decisions(path, fresh)
+    assert plan.decisions.groups[0] == (reviewed.groups[0] if keep else DecisionGroup((old,)))
+    assert plan.decisions.manual_reviews == (reviewed.manual_reviews if keep else ())
+    assert plan.weak_matches == (((old, new),) if keep else ())

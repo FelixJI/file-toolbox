@@ -22,6 +22,9 @@ from .review import ReviewReport
 from .rules import NamingRule, NamingRules, _array, _object, _string
 from .scanner import DOCUMENT_SUFFIXES, _skip_reason, check_cancel
 
+# 这些标记在相似度计算结束后才添加，仅表示展示或报告省略了部分差异。
+_DISPLAY_LIMITS = frozenset({"excerpt_limit", "fragment_limit", "report_fragment_limit"})
+
 
 @dataclass(frozen=True)
 class ResumeChange:
@@ -163,8 +166,8 @@ def _affected_sources(
         old_ref, new_ref = (
             (pair.after, pair.before) if pair.before in changed else (pair.before, pair.after)
         )
-        # 短文中仅一个共用汉字也会触发检索。比较完整却没有关联证据时，只提示。
-        if pair.kind == "candidate_only" and not pair.issues:
+        # 仅共用一个词也会触发检索。其余或未知的限制仍须重审。
+        if pair.kind == "candidate_only" and _DISPLAY_LIMITS.issuperset(pair.issues):
             weak.append((old_ref, new_ref))
         else:
             reasons.setdefault(old_ref, "与新增或改动材料近似，或候选比较不完整")
