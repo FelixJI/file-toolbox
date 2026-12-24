@@ -9,7 +9,11 @@ import pytest
 from typer.testing import CliRunner
 
 from file_toolbox.cli.main import app
-from file_toolbox.core.batch_mkdir import ConflictStrategy, FolderCreatorService
+from file_toolbox.core.batch_mkdir import (
+    ConflictStrategy,
+    FolderCreatorService,
+    FolderStructureItem,
+)
 
 
 def invoke(*args):
@@ -102,14 +106,7 @@ def test_duplicate_directory_prompts_only_once_for_explicit_confirmation(tmp_pat
     assert result.created_count == 0 and result.skipped_count == 1
 
 
-def test_outside_link_detected_initially_and_if_created_between_preview_and_confirm(tmp_path):
-    root = tmp_path / "二月"
-    other = tmp_path / "一月"
-    root.mkdir()
-    other.mkdir()
-    svc = FolderCreatorService()
-    items = svc.build_folder_paths(root, [("转交", "复核")])
-    link = root / "转交"
+def _link_directory(link, other):
     if os.name == "nt":
         subprocess.run(
             ["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(other)],
@@ -119,6 +116,17 @@ def test_outside_link_detected_initially_and_if_created_between_preview_and_conf
         assert link.is_junction()
     else:
         link.symlink_to(other, target_is_directory=True)
+
+
+def test_outside_link_detected_initially_and_if_created_between_preview_and_confirm(tmp_path):
+    root = tmp_path / "二月"
+    other = tmp_path / "一月"
+    root.mkdir()
+    other.mkdir()
+    svc = FolderCreatorService()
+    items = svc.build_folder_paths(root, [("转交", "复核")])
+    link = root / "转交"
+    _link_directory(link, other)
     assert not svc.create_folders(items).success
     res = invoke("--root", str(root), "--levels", "转交/复核")
     assert res.exit_code != 0 and "根目录" in res.output
@@ -273,3 +281,27 @@ def test_failed_blocker_check_preserves_creation_error_and_progress(tmp_path, mo
     assert not result.success and result.created_count == 1
     assert all(text in result.error_message for text in ("第 2 行", "文件名过长", "未处理 1 行"))
     assert (tmp_path / "财务/合同").is_dir() and not (tmp_path / "后续").exists()
+
+
+def test_lookalike_roots_stay_distinct_for_preview_confirm_and_direct_calls(tmp_path):
+    # 在 Windows 上这两个不同的目录名经 str.lower() 后相等。
+    left, right = ("İ", "i\u0307") if os.name == "nt" else ("first", "second")
+    root, other = tmp_path / left, tmp_path / right
+    root.mkdir()
+    other.mkdir()
+    (other / "转交").mkdir()
+    svc = FolderCreatorService()
+    levels = ("转交", "复核")
+    plan = svc.build_folder_paths(root, [levels])
+    link = root / "转交"
+    _link_directory(link, other / "转交")
+    assert "根目录" in svc.build_folder_paths(root, [levels])[0].issue
+    forged = FolderStructureItem(link / "复核", levels, destination=other.joinpath(*levels))
+    for items in (
+        plan,
+        [FolderStructureItem(link / "复核", levels)],
+        [forged],
+        [FolderStructureItem(other / "越界", ("越界",))],
+    ):
+        assert not svc.create_folders(items, root=str(root)).success
+        assert not other.joinpath(*levels).exists() and not (other / "越界").exists()

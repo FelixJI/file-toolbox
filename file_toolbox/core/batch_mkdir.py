@@ -116,6 +116,13 @@ def _resolve_level(
     return parent / path.name, False, blocker
 
 
+def _below_root(target: Path, root: Path) -> bool:
+    # WindowsPath 的忽略大小写比较会把可独立存在的目录（如 İ 与 i + 组合点）视为相同。
+    # 两边已按实际目录解析，边界只能按完整路径段逐字核对。
+    depth = len(root.parts)
+    return len(target.parts) > depth and target.parts[:depth] == root.parts
+
+
 def _prefix_key(path: Path) -> Path:
     # macOS 的 Path 按 POSIX 比较，默认卷却可能把大小写和组合字符不同的名称视为相同。
     if sys.platform == "darwin":
@@ -254,7 +261,7 @@ class FolderCreatorService(LoggableMixin):
 
         items: list[FolderStructureItem] = []
         # 同一个父目录只访问一次。创建前另行复核，不沿用预览时的存在状态。
-        checked: dict[Path, tuple[Path, bool, Path | None]] = {}
+        checked: dict[tuple[str, ...], tuple[Path, bool, Path | None]] = {}
         prefixes: dict[Path, tuple[int, tuple[str, ...]]] = {}
         first_line: dict[Path, int] = {}
         root_issue = ""
@@ -288,16 +295,16 @@ class FolderCreatorService(LoggableMixin):
             try:
                 for depth, level in enumerate(levels, 1):
                     current = current / level
-                    if current not in checked:
+                    if current.parts not in checked:
                         resolved, exists, block = _resolve_level(
                             current, target, exists, item.blocked_by
                         )
-                        if resolved == anchor or not resolved.is_relative_to(anchor):
+                        if not _below_root(resolved, anchor):
                             item.issue = (
                                 f"「{current}」指向所选根目录之外或根目录本身，请更换目录。"
                             )
                             break
-                        checked[current] = resolved, exists, block
+                        checked[current.parts] = resolved, exists, block
                         if (
                             depth < len(levels)
                             and stop_line is None
@@ -305,7 +312,7 @@ class FolderCreatorService(LoggableMixin):
                             and block is None
                         ):
                             planned_parents[resolved] = line
-                    target, exists, item.blocked_by = checked[current]
+                    target, exists, item.blocked_by = checked[current.parts]
                     source = original[:depth]
                     owner, previous = prefixes.setdefault(_prefix_key(target), (line, source))
                     if previous != source:
@@ -424,19 +431,16 @@ class FolderCreatorService(LoggableMixin):
 
     def _check_planned_item(self, item: FolderStructureItem, root: str | None, path: Path) -> str:
         """拒绝未核对的层级和不再通向原目标的目录，仍按实际存在状态创建或合并。"""
-        if root is not None and Path(root).joinpath(*item.levels) != item.path:
-            return "路径与选定的根目录不符，请重新预览。"
-        if item.destination is None:
-            # 兼容直接构造结构项的调用方，不能仅凭完整路径写入。
-            if len(item.path.parents) < len(item.levels):
-                return "路径与层级不符，请重新预览。"
-            base = item.path.parents[len(item.levels) - 1]
-            if base.joinpath(*item.levels) != item.path:
-                return "路径与层级不符，请重新预览。"
-            target, anchor = path.resolve(), _effective_path(base).resolve()
-            if target == anchor or not target.is_relative_to(anchor):
-                return "路径超出根目录，请重新预览。"
-        elif path.resolve() != item.destination:
+        # 直接调用方也能构造带 destination 的结构项，不能用它代替实际根边界检查。
+        if len(item.path.parents) < len(item.levels):
+            return "路径与层级不符，请重新预览。"
+        base = Path(root) if root is not None else item.path.parents[len(item.levels) - 1]
+        if base.joinpath(*item.levels).parts != item.path.parts:
+            return "路径与选定的根目录或层级不符，请重新预览。"
+        target = path.resolve()
+        if not _below_root(target, _effective_path(base).resolve()):
+            return "路径超出根目录，请重新预览。"
+        if item.destination is not None and target.parts != item.destination.parts:
             return "目录指向在预览后改变，请检查根目录和链接并重新预览。"
         return ""
 
@@ -468,7 +472,7 @@ class FolderCreatorService(LoggableMixin):
         total_count = len(items)
         duplicate_count = 0
         kept_count = 0
-        handled: set[Path] = set()
+        handled: set[tuple[str, ...]] = set()
         try:
             # 输入自身的歧义必须先在清单中改正。文件占位和实际读写错误仍逐行处理。
             for index, item in enumerate(items, 1):
@@ -483,7 +487,7 @@ class FolderCreatorService(LoggableMixin):
                     )
 
             for index, item in enumerate(items, 1):
-                if item.path in handled:
+                if item.path.parts in handled:
                     duplicate_count += 1
                     continue
                 problem = ""
@@ -515,7 +519,7 @@ class FolderCreatorService(LoggableMixin):
                     )
                     break
 
-                handled.add(item.path)
+                handled.add(item.path.parts)
                 if created:
                     created_count += 1
                     self.logger.info(f"创建文件夹: {item.path}")
