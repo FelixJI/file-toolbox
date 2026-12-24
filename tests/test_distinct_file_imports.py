@@ -1037,3 +1037,45 @@ def test_invalid_directory_alias_uses_a_single_number(tmp_path, monkeypatch, rev
         assert list(record["data"]["rename_map"].values()) == [
             str(Path("有效件[002].txt").absolute())
         ]
+
+
+@pytest.mark.parametrize("kind", ["missing", "parent", "link", "cancel"])
+def test_denied_resolution_needs_an_accessible_regular_entry(tmp_path, monkeypatch, kind):
+    import stat
+    from types import SimpleNamespace
+
+    from file_toolbox.common import file_utils
+
+    source = tmp_path / "待收.xml"
+    if kind != "missing":
+        source.write_bytes(b"740")
+    stopped = False
+    probes = []
+    query = Path.stat
+    resolve = Path.resolve
+
+    def denied(path):
+        nonlocal stopped
+        stopped = kind == "cancel"
+        raise PermissionError("无法规范化此路径")
+
+    def read(path, **kwargs):
+        if stopped:
+            probes.append(path)
+        if path == source and kind == "link" and not kwargs.get("follow_symlinks", True):
+            return SimpleNamespace(st_mode=stat.S_IFLNK)
+        return query(path, **kwargs)
+
+    def resolve_parent(path, **kwargs):
+        if stopped:
+            probes.append(path)
+        if path == tmp_path and kind == "parent":
+            raise PermissionError("无法规范化父目录")
+        return resolve(path, **kwargs)
+
+    monkeypatch.setattr(file_utils, "resolved_input", denied)
+    monkeypatch.setattr(Path, "stat", read)
+    monkeypatch.setattr(Path, "resolve", resolve_parent)
+    unavailable = set()
+    assert list(unique_paths([source], lambda: stopped, unresolved=unavailable)) == [source]
+    assert unavailable == {str(source)} and not probes

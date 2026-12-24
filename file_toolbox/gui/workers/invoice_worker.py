@@ -59,10 +59,10 @@ class InvoiceParseWorker(SourceWorker, LoggableMixin):
         self.cancellation_observed = self._cancel
         return self._cancel
 
-    def _recheck_folders(self) -> None:
+    def _recheck_folders(self) -> set[str] | None:
         """只合并文件夹自动加入的重复行。手工选择即使重复也保留。"""
         if not self.scanned_rows or len(self._files) < 2:
-            return
+            return None
         duplicates = DuplicateInputs()
         originals = {
             str(path)
@@ -74,10 +74,10 @@ class InvoiceParseWorker(SourceWorker, LoggableMixin):
             )
         }
         if self._cancel_check():
-            return
+            return self._unresolved
         first = {str(path): retained for path, retained in duplicates}
         if not first:
-            return
+            return self._unresolved
         kept: list[Path] = []
         scanned: set[int] = set()
         example = None
@@ -94,18 +94,19 @@ class InvoiceParseWorker(SourceWorker, LoggableMixin):
             self.rejoined = RejoinedSources(self._files, kept, example)
             self._files = kept
             self.scanned_rows = scanned
+        return self._unresolved
 
     def run(self) -> None:  # noqa: D401 (QThread 命名)
         """worker 入口(在后台线程执行)。"""
         try:
-            self._recheck_folders()
+            unresolved = self._recheck_folders()
             self.logger.info("发票解析 worker 开始 files=%d", len(self._files))
             result = self._svc.parse_files(
                 self._files,
                 dedupe_strategy=self._dedupe_strategy,
                 progress_callback=lambda c, t: self.progress.emit(c, t),
                 cancel_check=self._cancel_check,
-                unresolved=self._unresolved or None,
+                unresolved=unresolved,
             )
             self.logger.info("发票解析 worker 完成 files=%d", len(self._files))
             self.finished_ok.emit(result)

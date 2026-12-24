@@ -1572,3 +1572,81 @@ def test_scan_repeated_alias_going_offline_keeps_only_genuine_error_rows(
         [b"230"] if existing else [b"740", b"230"]
     )
     parent.close()
+
+
+@pytest.mark.parametrize(
+    ("sources", "scanned", "expected"),
+    [
+        ("ab", {0}, "ab"),
+        ("aAb", {0, 1}, "ab"),
+        ("aAb", {1}, "ab"),
+        ("aAb", {0}, "aab"),
+        ("aAb", set(), "aab"),
+        ("ab", set(), "ab"),
+    ],
+)
+def test_invoice_recheck_keeps_readable_aliases_and_explicit_repeats(
+    isolated, tmp_path, monkeypatch, sources, scanned, expected
+):
+    from test_invoice_conflicts import _xml
+
+    from file_toolbox.common import file_utils
+
+    numbers = {"a": "99990000000000000001", "b": "99990000000000000002"}
+    folder = tmp_path / "入口"
+    folder.mkdir()
+    original = _xml(tmp_path / "收件.xml", numbers["a"])
+    alias = folder / ".." / original.name
+    paths = {"a": alias, "A": original, "b": _xml(tmp_path / "乙.xml", numbers["b"])}
+    tab = InvoiceTab()
+    tab.ui.cmb_dedupe.setCurrentIndex(0)
+    tab._file_model.replace_paths([paths[key] for key in sources])
+    tab._scanned_rows = scanned.copy()
+    resolve = file_utils.resolved_input
+
+    def deny_one_spelling(path):
+        if str(path) == str(alias):
+            raise PermissionError("仅首个入口无法规范化")
+        return resolve(path)
+
+    monkeypatch.setattr(file_utils, "resolved_input", deny_one_spelling)
+    tab.ui.btn_parse.click()
+    wait_page(tab)
+    assert tab._result and not tab._result.failed
+    assert [inv.invoice_number for inv in tab._result.invoices] == [numbers[c] for c in expected]
+    assert str(tab._files[0]) == str(alias) and tab._result_batch.file_count == len(expected)
+    tab.close()
+
+
+@pytest.mark.parametrize("folder", [True, False])
+def test_invoice_selection_count_distinguishes_prior_results_from_new_inputs(
+    isolated, tmp_path, folder
+):
+    from test_invoice_conflicts import _xml
+
+    tab = InvoiceTab()
+
+    def add(name, number):
+        source = _xml(tmp_path / name / "票.xml", number)
+        if folder:
+            tab._queue_import([], tab._is_source, source.parent, False)
+        else:
+            tab._queue_import([source], lambda _: True, unchecked=True)
+        wait_page(tab)
+
+    add("甲", "99990000000000000001")
+    assert "已选择 1 个文件" in tab.ui.lbl_status.text()
+    tab.ui.btn_parse.click()
+    wait_page(tab)
+    first = tab._result
+    add("乙", "99990000000000000002")
+    status = tab.ui.lbl_status.text()
+    assert "已选择 2 个文件" in status and "上次" in status and "重新解析" in status
+    assert tab._result is first and tab.ui.btn_export.isEnabled()
+    tab.ui.btn_parse.click()
+    wait_page(tab)
+    assert [inv.invoice_number for inv in tab._result.invoices] == [
+        "99990000000000000001",
+        "99990000000000000002",
+    ]
+    tab.close()

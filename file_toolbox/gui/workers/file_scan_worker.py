@@ -17,8 +17,7 @@ from file_toolbox.common.file_utils import (
     InputPaths,
     format_file_size,
     is_pdf_staging_dir,
-    resolved_entry,
-    resolved_input,
+    resolve_selection,
     unique_paths,
 )
 from file_toolbox.common.source_labels import source_labels
@@ -174,11 +173,7 @@ class FileScanWorker(QThread):
         if not self.resolved or not self.deduplicate:
             return os.path.normcase(path)
         try:
-            return (
-                resolved_input(path)
-                if self.follow_file_links
-                else resolved_entry(path, self._stopping)
-            )
+            return resolve_selection(path, self.follow_file_links, self._stopping)
         except OSError as exc:
             self._report_error(f"{path}: {exc}")
             return None

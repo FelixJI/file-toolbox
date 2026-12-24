@@ -121,8 +121,12 @@ class InvoiceTab(QWidget, FileImportMixin):
         worker = self._task.worker
         if isinstance(worker, FileScanWorker) and worker.folder is not None:
             self._scanned_rows.update(range(len(self._files) - len(batch), len(self._files)))
+        super()._import_updated(batch)
 
     def _import_status(self, text: str) -> None:
+        if self._result_batch is not None:
+            count = self._result_batch.file_count
+            text += f"。表格和导出仍按上次解析的 {count} 个文件，请重新解析以更新。"
         self.ui.lbl_status.setText(text)
 
     def _import_busy(self, busy: bool) -> None:

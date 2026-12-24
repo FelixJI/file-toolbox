@@ -124,11 +124,9 @@ def check_batch_sources(
             errors[str(path)] = f"选定时无法确认源文件 {path}，请核对后再试"
             continue
         try:
-            if index == 0:
-                # 首件紧接预检读取。直接传入路径时，先核实它不会是缺失的入口。
-                if unresolved is None:
-                    resolved_input(path)
-            else:
+            # 已通过导入复核的首件紧接预检读取。直接传入时也检查首件是否存在，
+            # 但无需把文件名能否再次规范化当作能否打开原件的条件。
+            if index or unresolved is None:
                 path.stat()
         except (OSError, ValueError) as exc:
             errors[str(path)] = f"批次开始时无法读取源文件 {path}（{exc}），请核对后再试"
@@ -180,6 +178,10 @@ def resolved_entry(path: Path, cancel_check: Callable[[], bool] | None = None) -
         return None
     if stat.S_ISREG(mode) or path.name in {"", ".."}:
         return resolved_input(path)
+    return _entry_spelling(path, cancel_check)
+
+
+def _entry_spelling(path: Path, cancel_check: Callable[[], bool] | None) -> str | None:
     parent = path.parent.resolve(strict=True)
     if cancel_check and cancel_check():
         return None
@@ -509,10 +511,29 @@ def unique_inputs(
     yield from kept
 
 
+def resolve_selection(
+    path: Path, follow_file_links: bool, cancel_check: Callable[[], bool] | None
+) -> str | None:
+    """仅在常规文件的完整路径解析被拒时，用已核实的父目录与真实叶名判重。"""
+    try:
+        return resolved_input(path) if follow_file_links else resolved_entry(path, cancel_check)
+    except PermissionError:
+        if cancel_check and cancel_check():
+            return None
+        info = path.stat(follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise
+        if cancel_check and cancel_check():
+            return None
+        return _entry_spelling(path, cancel_check)
+
+
 def _try_resolve(
     path: Path, follow_file_links: bool, cancel_check: Callable[[], bool] | None
 ) -> str | None:
     try:
-        return resolved_input(path) if follow_file_links else resolved_entry(path, cancel_check)
+        return resolve_selection(path, follow_file_links, cancel_check)
     except OSError:
         return None
