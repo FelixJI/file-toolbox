@@ -6,7 +6,7 @@ PDF工具函数
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 import pypdfium2 as pdfium
 from pypdf import PdfReader, PdfWriter, Transformation
@@ -40,8 +40,29 @@ if TYPE_CHECKING:
     from pypdf import PageObject
 
 
-def checked_page_count(reader: PdfReader) -> int:
-    """页树中的坏节点可能被跳过，不能仅以可枚举页数判断转换是否完整。"""
+def _require_pdf_end(stream: BinaryIO) -> None:
+    """增量保存被截断时，读取器可能无声退回上次保存的版本。"""
+    end = stream.seek(0, 2)
+    while end:
+        size = min(end, 4096)
+        end -= size
+        stream.seek(end)
+        block = stream.read(size).rstrip(b"\x00\t\n\f\r ")
+        if block:
+            stream.seek(max(0, end + len(block) - 5))
+            if stream.read(5) == b"%%EOF":
+                stream.seek(0)
+                return
+            break
+    raise ValueError("PDF 末尾不完整，可能缺少最后一次修改，请重新获取或导出后补做。")
+
+
+def read_checked_pdf(stream: BinaryIO, *, allow_protected_copy: bool = False) -> PdfReader:
+    """核对最后一次保存及可枚举的页数，不把读取器跳过的坏页算作成功。"""
+    _require_pdf_end(stream)
+    reader = PdfReader(stream)
+    if allow_protected_copy and reader.is_encrypted:
+        return reader
     tree = reader.root_object["/Pages"]
     if not isinstance(tree, DictionaryObject) or "/Count" not in tree:
         raise ValueError("PDF 缺少总页数，请检查源文件并重新导出。")
@@ -49,7 +70,7 @@ def checked_page_count(reader: PdfReader) -> int:
     count = len(reader.pages)
     if not isinstance(declared, NumberObject) or declared != count:
         raise ValueError(f"PDF 声明 {declared} 页，实际可读取 {count} 页，请重新导出后补做。")
-    return count
+    return reader
 
 
 def convert_pdf_to_image_pdf(
@@ -86,7 +107,7 @@ def convert_pdf_to_image_pdf(
                     return False, "PDF无内容"
 
                 with input_pdf.open("rb") as stream:
-                    if checked_page_count(PdfReader(stream)) != len(pdf_doc):
+                    if len(read_checked_pdf(stream).pages) != len(pdf_doc):
                         return False, "PDF 渲染页数与可读取页数不符，请重新导出后补做。"
 
                 for page_num in range(len(pdf_doc)):
@@ -454,8 +475,8 @@ def merge_pdfs(
 
         def append_document(writer: PdfWriter, pdf_file: Path) -> None:
             with pdf_file.open("rb") as stream:
-                reader = PdfReader(stream)
-                count = checked_page_count(reader)
+                reader = read_checked_pdf(stream)
+                count = len(reader.pages)
                 if count == 0:
                     raise ValueError("未找到可合并的页面")
                 start = len(writer.pages)

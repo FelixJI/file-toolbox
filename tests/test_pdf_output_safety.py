@@ -514,3 +514,37 @@ def test_mismatched_page_count_isolated_before_copy_or_conversion(tmp_path, mode
     assert set(tmp_path.iterdir()) == {broken, good, output}
     with closing(PdfReader(output)) as reader:
         assert len(reader.pages) == 1
+
+
+def test_incomplete_incremental_pdf_does_not_silently_revert_to_previous_revision(
+    tmp_path, make_text_pdf
+):
+    original = make_text_pdf("原始.pdf", ["east"])
+    current = tmp_path / "追加.pdf"
+    with closing(PdfWriter(original, incremental=True)) as writer:
+        writer.add_blank_page(width=144, height=96)
+        writer.write(current)
+    full = current.read_bytes()
+    end = full.rindex(b"startxref")
+    assert full.index(b"%%EOF") < end
+    bad = tmp_path / "传输中断.pdf"
+    bad.write_bytes(full[:end])
+    # 合法的增量更新可以有多个结束标记，最后附带的空白不改变内容。
+    current.write_bytes(full + b" \n\r\t")
+    service = PDFGeneratorService()
+    try:
+        copy = service.batch_generate([bad], {})[0]
+        ready = []
+        rows = service.batch_generate(
+            [original, bad, current],
+            {"output_mode": "merge"},
+            on_output=lambda path, ids: ready.append((path, ids)),
+        )
+    finally:
+        service.close(strict=True)
+    assert not copy["success"] and "重新" in copy["error"]
+    assert [row["success"] for row in rows] == [True, False, True]
+    assert ready == [(rows[0]["output"], (0, 2))]
+    assert pages(rows[0]["output"]) == ["east", "east", ""]
+    assert pages(current) == ["east", ""]
+    assert set(tmp_path.iterdir()) == {original, current, bad, rows[0]["output"]}

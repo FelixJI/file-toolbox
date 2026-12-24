@@ -306,17 +306,16 @@ class PDFGeneratorService:
         if not stat.S_ISREG(info.st_mode) or not info.st_size:
             return False, "转换器未生成有效的 PDF 文件"
         # 只在实际转换时加载解析器，避免拖慢桌面首屏和命令行预览。
-        from pypdf import PdfReader
         from pypdf.errors import FileNotDecryptedError
 
-        from .pdf_utils import checked_page_count
+        from .pdf_utils import read_checked_pdf
 
         try:
             with path.open("rb") as stream:
-                reader = PdfReader(stream)
+                reader = read_checked_pdf(stream, allow_protected_copy=allow_protected_copy)
                 if reader.is_encrypted and allow_protected_copy:
                     return result
-                if not checked_page_count(reader):
+                if not reader.pages:
                     return False, "PDF 没有可用页面，请打开源文件核对后重新导出。"
                 # 受保护的 PDF 可能暴露页数但不允许读取页面。
                 if reader.is_encrypted:
