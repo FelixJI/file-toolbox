@@ -171,7 +171,11 @@ class FileScanWorker(QThread):
         if not self.resolved or not self.deduplicate:
             return os.path.normcase(path)
         try:
-            return resolved_input(path) if self.follow_file_links else resolved_entry(path)
+            return (
+                resolved_input(path)
+                if self.follow_file_links
+                else resolved_entry(path, self._stopping)
+            )
         except OSError as exc:
             self._report_error(f"{path}: {exc}")
             return None
@@ -199,7 +203,7 @@ class FileScanWorker(QThread):
     def run(self) -> None:
         pending: list[ScannedFile] = []
         try:
-            seen = InputPaths()
+            seen = InputPaths(self._stopping)
             kept: list[Path] = []
             example: tuple[Path, Path] | None = None
             for path in self.existing if self.deduplicate else ():

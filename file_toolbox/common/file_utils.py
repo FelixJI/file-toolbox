@@ -173,9 +173,12 @@ def resolved_input(path: Path) -> str:
     return path_spelling(str(path.resolve(strict=True)))
 
 
-def resolved_entry(path: Path) -> str:
+def resolved_entry(path: Path, cancel_check: Callable[[], bool] | None = None) -> str | None:
     """改名处理目录项本身。末端链接不能占用普通原件的位置，父目录仍按实际解析。"""
-    if not stat.S_ISREG(path.stat(follow_symlinks=False).st_mode):
+    mode = path.stat(follow_symlinks=False).st_mode
+    if cancel_check and cancel_check():
+        return None
+    if not stat.S_ISREG(mode):
         return path_spelling(str(path.parent.resolve(strict=True) / path.name))
     return resolved_input(path)
 
@@ -183,7 +186,8 @@ def resolved_entry(path: Path) -> str:
 class ResolvedSpellings:
     """为同批已解析路径保留第一次拼写。macOS 的 realpath 可能原样返回大小写别名。"""
 
-    def __init__(self) -> None:
+    def __init__(self, cancel_check: Callable[[], bool] | None = None) -> None:
+        self._cancel_check = cancel_check
         self._groups: dict[str, list[str]] = {}
 
     def key(self, resolved: str, *, register: bool = True) -> str:
@@ -195,7 +199,7 @@ class ResolvedSpellings:
             if known == resolved:
                 return known
             try:
-                if _same_entry(Path(known), Path(resolved)):
+                if _same_entry(Path(known), Path(resolved), self._cancel_check):
                     return known
             except OSError:
                 continue  # 已下线或无法核实的文件保持各自的路径，留给逐项检查。
@@ -209,28 +213,49 @@ def _fold_name(name: str) -> str:
     return unicodedata.normalize("NFD", name).casefold()
 
 
-def _same_entry(first: Path, other: Path) -> bool:
-    """近似拼写只缩小查找范围，区分大小写的卷仍可包含两个不同条目。"""
-    if not first.samefile(other):
+def _same_entry(first: Path, other: Path, cancel_check: Callable[[], bool] | None = None) -> bool:
+    """近似拼写只缩小查找范围。两次访问之间也允许用户停止扫描。"""
+
+    def info(path: Path, *, follow: bool = True) -> os.stat_result:
+        if cancel_check and cancel_check():
+            raise InterruptedError("已取消文件比对")
+        return path.stat(follow_symlinks=follow)
+
+    original = info(first)
+    if not os.path.samestat(original, info(other)):
         return False
-    if first.is_symlink() != other.is_symlink():
+    if stat.S_ISLNK(info(first, follow=False).st_mode) != stat.S_ISLNK(
+        info(other, follow=False).st_mode
+    ):
         return False
-    if first.is_dir() or first.stat().st_nlink <= 1:
+    if stat.S_ISDIR(original.st_mode) or original.st_nlink <= 1:
         return True
     # 同一文件可以有多个硬链接。不同目录或同目录内的不同条目不能被当作一次选择。
-    if not first.parent.samefile(other.parent):
+    if not os.path.samestat(info(first.parent), info(other.parent)):
         return False
     if first.name == other.name:
         return True
+    if cancel_check and cancel_check():
+        return False
     name = _fold_name(first.name)
-    return sum(_fold_name(p.name) == name for p in first.parent.iterdir()) == 1
+    matches = 0
+    for item in first.parent.iterdir():
+        if cancel_check and cancel_check():
+            return False
+        if _fold_name(item.name) == name:
+            matches += 1
+            if matches > 1:
+                return False
+    return matches == 1
 
 
 class InputPaths:
     """把输入关联到首次选择。仅在解析失败时才按原路径拼写匹配已知别名。"""
 
-    def __init__(self) -> None:
-        self._aliases = ResolvedSpellings()
+    def __init__(self, cancel_check: Callable[[], bool] | None = None) -> None:
+        self._cancel_check = cancel_check
+        self._aliases = ResolvedSpellings(cancel_check)
+        self._duplicates: set[str] = set()
         self._resolved: dict[str, Path] = {}
         self._candidates: dict[str, list[tuple[Path, bool]]] = {}
 
@@ -240,12 +265,15 @@ class InputPaths:
         """取消后仅凭取得的解析结果和原拼写交付，不再探测磁盘或网络目录。"""
         known = set(self._resolved)
         inputs = {str(path.absolute()) for group in self._candidates.values() for path, _ in group}
+        inputs.update(self._duplicates)
         for path, key in pending:
             name = str(path.absolute())
-            if name in inputs or (key is not None and key in known):
+            if name in inputs:
                 continue
             inputs.add(name)
             if key is not None:
+                if key in known:
+                    continue
                 known.add(key)
             yield path, key
 
@@ -269,6 +297,8 @@ class InputPaths:
                 first = prefix.first(key)
             if first is not None:
                 self._resolved[key] = first
+                if self._cancel_check:
+                    self._duplicates.add(str(path.absolute()))
                 return first
 
         # 非严格 realpath 只用于找出可能相同的路径。例如 POSIX 下
@@ -284,6 +314,8 @@ class InputPaths:
         if match is None:
             for name in names:
                 self._candidates.setdefault(name, []).append((path, key is None))
+        elif self._cancel_check:
+            self._duplicates.add(str(path.absolute()))
         return match
 
     def _prior_input(self, names: Iterable[str], path: Path, offline: bool) -> Path | None:
@@ -294,7 +326,7 @@ class InputPaths:
                 if str(prior.absolute()) == str(path.absolute()):
                     return prior
                 try:
-                    if _same_entry(prior, path):
+                    if _same_entry(prior, path, self._cancel_check):
                         return prior
                 except OSError:
                     continue  # 仍无法确认的两条路径保留各自的读取结果。
@@ -346,13 +378,13 @@ def unique_inputs(
     follow_file_links: bool = True,
 ) -> Iterator[tuple[Path, str | None]]:
     """同时返回首次选择时的解析结果，便于写入方只复核之后恢复的路径。"""
-    seen = InputPaths()
+    seen = InputPaths(cancel_check)
     pending: list[tuple[Path, str | None]] = []
     for path in paths:
         if cancel_check and cancel_check():
             yield from seen.already_scanned(pending)
             return
-        key = _try_resolve(path, follow_file_links)
+        key = _try_resolve(path, follow_file_links, cancel_check)
         if key is not None and not pending:
             first = seen.remember(path, key)
             if first is None:
@@ -369,7 +401,7 @@ def unique_inputs(
             if key is None:
                 if cancel_check and cancel_check():
                     return False
-                pending[index] = item, _try_resolve(item, follow_file_links)
+                pending[index] = item, _try_resolve(item, follow_file_links, cancel_check)
         return True
 
     # 末项复核也可能补回前面的文件。全部复核结束后才按原顺序交付这一段。
@@ -384,7 +416,7 @@ def unique_inputs(
         for direct_only in (True, False):
             if not any(key is None for _, key in pending):
                 break
-            provisional = InputPaths()
+            provisional = InputPaths(cancel_check)
             previous = len(reported)
             for index, (path, key) in enumerate(pending):
                 if index in reported:
@@ -401,21 +433,34 @@ def unique_inputs(
                 yield from seen.already_scanned(pending)
                 return
 
+    # 后面的别名可能是最后一个恢复的入口。完成判重后再交付，保留首选路径，
+    # 同时采用已核实属于它的解析结果，不把已补回的首行交给服务当作缺件。
+    kept: list[tuple[Path, str | None]] = []
+    missing: dict[str, int] = {}
     for index, (path, key) in enumerate(pending):
         if index in reported:
             continue
         if cancel_check and cancel_check():
+            yield from kept
             yield from seen.already_scanned(pending[index:])
             return
         first = seen.remember(path, key)
         if first is None:
-            yield path, key
-        elif on_duplicate is not None:
-            on_duplicate(path, first)
+            if key is None:
+                missing[str(path)] = len(kept)
+            kept.append((path, key))
+        else:
+            if key is not None and (slot := missing.pop(str(first), None)) is not None:
+                kept[slot] = first, key
+            if on_duplicate:
+                on_duplicate(path, first)
+    yield from kept
 
 
-def _try_resolve(path: Path, follow_file_links: bool) -> str | None:
+def _try_resolve(
+    path: Path, follow_file_links: bool, cancel_check: Callable[[], bool] | None
+) -> str | None:
     try:
-        return resolved_input(path) if follow_file_links else resolved_entry(path)
+        return resolved_input(path) if follow_file_links else resolved_entry(path, cancel_check)
     except OSError:
         return None

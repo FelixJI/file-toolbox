@@ -390,9 +390,10 @@ def test_recovered_aliases_share_one_write_progress_and_history(
         assert office_inputs == [str(first)]
 
 
+@pytest.mark.parametrize("report", [True, False])
 @pytest.mark.parametrize("deliver_at", [3, 6, None])
 def test_expand_finishes_pending_sources_before_reporting_first_path(
-    tmp_path, monkeypatch, deliver_at
+    tmp_path, monkeypatch, deliver_at, report
 ):
     from file_toolbox.common import file_utils
 
@@ -414,18 +415,26 @@ def test_expand_finishes_pending_sources_before_reporting_first_path(
         return resolve(path)
 
     monkeypatch.setattr(file_utils, "resolved_input", deliver)
+
+    def duplicate(path, original):
+        events.append((str(path), str(original)))
+
+    missing = set()
     result = expand_files(
         [source, alias, alias, other],
         None,
         False,
-        on_duplicate=lambda p, first: events.append((str(p), str(first))),
+        on_duplicate=duplicate if report else None,
+        unresolved=missing,
     )
     if deliver_at:
         assert list(map(str, result)) == [str(source), str(other)]
-        assert events == [(str(alias), str(source))] * 2
+        assert not missing
+        assert events == ([(str(alias), str(source))] * 2 if report else [])
     else:
         assert list(map(str, result)) == list(map(str, (source, alias, other)))
-        assert events == [(str(alias), str(alias))]
+        assert missing == {str(source), str(alias)}
+        assert events == ([(str(alias), str(alias))] if report else [])
 
 
 def test_expand_does_not_count_twice_after_another_duplicate_is_reported(tmp_path, monkeypatch):
@@ -830,3 +839,87 @@ def test_cancel_while_strict_resolution_fails_does_not_retry_realpath(tmp_path, 
     monkeypatch.setattr(os.path, "realpath", report)
     assert list(unique_paths([path, tmp_path / "未访问.xlsx"], lambda: stopped)) == [path]
     assert stopped and late == []
+
+
+@pytest.mark.parametrize("prefix", [False, True])
+def test_cancel_does_not_reintroduce_a_known_alias_with_a_failed_lookup(
+    tmp_path, monkeypatch, prefix
+):
+    from file_toolbox.common import file_utils
+
+    monkeypatch.chdir(tmp_path)
+    Path("交接").mkdir()
+    source = Path("甲.txt")
+    source.write_bytes(b"740")
+    alias = Path("交接") / ".." / source
+    resolve = file_utils.resolved_input
+    misses = [Path("缺件.txt")] if prefix else []
+    visits = []
+
+    def offline(path):
+        visits.append(path)
+        if visits.count(alias) == 2:
+            raise OSError("取消时目录已离线")
+        return resolve(path)
+
+    monkeypatch.setattr(file_utils, "resolved_input", offline)
+    paths = [*misses, source, alias, alias, Path("下一份.txt")]
+    assert list(unique_paths(paths, lambda: visits.count(alias) == 2)) == [*misses, source]
+    assert visits == paths[:-1]
+
+
+def test_cancel_rename_in_lstat_avoids_another_probe(tmp_path, monkeypatch):
+    first = tmp_path / "甲.txt"
+    first.write_bytes(b"0001")
+    stat = Path.stat
+    resolve = Path.resolve
+    cancelled = False
+    later = []
+
+    def stop(path, **kwargs):
+        nonlocal cancelled
+        result = stat(path, **kwargs)
+        if path == first and not kwargs.get("follow_symlinks", True):
+            cancelled = True
+        return result
+
+    def observe(path, **kwargs):
+        if cancelled:
+            later.append(path)
+        return resolve(path, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stop)
+    monkeypatch.setattr(Path, "resolve", observe)
+    list(unique_paths([first, tmp_path / "乙.txt"], lambda: cancelled, follow_file_links=False))
+    assert cancelled and later == []
+
+
+def test_cancel_during_unresolved_comparison_does_not_stat_the_other_path(tmp_path, monkeypatch):
+    from file_toolbox.common import file_utils
+
+    actual = tmp_path / "样本.txt"
+    actual.write_bytes(b"0001")
+    first, second = tmp_path / "月报.txt", tmp_path / "入口.txt"
+    stat = Path.stat
+    visited = []
+
+    def unavailable(path):
+        raise OSError("离线")
+
+    def stop(path, **kwargs):
+        if path not in (first, second):
+            return stat(path, **kwargs)
+        visited.append(path)
+        return stat(actual, **kwargs)
+
+    # 仅非严格解析提示可能是同一件。比对第一条时取消，不能再访问第二条。
+    monkeypatch.setattr(file_utils, "resolved_input", unavailable)
+    realpath = os.path.realpath
+    monkeypatch.setattr(
+        os.path,
+        "realpath",
+        lambda path, **kw: str(actual) if path in (first, second) else realpath(path, **kw),
+    )
+    monkeypatch.setattr(Path, "stat", stop)
+    list(unique_paths([first, second], lambda: bool(visited)))
+    assert visited == [first]
