@@ -93,30 +93,39 @@ class PlanScheduleService(LoggableMixin):
         items: list[PlanItem] = []
         invalid: list[InvalidRow] = []
         for row_no, name_v, start_v, end_v in source.selected_rows():
-            problems = [
-                f"{field.selected}{row_no} {value.message}"
-                for field, value in zip(preview.fields, (name_v, start_v, end_v), strict=True)
-                if isinstance(value, CellIssue)
-            ]
+            values = name_v, start_v, end_v
+            problems: dict[str, list[str]] = {}
+            for field, value in zip(preview.fields, values, strict=True):
+                if isinstance(value, CellIssue):
+                    problems.setdefault(value.message, []).append(f"{field.selected}{row_no}")
             if problems:
-                invalid.append(InvalidRow(row_no, "；".join(problems)))
+                message = "；".join(
+                    f"{'、'.join(cells)} {reason}" for reason, cells in problems.items()
+                )
+                invalid.append(self._invalid_row(row_no, values, message))
                 continue
             if self._is_blank(name_v) and self._is_blank(start_v) and self._is_blank(end_v):
                 continue  # 整行空:跳过(清单常见尾部空行)
             name = name_v if isinstance(name_v, str) else self._text(name_v)
             if not name.strip():
-                invalid.append(InvalidRow(row_no, "缺少项点名称"))
+                invalid.append(self._invalid_row(row_no, values, "缺少项点名称"))
                 continue
             start = self._parse_date(start_v, options.default_year, source.epoch)
             if start is None:
-                invalid.append(InvalidRow(row_no, f"起始日期无法识别:{self._display(start_v)}"))
+                invalid.append(
+                    self._invalid_row(row_no, values, f"起始日期无法识别:{self._display(start_v)}")
+                )
                 continue
             end = self._parse_date(end_v, options.default_year, source.epoch)
             if end is None:
-                invalid.append(InvalidRow(row_no, f"终止日期无法识别:{self._display(end_v)}"))
+                invalid.append(
+                    self._invalid_row(row_no, values, f"终止日期无法识别:{self._display(end_v)}")
+                )
                 continue
             if end < start:
-                invalid.append(InvalidRow(row_no, f"终止日期 {end} 早于起始日期 {start}"))
+                invalid.append(
+                    self._invalid_row(row_no, values, f"终止日期 {end} 早于起始日期 {start}")
+                )
                 continue
             items.append(PlanItem(name=name, start=start, end=end, row=row_no))
         if invalid:
@@ -270,6 +279,18 @@ class PlanScheduleService(LoggableMixin):
         return result
 
     # ==================== 内部实现:读取与解析 ====================
+
+    @classmethod
+    def _invalid_row(
+        cls, row: int, values: tuple[object, object, object], reason: str
+    ) -> InvalidRow:
+        """只为例外保留三列原值，以便对照清单。不能把公式文本当作业务结果。"""
+
+        def display(value: object) -> str:
+            return "待核对" if isinstance(value, CellIssue) else cls._display(value)
+
+        name, start, end = values
+        return InvalidRow(row, reason, (display(name), display(start), display(end)))
 
     @staticmethod
     def _is_blank(value: object) -> bool:

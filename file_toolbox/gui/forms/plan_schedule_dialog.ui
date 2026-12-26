@@ -11,14 +11,14 @@
      <item>
       <widget class="QLabel" name="label_input">
        <property name="text">
-        <string>项点清单:</string>
+        <string>项点清单</string>
        </property>
       </widget>
      </item>
      <item>
       <widget class="QLineEdit" name="edit_input">
        <property name="placeholderText">
-        <string>选择清单 Excel:项点名称 / 起始日期 / 终止日期</string>
+        <string>选择含项点名称、起始和终止日期的工作簿</string>
        </property>
       </widget>
      </item>
@@ -43,14 +43,14 @@
      <item>
       <widget class="QLabel" name="label_outdir">
        <property name="text">
-        <string>输出目录:</string>
+        <string>输出目录</string>
        </property>
       </widget>
      </item>
      <item>
       <widget class="QLineEdit" name="edit_outdir">
        <property name="placeholderText">
-        <string>选择或输入输出目录(默认跟随上次或清单所在目录)</string>
+        <string>默认沿用上次目录或清单所在目录</string>
        </property>
       </widget>
      </item>
@@ -64,7 +64,7 @@
      <item>
       <widget class="QLabel" name="label_year">
        <property name="text">
-        <string>缺省年份:</string>
+        <string>缺省年份</string>
        </property>
       </widget>
      </item>
@@ -81,7 +81,7 @@
      <item>
       <widget class="QLabel" name="label_cell">
        <property name="text">
-        <string>格子内容:</string>
+        <string>格子内容</string>
        </property>
       </widget>
      </item>
@@ -105,11 +105,132 @@
     </layout>
    </item>
    <item>
+    <layout class="QHBoxLayout" name="horizontalLayout_source" stretch="0,4,0,3,0,3,0,3">
+     <item>
+      <widget class="QLabel" name="label_sheet">
+       <property name="text">
+        <string>工作表</string>
+       </property>
+       <property name="buddy">
+        <cstring>cmb_sheet</cstring>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QComboBox" name="cmb_sheet">
+       <property name="enabled">
+        <bool>false</bool>
+       </property>
+       <property name="sizeAdjustPolicy">
+        <enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum>
+       </property>
+       <property name="minimumContentsLength">
+        <number>9</number>
+       </property>
+       <property name="placeholderText">
+        <string>预览后可选</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QLabel" name="label_name">
+       <property name="text">
+        <string>项点</string>
+       </property>
+       <property name="buddy">
+        <cstring>cmb_name</cstring>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QComboBox" name="cmb_name">
+       <property name="enabled">
+        <bool>false</bool>
+       </property>
+       <property name="sizeAdjustPolicy">
+        <enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum>
+       </property>
+       <property name="minimumContentsLength">
+        <number>6</number>
+       </property>
+       <property name="placeholderText">
+        <string>名称列</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QLabel" name="label_start">
+       <property name="text">
+        <string>开始</string>
+       </property>
+       <property name="buddy">
+        <cstring>cmb_start</cstring>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QComboBox" name="cmb_start">
+       <property name="enabled">
+        <bool>false</bool>
+       </property>
+       <property name="sizeAdjustPolicy">
+        <enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum>
+       </property>
+       <property name="minimumContentsLength">
+        <number>6</number>
+       </property>
+       <property name="placeholderText">
+        <string>起始列</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QLabel" name="label_end">
+       <property name="text">
+        <string>结束</string>
+       </property>
+       <property name="buddy">
+        <cstring>cmb_end</cstring>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QComboBox" name="cmb_end">
+       <property name="enabled">
+        <bool>false</bool>
+       </property>
+       <property name="sizeAdjustPolicy">
+        <enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum>
+       </property>
+       <property name="minimumContentsLength">
+        <number>6</number>
+       </property>
+       <property name="placeholderText">
+        <string>终止列</string>
+       </property>
+      </widget>
+     </item>
+    </layout>
+   </item>
+   <item>
     <layout class="QHBoxLayout" name="horizontalLayout_buttons">
+     <item>
+      <widget class="QPushButton" name="btn_preview">
+       <property name="text">
+        <string>预览清单</string>
+       </property>
+       <property name="toolTip">
+        <string>只读核对工作表、列、日期和例外，不写文件</string>
+       </property>
+       <property name="default">
+        <bool>true</bool>
+       </property>
+      </widget>
+     </item>
      <item>
       <widget class="QPushButton" name="btn_generate">
        <property name="text">
-        <string>生成计划排布</string>
+        <string>直接按首表生成</string>
        </property>
       </widget>
      </item>
@@ -127,13 +248,32 @@
       </spacer>
      </item>
      <item>
-      <widget class="QLabel" name="lbl_status">
+      <widget class="QCheckBox" name="chk_issues">
        <property name="text">
-        <string>就绪</string>
+        <string>只看异常行</string>
+       </property>
+       <property name="enabled">
+        <bool>false</bool>
        </property>
       </widget>
      </item>
     </layout>
+   </item>
+   <item>
+    <widget class="QLabel" name="lbl_status">
+     <property name="text">
+      <string>就绪</string>
+     </property>
+     <property name="textFormat">
+      <enum>Qt::PlainText</enum>
+     </property>
+     <property name="wordWrap">
+      <bool>true</bool>
+     </property>
+     <property name="textInteractionFlags">
+      <set>Qt::TextSelectableByMouse</set>
+     </property>
+    </widget>
    </item>
    <item>
     <widget class="QTableWidget" name="table">
@@ -142,6 +282,12 @@
        <horstretch>0</horstretch>
        <verstretch>1</verstretch>
       </sizepolicy>
+     </property>
+     <property name="editTriggers">
+      <set>QAbstractItemView::NoEditTriggers</set>
+     </property>
+     <property name="selectionBehavior">
+      <enum>QAbstractItemView::SelectRows</enum>
      </property>
      <property name="columnCount">
       <number>5</number>
@@ -174,6 +320,22 @@
        <string>状态</string>
       </property>
      </column>
+    </widget>
+   </item>
+   <item>
+    <widget class="QLabel" name="lbl_detail">
+     <property name="text">
+      <string></string>
+     </property>
+     <property name="textFormat">
+      <enum>Qt::PlainText</enum>
+     </property>
+     <property name="wordWrap">
+      <bool>true</bool>
+     </property>
+     <property name="textInteractionFlags">
+      <set>Qt::TextSelectableByMouse</set>
+     </property>
     </widget>
    </item>
   </layout>

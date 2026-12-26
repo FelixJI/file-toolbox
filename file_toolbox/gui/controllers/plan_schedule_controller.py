@@ -6,10 +6,14 @@ controller 做纯 Python 编排,可无 Qt 单测。
 
 from __future__ import annotations
 
+from datetime import date
+from pathlib import Path
+
 from file_toolbox.core.plan_schedule import (
     CELL_INDEX,
     CELL_NAME,
     ScheduleOptions,
+    SchedulePreview,
     ScheduleResult,
 )
 
@@ -51,19 +55,28 @@ class PlanScheduleController:
 
     @staticmethod
     def result_rows(
-        result: ScheduleResult,
+        result: ScheduleResult | SchedulePreview,
     ) -> list[tuple[list[str], bool]]:
         """结果表格行:项点行 + 无效行(无效行标记失败底色)。"""
+        state = "待排布"
+        if isinstance(result, ScheduleResult):
+            state = "已排布" if result.success else "未生成"
         rows: list[tuple[list[str], bool]] = [
             (
-                [item.name, str(item.start), str(item.end), f"{item.days}天", "已排布"],
+                [
+                    item.name,
+                    str(item.start),
+                    str(item.end),
+                    f"{item.days}天",
+                    state,
+                ],
                 False,
             )
             for item in result.items
         ]
-        rows += [
-            ([f"第{inv.row}行", "", "", "", f"无效:{inv.error}"], True) for inv in result.invalid
-        ]
+        for inv in result.invalid:
+            values = inv.values or (f"第{inv.row}行", "", "")
+            rows.append(([*values, "", f"无效:{inv.error}"], True))
         return rows
 
     @staticmethod
@@ -75,3 +88,34 @@ class PlanScheduleController:
         invalid = f",{len(result.invalid)} 行无效" if result.invalid else ""
         summary = f"已排布 {len(result.items)} 个项点{invalid} -> {result.output}"
         return f"{summary}\n{result.warning_message}" if result.warning_message else summary
+
+    @staticmethod
+    def summarize_preview(
+        preview: SchedulePreview, output: Path, peak: tuple[int, date] | None
+    ) -> str:
+        """把实际影响与预计去向分行展示，桌面上的歧义提示指向对应的下拉框。"""
+        parts = [f"工作表「{preview.sheet}」"]
+        if preview.error_message:
+            missing = [
+                field.title
+                + "可选"
+                + "、".join(f"{col}{preview.header_row}" for col, _ in field.choices)
+                for field in preview.fields
+                if field.selected is None
+            ]
+            if missing:
+                return " · ".join(parts + missing) + "。请在上方选列后重新预览。"
+            return f"{parts[0]} · {preview.error_message}"
+        parts += [f"有效 {len(preview.items)} 项", f"异常 {len(preview.invalid)} 行"]
+        if preview.items and peak:
+            first = min(item.start for item in preview.items)
+            last = max(item.end for item in preview.items)
+            parts += [f"{first} 至 {last}", f"最大并行 {peak[0]} 项（{peak[1]}）"]
+        lines = [" · ".join(parts)]
+        if preview.has_formulas:
+            lines.append("公式仅读取已保存的结果，请确认已重算并保存。")
+        if preview.items:
+            lines.append(f"预计写入 {output}（重名时另存）")
+        else:
+            lines.append("没有可排布的项点，请检查清单后重新预览。")
+        return "\n".join(lines)

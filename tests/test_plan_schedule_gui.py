@@ -491,3 +491,368 @@ def test_generate_flow_all_invalid_warns(tab, app, monkeypatch, make_xlsx, tmp_p
     assert warns == ["warn"]
     assert tab.ui.lbl_status.text().startswith("失败:")
     assert not (tmp_path / "计划排布.xlsx").exists()
+
+
+@pytest.fixture
+def review_page(monkeypatch, tmp_path, app):
+    monkeypatch.chdir(tmp_path)
+    for method in ("information", "critical", "warning"):
+        monkeypatch.setattr(QMessageBox, method, lambda *a, **kw: None)
+    page = PlanScheduleTab()
+    page.ui.spin_year.setValue(2028)
+    page.ui.edit_outdir.setText(str(tmp_path / "交付"))
+    yield page
+    _wait_worker_done(page, app)
+    page.close()
+
+
+def _review(page, app):
+    page.ui.btn_preview.click()
+    assert not page.ui.btn_generate.isEnabled()
+    _wait_worker_done(page, app)
+
+
+def test_review_selects_sheet_and_duplicate_column_before_writing(
+    review_page, app, make_xlsx, tmp_path
+):
+    from contextlib import closing
+
+    from openpyxl import load_workbook
+
+    src = make_xlsx(
+        "交接.xlsx",
+        {
+            "封面": [["月报"]],
+            "本月": [
+                ["三月排布"],
+                ["项点名称", "起始日期", "起始日期", "终止日期"],
+                ["南线", "3-5", "3-1", "3-6"],
+                ['="北线"', "=C3", "=C3", "=D3"],
+            ],
+        },
+    )
+    ui = review_page.ui
+    ui.edit_input.setText(str(src))
+    _review(review_page, app)
+    assert ui.cmb_sheet.currentText() == "封面"
+    assert not ui.btn_generate.isEnabled() and "表头" in ui.lbl_status.text()
+    ui.cmb_sheet.setCurrentText("本月")
+    _review(review_page, app)
+    assert not ui.btn_generate.isEnabled()
+    assert all(coord in ui.lbl_status.text() for coord in ("B2", "C2"))
+    ui.cmb_start.setCurrentIndex(ui.cmb_start.findData("C"))
+    _review(review_page, app)
+    assert "C2" in ui.cmb_start.currentText() and "D2" in ui.cmb_end.currentText()
+    assert ui.table.rowCount() == 2 and ui.table.item(0, 3).text() == "6天"
+    assert "3" in ui.table.verticalHeaderItem(0).text()
+    assert "待排布" in ui.table.item(0, 4).text()
+    assert all(s in ui.table.item(1, 4).text() for s in ("A4", "C4", "D4"))
+    assert all(
+        s in ui.lbl_status.text()
+        for s in ("2028-03-01", "2028-03-06", "并行", "公式", "计划排布.xlsx")
+    )
+    ui.chk_issues.click()
+    assert ui.table.isRowHidden(0) and not ui.table.isRowHidden(1)
+    ui.table.setCurrentCell(1, 0)
+    assert "C4" in ui.lbl_detail.text()
+    assert not (tmp_path / "交付").exists()
+    assert not (tmp_path / ".file_toolbox" / "history").exists()
+    ui.btn_generate.click()
+    _wait_worker_done(review_page, app)
+    with closing(load_workbook(tmp_path / "交付" / "计划排布.xlsx")) as book:
+        assert book.active["A3"].value == "南线" and book.active["G3"].value == 6
+
+
+def test_review_needs_fresh_input_after_worksheet_edit(review_page, app, make_xlsx, tmp_path):
+    src = make_xlsx("排布.xlsx", {"新表": [["项点名称", "开始", "结束"], ["甲", "2-28", "3-1"]]})
+    ui = review_page.ui
+    ui.edit_input.setText(str(src))
+    _review(review_page, app)
+    assert ui.table.item(0, 3).text() == "3天"
+    make_xlsx("排布.xlsx", {"新表": [["项点名称", "开始", "结束"], ["乙", "2-28", "3-1"]]})
+    ui.btn_generate.click()
+    _wait_worker_done(review_page, app)
+    assert "重新预览" in ui.lbl_status.text() and not ui.btn_generate.isEnabled()
+    assert not (tmp_path / "交付").exists()
+    _review(review_page, app)
+    assert ui.table.item(0, 0).text() == "乙" and ui.btn_generate.isEnabled()
+
+
+@pytest.mark.parametrize("change", ["year", "cell", "out", "input"])
+def test_review_scope_changes_do_not_fall_back_to_first_sheet(
+    review_page, app, make_xlsx, tmp_path, change
+):
+    src = make_xlsx("清单.xlsx", {"表1": [["项点名称", "开始", "结束"], ["甲", "3-1", "3-1"]]})
+    ui = review_page.ui
+    ui.edit_input.setText(str(src))
+    _review(review_page, app)
+    if change == "year":
+        ui.spin_year.setValue(2030)
+    elif change == "cell":
+        ui.cmb_cell.setCurrentIndex(1)
+    elif change == "out":
+        ui.edit_outdir.setText(str(tmp_path / "邻近"))
+    else:
+        ui.edit_input.clear()
+        ui.edit_input.setText(str(src))
+    assert not ui.btn_generate.isEnabled() and ui.table.rowCount() == 0
+    review_page._generate()
+    assert not review_page._task.busy and "预览" in ui.lbl_status.text()
+    assert not (tmp_path / "交付").exists() and not (tmp_path / "邻近").exists()
+
+
+def test_schedule_preserves_selected_directory_and_reuses_it(review_page, app, make_xlsx, tmp_path):
+    src = make_xlsx("清单.xlsx", {"表1": [["项点名称", "开始", "结束"], ["甲", "3-1", "3-1"]]})
+    chosen = tmp_path / "分组　"
+    nearby = tmp_path / "分组"
+    chosen.mkdir()
+    nearby.mkdir()
+    ui = review_page.ui
+    ui.edit_input.setText(str(src))
+    ui.edit_outdir.setText(str(chosen))
+    ui.btn_generate.click()
+    _wait_worker_done(review_page, app)
+    assert [p.name for p in chosen.iterdir()] == ["计划排布.xlsx"]
+    assert not list(nearby.iterdir())
+    ui.edit_outdir.clear()
+    assert str(review_page._resolve_outdir()) == str(chosen)
+
+
+@pytest.mark.parametrize("operation", ["preview", "confirm", "close"])
+def test_review_waits_for_reader_and_discards_stale_work(
+    review_page, app, make_xlsx, tmp_path, monkeypatch, operation
+):
+    from threading import Event
+
+    src = make_xlsx("本月.xlsx", {"本月": [["项点名称", "开始", "结束"], ["甲", "3-1", "3-6"]]})
+    page = review_page
+    ui = page.ui
+    ui.edit_input.setText(str(src))
+    if operation == "confirm":
+        _review(page, app)
+    entered, release = Event(), Event()
+    preview = page._svc.preview
+
+    def paused(*args):
+        result = preview(*args)
+        entered.set()
+        assert release.wait(10)
+        return result
+
+    monkeypatch.setattr(page._svc, "preview", paused)
+    button = ui.btn_generate if operation == "confirm" else ui.btn_preview
+    button.click()
+    worker = page._worker
+    try:
+        assert entered.wait(5)
+        assert worker.isRunning() and not ui.btn_preview.isEnabled()
+        assert not ui.btn_generate.isEnabled() and not ui.edit_input.isEnabled()
+        page._generate()
+        assert page._worker is worker
+        if operation == "close":
+            event = QCloseEvent()
+            page.closeEvent(event)
+            assert not event.isAccepted() and page.close_pending
+        else:
+            ui.spin_year.setValue(2029)
+            ui.spin_year.setValue(2028)
+    finally:
+        release.set()
+        _wait_worker_done(page, app)
+        app.processEvents()
+    if operation == "close":
+        assert not page.close_pending
+    else:
+        assert not ui.btn_generate.isEnabled() and "重新预览" in ui.lbl_status.text()
+        assert ui.table.rowCount() == 0
+    assert not (tmp_path / "交付").exists()
+    assert not (tmp_path / ".file_toolbox" / "history").exists()
+
+
+def test_review_rechecks_selected_rows_even_when_version_is_unchanged(
+    review_page, app, make_xlsx, tmp_path, monkeypatch
+):
+    from dataclasses import replace
+
+    src = make_xlsx("本月.xlsx", {"本月": [["项点名称", "开始", "结束"], ["甲", "3-1", "3-6"]]})
+    ui = review_page.ui
+    ui.edit_input.setText(str(src))
+    _review(review_page, app)
+    preview = review_page._svc.preview
+
+    def changed(*args):
+        result = preview(*args)
+        return replace(result, items=(replace(result.items[0], name="乙"),))
+
+    monkeypatch.setattr(review_page._svc, "preview", changed)
+    ui.btn_generate.click()
+    _wait_worker_done(review_page, app)
+    assert "重新预览" in ui.lbl_status.text() and not ui.btn_generate.isEnabled()
+    assert not (tmp_path / "交付").exists()
+
+
+def test_review_output_change_or_failure_requires_new_review(
+    review_page, app, make_xlsx, tmp_path, monkeypatch
+):
+    from file_toolbox.common import settings
+
+    src = make_xlsx("本月.xlsx", {"本月": [["项点名称", "开始", "结束"], ["甲", "3-1", "3-6"]]})
+    ui = review_page.ui
+    ui.edit_input.setText(str(src))
+    ui.edit_outdir.clear()
+    _review(review_page, app)
+    chosen = tmp_path / "另选"
+    chosen.mkdir()
+    settings.set("plan_schedule/last_output_dir", str(chosen))
+    ui.btn_generate.click()
+    _wait_worker_done(review_page, app)
+    assert "重新预览" in ui.lbl_status.text()
+    assert not review_page._task.busy and not ui.btn_generate.isEnabled()
+    assert not list(chosen.iterdir())
+    ui.edit_outdir.setText(str(src))
+    _review(review_page, app)
+    assert "不是目录" in ui.lbl_status.text() and not ui.btn_generate.isEnabled()
+    ui.edit_outdir.clear()
+    _review(review_page, app)
+    assert str(chosen) in ui.lbl_status.text()
+    monkeypatch.setattr(settings, "set", MagicMock(side_effect=OSError("无权限")))
+    ui.btn_generate.click()
+    _wait_worker_done(review_page, app)
+    assert "无权限" in ui.lbl_status.text() and "已生成" in ui.lbl_status.text()
+    assert (chosen / "计划排布.xlsx").exists()
+
+
+def test_review_keeps_entered_values_next_to_errors(review_page, app, make_xlsx):
+    src = make_xlsx(
+        "排布.xlsx",
+        {
+            "本月": [
+                ["项点名称", "起始日期", "终止日期"],
+                ["北段", "3-9", "3-8"],
+                ["南段", None, "3-7"],
+                ['="西段"', "=B2", "=C2"],
+            ],
+        },
+    )
+    ui = review_page.ui
+    ui.edit_input.setText(str(src))
+    _review(review_page, app)
+    assert not ui.btn_generate.isEnabled()
+    assert [ui.table.item(0, c).text() for c in range(3)] == ["北段", "3-9", "3-8"]
+    assert [ui.table.item(1, c).text() for c in range(3)] == ["南段", "(空)", "3-7"]
+    ui.table.setCurrentCell(0, 0)
+    assert all(t in ui.lbl_detail.text() for t in ("第2行", "北段", "早于"))
+    ui.table.setCurrentCell(2, 0)
+    detail = ui.lbl_detail.text()
+    assert all(t in detail for t in ("A4", "B4", "C4"))
+    assert detail.count("重算") == 1
+    assert all(ui.table.item(2, c).text() == "待核对" for c in range(3))
+
+
+@pytest.mark.parametrize("fail_at", [1, 2, 3])
+def test_review_cannot_read_last_directory(
+    review_page, app, make_xlsx, tmp_path, monkeypatch, fail_at
+):
+    from file_toolbox.common import settings
+
+    src = make_xlsx("排班.xlsx", {"本月": [["项点名称", "开始", "结束"], ["东段", "3-1", "3-2"]]})
+    ui = review_page.ui
+    ui.edit_input.setText(str(src))
+    ui.edit_outdir.clear()
+    get_last = MagicMock(side_effect=[str(tmp_path)] * (fail_at - 1) + [OSError("设置不可读")])
+    monkeypatch.setattr(settings, "get", get_last)
+    review_page._preview()
+    _wait_worker_done(review_page, app)
+    if fail_at == 3:
+        assert ui.btn_generate.isEnabled()
+        review_page._generate()
+        _wait_worker_done(review_page, app)
+    assert not ui.btn_generate.isEnabled()
+    assert "设置不可读" in ui.lbl_status.text() and "输出目录" in ui.lbl_status.text()
+    assert not (tmp_path / "计划排布.xlsx").exists()
+    ui.edit_outdir.setText(str(tmp_path / "手选"))
+    _review(review_page, app)
+    assert ui.btn_generate.isEnabled() and "手选" in ui.lbl_status.text()
+    assert not (tmp_path / "手选").exists()
+
+
+def test_new_duplicate_column_requires_selection_after_automatic_choice(
+    review_page, app, make_xlsx, tmp_path
+):
+    def write_sheet(duplicate):
+        return make_xlsx(
+            "排班.xlsx",
+            {
+                "三月": [
+                    ["项点名称", "开始", "开始" if duplicate else "备注", "结束"],
+                    ["南段", "3-5" if duplicate else "3-1", "3-1", "3-6"],
+                ]
+            },
+        )
+
+    ui = review_page.ui
+    ui.edit_input.setText(str(write_sheet(False)))
+    _review(review_page, app)
+    assert ui.cmb_start.currentData() == "B" and ui.table.item(0, 3).text() == "6天"
+    write_sheet(True)
+    ui.btn_generate.click()
+    _wait_worker_done(review_page, app)
+    assert not ui.btn_generate.isEnabled()
+    _review(review_page, app)
+    assert not ui.btn_generate.isEnabled() and ui.cmb_start.currentIndex() == -1
+    assert all(cell in ui.lbl_status.text() for cell in ("B1", "C1"))
+    assert not (tmp_path / "交付").exists()
+    ui.cmb_start.setCurrentIndex(ui.cmb_start.findData("C"))
+    _review(review_page, app)
+    write_sheet(True)
+    _review(review_page, app)
+    assert ui.cmb_start.currentData() == "C" and ui.table.item(0, 3).text() == "6天"
+    assert ui.btn_generate.isEnabled()
+
+
+@pytest.mark.parametrize("operation", ["get", "set"])
+def test_schedule_settings_wait_never_holds_gui_thread(
+    review_page, app, make_xlsx, monkeypatch, tmp_path, operation
+):
+    from threading import Event
+
+    from PySide6.QtCore import QTimer
+
+    from file_toolbox.common import settings
+
+    ui = review_page.ui
+    src = make_xlsx("工作.xlsx", {"三月": [["项点名称", "开始", "结束"], ["甲", "3-1", "3-6"]]})
+    ui.edit_input.setText(str(src))
+    ui.edit_outdir.clear()
+    if operation == "set":
+        _review(review_page, app)
+    original = getattr(settings, operation)
+    entered, release, tick = Event(), Event(), Event()
+    thread = app.thread()
+    calls = []
+
+    def waiting(*args):
+        calls.append(QThread.currentThread() is thread)
+        entered.set()
+        if not calls[-1]:
+            assert release.wait(10)
+        return original(*args)
+
+    monkeypatch.setattr(settings, operation, waiting)
+    action = ui.btn_preview if operation == "get" else ui.btn_generate
+    action.click()
+    try:
+        deadline = time.monotonic() + 5
+        while not entered.is_set() and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(0.005)
+        assert entered.is_set() and not any(calls)
+        QTimer.singleShot(0, tick.set)
+        app.processEvents()
+        assert tick.is_set() and review_page._task.busy
+        assert not ui.btn_preview.isEnabled() and not ui.btn_generate.isEnabled()
+    finally:
+        release.set()
+        _wait_worker_done(review_page, app)
+    assert not any(calls)
+    assert (tmp_path / "计划排布.xlsx").is_file() == (operation == "set")
