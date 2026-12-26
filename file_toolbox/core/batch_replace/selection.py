@@ -95,6 +95,10 @@ class _Source:
             self.selected = other.selected
             self.bound_at = other.bound_at
 
+    def block_directory(self) -> None:
+        self.blocked = PreviewBlock.DIRECTORY_CHANGED
+        self.error = self.blocked.value
+
     @property
     def issue(self) -> str:
         if not self.key and not self.error:
@@ -313,8 +317,14 @@ class SourceSelection:
             try:
                 name = path_spelling(str(parent.resolve(strict=True)))
             except OSError:
-                return folders
-            common = _Folder(name=name, direct=name == str(parent.absolute()))
+                # 入口不允许解析全名时，先登记目录本身。不能退回逐件独立选定。
+                if self._cancelled():
+                    raise InterruptedError from None
+                common = _Folder()
+                with contextlib.suppress(OSError):
+                    common.directory = parent.stat()
+            else:
+                common = _Folder(name=name, direct=name == str(parent.absolute()))
             for path in files:
                 folders[path.parent] = common
             return folders
@@ -481,7 +491,9 @@ class SourceSelection:
                 # 叶名不可用时仍交由完整路径解析复核。
                 with contextlib.suppress(OSError):
                     row.first_entry = entry_in_directory(Path(origin), path.name)
-            if info is None and folder and folder.redirected:
+            if folder and not origin and folder.directory is None and info is not None:
+                row.block_directory()
+            elif info is None and folder and folder.redirected:
                 self._lost_source(row, source)
             self._rows[path] = row
         return list(self._rows.values())
@@ -495,8 +507,7 @@ class SourceSelection:
             row.key = path_spelling(os.path.realpath(source))
         except OSError:
             row.key = str(source)
-        row.blocked = PreviewBlock.DIRECTORY_CHANGED
-        row.error = row.blocked.value
+        row.block_directory()
 
     def _resolve(self, row: _Source, phase: int, late_lookup: Callable[[Path], str] | None) -> None:
         try:
@@ -514,6 +525,17 @@ class SourceSelection:
         try:
             # 必须通过实际输入再次读取，联接可能在取得初始目录或完成解析后切换。
             current = row.path.stat()
+            if row.origin is None and row.directory is not None:
+                # 文件本身即使两次读取一致，也可能一直位于切换后的另一批目录。
+                if self._cancelled():
+                    return
+                try:
+                    same_folder = samestat(row.directory, row.path.parent.stat())
+                except OSError:
+                    same_folder = False
+                if not same_folder:
+                    row.block_directory()
+                    return
             row.key = key
             row.error = ""
             if row.selected is None:

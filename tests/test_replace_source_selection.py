@@ -771,8 +771,8 @@ def test_shared_month_switch_with_multiple_names(
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("withdraw", [False, True])
-def test_month_change_cannot_admit_later_reports(tmp_path, monkeypatch, reverse, withdraw):
+@pytest.mark.parametrize("withdraw, offline", [(False, False), (True, False), (False, True)])
+def test_month_change_cannot_admit_later_reports(tmp_path, monkeypatch, reverse, withdraw, offline):
     monkeypatch.chdir(tmp_path)
     april, may = Path("四月"), Path("五月")
     entry, replacement = Path("本月"), Path("下月")
@@ -810,6 +810,15 @@ def test_month_change_cannot_admit_later_reports(tmp_path, monkeypatch, reverse,
     service = ContentReplaceService(history)
     with monkeypatch.context() as patch:
         patch.setattr(Path, "stat", turn)
+        if offline:
+            resolve = Path.resolve
+
+            def temporary_failure(path, *args, **kwargs):
+                if path == files[0].parent and replacement.exists():
+                    raise OSError("暂时无法解析入口，但文件仍可读取")
+                return resolve(path, *args, **kwargs)
+
+            patch.setattr(Path, "resolve", temporary_failure)
         if withdraw:
             preview = service.preview_replace(files, _RULES)
             assert [row["failed"] for row in preview.values()] == [True, True, False]
