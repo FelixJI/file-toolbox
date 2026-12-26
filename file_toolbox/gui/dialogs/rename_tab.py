@@ -1,6 +1,6 @@
 """重命名 Tab:批量重命名界面(文件选择 + 操作列表 + 预览/执行)。"""
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -20,6 +20,7 @@ from file_toolbox.core.rename_template import RenameTemplateService
 from file_toolbox.gui.controllers.rename_controller import RenameController
 from file_toolbox.gui.dialogs.operation_dialog import OperationDialog
 from file_toolbox.gui.generated.ui_rename_dialog import Ui_FileRenamerDialog
+from file_toolbox.gui.rename_undo import UndoSelection, match_selection, restored_selection
 from file_toolbox.gui.task_lifecycle import cancellation_observed
 from file_toolbox.gui.workers.file_scan_worker import ScannedFile
 from file_toolbox.gui.workers.rename_worker import RenameExecuteWorker, RenamePreviewWorker
@@ -37,6 +38,7 @@ class FileRenamerDialog(OperationDialog):
         self.ui = Ui_FileRenamerDialog()
         self.ui.setupUi(self)
         self._preview_plan: Mapping[Path, PlanEntry] = {}
+        self._reselect_after_undo: set[str] = set()
         self._ready_count = 0
 
         self._controller = RenameController()
@@ -81,6 +83,8 @@ class FileRenamerDialog(OperationDialog):
         return self._preview_snapshot is not None and self._ready_count > 0
 
     def _clear_preview(self) -> None:
+        if self._reselect_after_undo:
+            self._reselect_after_undo.intersection_update(str(p) for p in self.selected_files)
         self._preview_plan = {}
         self._ready_count = 0
         super()._clear_preview()
@@ -102,7 +106,9 @@ class FileRenamerDialog(OperationDialog):
             return
         self._preview_pending = False
         snapshot = self._inputs()
-        worker = RenamePreviewWorker(self._svc, *snapshot, self._file_metadata, self)
+        worker = RenamePreviewWorker(
+            self._svc, *snapshot, self._file_metadata, self, reselect=self._reselect_after_undo
+        )
         self._requested_snapshot = snapshot
         worker.preview_ok.connect(self._on_preview_ok)
         worker.failed.connect(self._on_worker_failed)
@@ -285,6 +291,46 @@ class FileRenamerDialog(OperationDialog):
             else:
                 metadata[path] = info
         self._file_metadata = metadata
+
+    def can_undo_rename(self) -> bool:
+        return self.isEnabled() and not self._task.busy and not self._import_pending
+
+    def match_history_targets(self, targets: Iterable[Path]) -> UndoSelection:
+        """已要求重选的行不能凭后来某次撤销的同名路径重新归属。"""
+        available = (p for p in self.selected_files if str(p) not in self._reselect_after_undo)
+        return match_selection(available, targets)
+
+    def apply_history_undo(self, selection: UndoSelection, outcome: RenameResult) -> str:
+        """任务结束后才允许撤销。进度保存失败时，已完成的改名仍然生效。"""
+        selection = selection.checked(self.selected_files, outcome, self._reselect_after_undo)
+        if not selection.matched and not selection.uncertain:
+            return ""
+        self._preview_timer.stop()
+        self._preview_pending = False
+        uncertain = selection.uncertain
+        self._reselect_after_undo.update(str(p) for p in uncertain)
+        updated, count = restored_selection(
+            self.selected_files, selection, outcome.successful, self._reselect_after_undo
+        )
+        removed = len(self.selected_files) - len(updated)
+        if count:
+            # 元数据来自撤销前的文件，重新预览后再显示新路径的实际读数。
+            self._file_metadata.clear()
+            self._file_model.replace_paths(updated)
+            notice = f"已同步撤销后的 {count} 个文件。"
+            if removed:
+                notice += f"已合并 {removed} 个重复项。"
+        else:
+            self._clear_preview()
+            notice = "当前列表未更改。"
+        if uncertain:
+            notice += f"{len(uncertain)} 个入口无法核实，请核对并移除后重新选择。"
+        else:
+            notice += "请核对列表并重新预览。"
+        self.ui.preview_hint.setText(notice)
+        if uncertain:
+            notice += "\n首个无法核实的入口：" + str(uncertain[0])
+        return notice
 
     def _show_history(self) -> None:
         records = self._history.get_records("rename")

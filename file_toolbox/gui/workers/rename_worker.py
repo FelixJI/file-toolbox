@@ -36,6 +36,8 @@ class RenamePreviewWorker(QThread):
         operations: list[dict[str, object]],
         metadata: Mapping[Path, ScannedFile],
         parent: QWidget,
+        *,
+        reselect: set[str] | None = None,
     ) -> None:
         super().__init__(parent)
         self.svc = svc
@@ -43,6 +45,7 @@ class RenamePreviewWorker(QThread):
         self.sources = self.files
         self.operations = deepcopy(operations)
         self.metadata = PathMap(metadata.items())
+        self._reselect = set(reselect or ())
         self.cancellation_observed = False
 
     def cancel(self) -> None:
@@ -69,35 +72,54 @@ class RenamePreviewWorker(QThread):
         # 来源目录刚刚断开时，宽松解析会把缺失的入口当成另一个独立目录。
         return bool(conflicting_paths(names, self._cancel_check, require_existing_parent=True))
 
+    def _plan(self) -> Mapping[Path, PlanEntry] | None:
+        # 常规预览复用首次读取。无法对应到撤销记录的行须先排除，不能再用旧名查询新件。
+        initial = None
+        if not self._reselect:
+            initial = self.svc.plan_operations(self.files, self.operations, self._cancel_check)
+            if not self._may_overlap(initial):
+                return initial
+
+        unresolved = set(self._reselect)
+        available = (p for p in self.files if str(p) not in self._reselect)
+        self.sources = list(
+            unique_paths(
+                available, self._cancel_check, follow_file_links=False, unresolved=unresolved
+            )
+        )
+        if self._cancel_check():
+            return None
+        if self._reselect:
+            # 真正的重复项只留首份，待重选的原行仍占自己的位置。
+            kept = self._reselect.union(str(path) for path in self.sources)
+            self.sources = list({str(p): p for p in self.files if str(p) in kept}.values())
+        elif (
+            initial is not None
+            and len(self.sources) == len(self.files)
+            and all(
+                (entry.source_stat is None) == (str(path) in unresolved)
+                for path, entry in initial.items()
+            )
+        ):
+            return initial
+        plan = self.svc.plan_operations(
+            self.sources, self.operations, self._cancel_check, unresolved=unresolved
+        )
+        for path in plan:
+            if str(path) in self._reselect:
+                plan[path] = PlanEntry(
+                    path, PlanState.INVALID, "撤销时入口无法核实，请移除后重新选择"
+                )
+        return plan
+
     def run(self) -> None:
         try:
             valid, message = self.svc.validate_operations(self.operations)
             if not valid:
                 self.failed.emit(message)
                 return
-            plan = self.svc.plan_operations(self.files, self.operations, self._cancel_check)
-            # 确认首次来源后，清单长度和来源的可读性都有可能改变。
-            if self._may_overlap(plan):
-                unresolved: set[str] = set()
-                self.sources = list(
-                    unique_paths(
-                        self.files,
-                        self._cancel_check,
-                        follow_file_links=False,
-                        unresolved=unresolved,
-                    )
-                )
-                if self._cancel_check():
-                    return
-                if len(self.sources) != len(self.files) or any(
-                    (entry.source_stat is None) != (str(path) in unresolved)
-                    for path, entry in plan.items()
-                ):
-                    # 复核后才接回的输入留在原位置报错，不能挤占其他原件的编号。
-                    plan = self.svc.plan_operations(
-                        self.sources, self.operations, self._cancel_check, unresolved=unresolved
-                    )
-            if self._cancel_check():
+            plan = self._plan()
+            if plan is None or self._cancel_check():
                 return
             labels = source_labels(entry.disk_source or path for path, entry in plan.items())
             rows: list[tuple[list[str], None]] = []
