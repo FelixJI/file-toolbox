@@ -152,7 +152,12 @@ class PdfSortService(LoggableMixin):
             SortResult:取消保留部分结果但 success 为 False。
         """
         regex = compile_pattern(options.pattern)
-        if output is not None and len(files) > 1 and output.suffix.lower() == ".pdf":
+        if (
+            output is not None
+            and len(files) > 1
+            and output.suffix.lower() == ".pdf"
+            and not output.is_dir()
+        ):
             raise ValueError("多个文件时不支持指定单一输出文件,请指定输出目录或不使用 --output")
         sorted_files: list[SortedFile] = []
         failed: list[FailedFile] = []

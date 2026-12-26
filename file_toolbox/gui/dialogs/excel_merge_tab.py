@@ -25,6 +25,7 @@ from file_toolbox.gui.batch_mixin import FileImportMixin
 from file_toolbox.gui.controllers.excel_merge_controller import ExcelMergeController
 from file_toolbox.gui.file_models import table_model
 from file_toolbox.gui.generated.ui_excel_merge_dialog import Ui_ExcelMergeDialog
+from file_toolbox.gui.report_directory import report_directory, show_directory_hint
 from file_toolbox.gui.task_lifecycle import TaskLifecycle
 from file_toolbox.gui.workers.excel_merge_worker import ExcelMergeWorker
 
@@ -79,6 +80,8 @@ class ExcelMergeTab(QWidget, FileImportMixin):
         self.ui.btn_add_folder.clicked.connect(self._add_folder)
         self.ui.btn_clear.clicked.connect(self._clear)
         self.ui.btn_browse.clicked.connect(self._browse_outdir)
+        show_directory_hint(self.ui.edit_outdir, self.ui.btn_check_dir)
+        self.ui.btn_check_dir.clicked.connect(lambda: self._resolve_outdir(review=True))
         self.ui.btn_merge.clicked.connect(self._merge)
 
     # --- 文件管理 ---
@@ -136,17 +139,10 @@ class ExcelMergeTab(QWidget, FileImportMixin):
 
     # --- 合并 ---
 
-    def _resolve_outdir(self) -> Path:
-        """输出目录解析:输出框内容 > 上次输出目录(仍存在) > 首个源文件目录 > 当前目录。"""
-        text = self.ui.edit_outdir.text().strip()
-        if text:
-            return Path(text)
-        last = settings.get(_LAST_OUTDIR_KEY)
-        if isinstance(last, str) and last.strip() and Path(last.strip()).is_dir():
-            return Path(last.strip())
-        if self._files:
-            return self._files[0].parent
-        return Path(".")
+    def _resolve_outdir(self, *, review: bool = False) -> Path | None:
+        return report_directory(
+            self, self.ui.edit_outdir.text(), _LAST_OUTDIR_KEY, self._files, review=review
+        )
 
     def _merge(self) -> None:
         if not self._files:
@@ -157,7 +153,9 @@ class ExcelMergeTab(QWidget, FileImportMixin):
         if self._task.busy:
             return
         outdir = self._resolve_outdir()
-        output = outdir / DEFAULT_OUTPUT_NAME
+        if outdir is None:
+            return
+        output = outdir.absolute() / DEFAULT_OUTPUT_NAME
         worker = ExcelMergeWorker(
             self._svc, list(self._files), output, self._options(), parent=self
         )
@@ -197,7 +195,7 @@ class ExcelMergeTab(QWidget, FileImportMixin):
         if result.success:
             assert result.output is not None
             try:
-                settings.set(_LAST_OUTDIR_KEY, str(result.output.parent))
+                settings.set(_LAST_OUTDIR_KEY, str(result.output.parent.absolute()))
             except Exception as error:
                 _logger.warning("Excel 合并输出目录偏好保存失败: %s", error)
                 preference_warning = f"输出文件已保留,但未能记住上次输出目录: {error}"

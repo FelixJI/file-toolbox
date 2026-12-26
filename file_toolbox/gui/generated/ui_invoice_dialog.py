@@ -107,19 +107,26 @@ class Ui_InvoiceDialog:
         self.cmb_dedupe.setCurrentIndex(0)
         opt_row.addWidget(self.cmb_dedupe)
 
-        opt_row.addWidget(QLabel("输出目录:", InvoiceDialog))
+        opt_row.addStretch(1)
+        layout.addLayout(opt_row)
+
+        out_row = QHBoxLayout()
+        out_row.addWidget(QLabel("输出目录:", InvoiceDialog))
 
         self.edit_outdir = QLineEdit(InvoiceDialog)
         self.edit_outdir.setObjectName("edit_outdir")
-        self.edit_outdir.setPlaceholderText("选择或输入输出目录")
-        opt_row.addWidget(self.edit_outdir)
+        self.edit_outdir.setPlaceholderText("留空沿用上次目录，失效时用首个源文件所在目录")
+        out_row.addWidget(self.edit_outdir)
 
         self.btn_browse = QPushButton("浏览", InvoiceDialog)
         self.btn_browse.setObjectName("btn_browse")
-        opt_row.addWidget(self.btn_browse)
+        out_row.addWidget(self.btn_browse)
+        self.btn_check_dir = QPushButton("核对去向", InvoiceDialog)
+        self.btn_check_dir.setObjectName("btn_check_dir")
+        self.btn_check_dir.setToolTip("查看将使用的目录和选择依据，不写入文件")
+        out_row.addWidget(self.btn_check_dir)
 
-        opt_row.addStretch(1)
-        layout.addLayout(opt_row)
+        layout.addLayout(out_row)
 
         # ---- 操作按钮行 ----
         btn_row = QHBoxLayout()

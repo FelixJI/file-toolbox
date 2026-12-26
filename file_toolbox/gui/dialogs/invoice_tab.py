@@ -23,6 +23,7 @@ from file_toolbox.gui.batch_mixin import FileImportMixin
 from file_toolbox.gui.controllers.invoice_controller import InvoiceController
 from file_toolbox.gui.file_models import table_model
 from file_toolbox.gui.generated.ui_invoice_dialog import Ui_InvoiceDialog
+from file_toolbox.gui.report_directory import report_directory, show_directory_hint
 from file_toolbox.gui.task_lifecycle import TaskLifecycle, cancellation_observed
 from file_toolbox.gui.workers.file_scan_worker import FileScanWorker, ScannedFile, SourceWorker
 from file_toolbox.gui.workers.invoice_worker import InvoiceParseWorker
@@ -85,6 +86,8 @@ class InvoiceTab(QWidget, FileImportMixin):
         self.ui.btn_add_folder.clicked.connect(self._add_folder)
         self.ui.btn_clear.clicked.connect(self._clear)
         self.ui.btn_browse.clicked.connect(self._browse_outdir)
+        show_directory_hint(self.ui.edit_outdir, self.ui.btn_check_dir)
+        self.ui.btn_check_dir.clicked.connect(lambda: self._resolve_outdir(review=True))
         self.ui.btn_parse.clicked.connect(self._parse)
         self.ui.btn_export.clicked.connect(self._export)
 
@@ -296,21 +299,10 @@ class InvoiceTab(QWidget, FileImportMixin):
         table_model(self.ui.table).replace_rows(rows)
 
     # --- 导出 ---
-    def _resolve_outdir(self) -> Path:
-        """导出目录解析:输出框内容 > 上次导出目录(仍存在) > 首个源文件所在目录 > 当前目录。
-
-        输出框留空时不再落到 "."(GUI 双击启动时即程序目录),默认跟随上次导出
-        或源文件所在目录。
-        """
-        text = self.ui.edit_outdir.text().strip()
-        if text:
-            return Path(text)
-        last = settings.get(_LAST_OUTDIR_KEY)
-        if isinstance(last, str) and last.strip() and Path(last.strip()).is_dir():
-            return Path(last.strip())
-        if self._files:
-            return self._files[0].parent
-        return Path(".")
+    def _resolve_outdir(self, *, review: bool = False) -> Path | None:
+        return report_directory(
+            self, self.ui.edit_outdir.text(), _LAST_OUTDIR_KEY, self._files, review=review
+        )
 
     def _export(self) -> None:
         result, batch = self._result, self._result_batch
@@ -319,6 +311,9 @@ class InvoiceTab(QWidget, FileImportMixin):
             return
         try:
             outdir_path = self._resolve_outdir()
+            if outdir_path is None:
+                return
+            outdir_path = outdir_path.absolute()
             written = self._svc.export(
                 result,
                 outdir_path / "发票结果.xlsx",
