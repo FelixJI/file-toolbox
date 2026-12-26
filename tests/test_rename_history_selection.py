@@ -552,3 +552,65 @@ def test_macos_undo_cannot_treat_an_interrupted_alias_check_as_a_distinct_item(
     monkeypatch.setattr(Path, "stat", unavailable)
     result = match_selection([alias, other], [target])
     assert not result.matched and list(map(str, result.uncertain)) == [str(alias)]
+
+
+def test_undo_lock_timeout_cannot_authorize_an_arrival(session, monkeypatch):
+    window, page, history, notices = session
+    (original,), (current,) = _archive(window, "审批.txt")
+    independent = Path("其他.txt").absolute()
+    independent.write_bytes(b"230")
+    _preview(page, [current, independent])
+    held = current.rename("暂存.txt")
+    current.write_bytes(b"new")
+
+    def timeout(*args, **kwargs):
+        raise TimeoutError("撤销锁超时")
+
+    with monkeypatch.context() as locked:
+        locked.setattr(window._history, "operation_lock", timeout)
+        _undo(history())
+    assert "撤销锁超时" in notices[-1]
+    page.ui.btn_refresh_preview.click()
+    wait_page(page)
+    assert page._ready_count == 1
+    assert "移除后重新选择" in page._preview_plan[current].message
+    page.ui.btn_execute.click()
+    wait_page(page)
+    assert current.read_bytes() == b"new" and not original.exists()
+    assert held.read_text(encoding="utf-8") == "审批"
+    assert Path("归档-其他.txt").read_bytes() == b"230"
+
+
+def test_offline_alias_of_restored_destination_cannot_reselect_a_removed_file(session, monkeypatch):
+    window, page, history, notices = session
+    (original,), (current,) = _archive(window, "回单.txt")
+    original.write_bytes(b"230")
+    portal = Path("入口")
+    portal.mkdir()
+    alias = portal / ".." / original.name
+    _preview(page, [current, alias])
+    dialog = history()
+    _undo(dialog)
+    assert original.read_bytes() == b"230" and current.exists()
+    held = original.rename("暂存.txt")
+    resolve = Path.resolve
+
+    def offline(path, *args, **kwargs):
+        if str(path) == str(alias):
+            raise FileNotFoundError("目录暂时离线")
+        return resolve(path, *args, **kwargs)
+
+    with monkeypatch.context() as missing:
+        missing.setattr(Path, "resolve", offline)
+        _undo(dialog)
+    assert original.read_text(encoding="utf-8") == "回单" and not current.exists()
+    assert page.selected_files == [original, alias]
+    page.ui.list_files.setCurrentIndex(page._file_model.index(0, 0))
+    page.ui.btn_remove_files.click()
+    wait_page(page)
+    page.ui.btn_refresh_preview.click()
+    wait_page(page)
+    assert page.selected_files == [alias] and alias.samefile(original)
+    assert page._ready_count == 0 and not page.ui.btn_execute.isEnabled()
+    assert "移除后重新选择" in page._preview_plan[alias].message
+    assert held.read_bytes() == b"230"
