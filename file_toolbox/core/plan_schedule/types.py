@@ -36,6 +36,33 @@ class ScheduleOptions:
 
     default_year: int | None = None  # 日期串缺年份时使用的年份;None 表示当前年份
     cell_mode: str = CELL_INDEX  # 日期格内容:index=第几天 / name=项点名称
+    sheet: str | None = None  # 未指定时保留首个工作表
+    name_col: str | None = None
+    start_col: str | None = None
+    end_col: str | None = None
+
+
+@dataclass(frozen=True)
+class ScheduleField:
+    """一个业务字段对应的候选列(列字母、实际表头)和确认的列字母。"""
+
+    title: str
+    choices: tuple[tuple[str, str], ...]
+    selected: str | None
+
+
+@dataclass(frozen=True)
+class SchedulePreview:
+    """一次读取的取数依据和业务结果。即使当前表不可用，也保留可改选的来源。"""
+
+    sheets: tuple[str, ...]
+    sheet: str
+    header_row: int = 0
+    fields: tuple[ScheduleField, ...] = ()
+    items: tuple[PlanItem, ...] = ()
+    invalid: tuple[InvalidRow, ...] = ()
+    error_message: str = ""
+    has_formulas: bool = False
 
 
 @dataclass(frozen=True)

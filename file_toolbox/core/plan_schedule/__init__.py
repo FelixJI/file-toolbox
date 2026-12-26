@@ -14,7 +14,9 @@ from file_toolbox.core.plan_schedule.types import (
     InvalidRow,
     MonthPlan,
     PlanItem,
+    ScheduleField,
     ScheduleOptions,
+    SchedulePreview,
     ScheduleResult,
 )
 
@@ -30,6 +32,8 @@ __all__ = [
     "InvalidRow",
     "MonthPlan",
     "PlanItem",
+    "ScheduleField",
     "ScheduleOptions",
+    "SchedulePreview",
     "ScheduleResult",
 ]
