@@ -42,7 +42,7 @@ class RenameResult:
     errors: list[str] = field(default_factory=list)
     history_error: str | None = None
     cancelled: bool = False
-    unverified: list[Path] = field(default_factory=list)
+    verified_in_place: set[str] = field(default_factory=set)
 
     @property
     def count(self) -> int:
@@ -339,17 +339,21 @@ def undo_record(store: JsonHistoryStore, record_id: int) -> RenameResult:
             if file_id(source) != identities[key]:
                 raise ValueError("文件已被替换,拒绝撤销")
 
+        rejected: set[str] = set()
+
         def check_stopped(keys: Iterable[str]) -> None:
             """写入中断时只读核实后续选择，避免把已换件的路径留给下一次预览。"""
-            unknown = {str(p) for p in result.unverified}
             for key in keys:
                 source = Path(mapping[key])
-                if str(source) in unknown:
+                if key in rejected:
                     continue
                 try:
                     verify_current(source, key)
                 except (OSError, ValueError):
-                    result.unverified.append(source)
+                    rejected.add(key)
+                    result.verified_in_place.discard(str(source))
+                else:
+                    result.verified_in_place.add(str(source))
 
         pending = data.get("undo_pending")
         if pending is not None:
@@ -365,7 +369,7 @@ def undo_record(store: JsonHistoryStore, record_id: int) -> RenameResult:
                 else:
                     raise ValueError("无法确认上次撤销是否完成")
             except (OSError, ValueError) as exc:
-                result.unverified.append(new)
+                rejected.add(pending)
                 check_stopped(remaining)
                 result.errors.append(f"撤销进度不确定,请人工核对: {exc}")
                 return result
@@ -378,10 +382,11 @@ def undo_record(store: JsonHistoryStore, record_id: int) -> RenameResult:
                 try:
                     verify_current(new, old_str)
                 except (OSError, ValueError) as exc:
-                    result.unverified.append(new)
+                    rejected.add(old_str)
                     result.errors.append(f"{new} → {old}: {exc}")
                     continue
                 if os.path.lexists(old):
+                    result.verified_in_place.add(str(new))
                     result.errors.append(f"{new} → {old}: 原路径已存在: {old}")
                     continue
                 data["undo_pending"] = old_str

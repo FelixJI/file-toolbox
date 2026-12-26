@@ -1,7 +1,7 @@
 """撤销前核对改名列表中的来源，撤销后只跟随确实移动的目录项。"""
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from file_toolbox.common.file_utils import ResolvedSpellings, folded_name, path_spelling
@@ -13,26 +13,31 @@ from file_toolbox.core.rename_execution import RenameResult
 class UndoSelection:
     matched: PathMap[Path]
     uncertain: list[Path]
+    aliases: PathMap[Path] = field(default_factory=PathMap)
 
     def checked(
         self, files: list[Path], outcome: RenameResult, blocked: set[str]
     ) -> "UndoSelection":
         """未选择已撤回的原件时，旧位置的占位行不可自动接收这份原件。"""
-        unknown = {str(source) for source in outcome.unverified}
         uncertain = PathMap((p, None) for p in self.uncertain)
         claimed: set[str] = set()
         for path, source in self.matched.items():
             if source in outcome.successful:
                 claimed.add(str(outcome.successful[source]))
-            elif str(source) in unknown:
+            elif str(source) not in outcome.verified_in_place:
+                # 锁或记录读取失败时可能完全没查过来源。只让已核实仍在原处的行继续。
                 uncertain[path] = None
-        delivered = [p for p in outcome.successful.values() if str(p) not in claimed]
-        if delivered:
-            others = (p for p in files if p not in self.matched and str(p) not in blocked)
-            incoming = match_selection(others, delivered)
-            for path in (*incoming.matched, *incoming.uncertain):
+        others = (p for p in files if p not in self.matched and str(p) not in blocked)
+        incoming = match_selection(others, outcome.successful.values())
+        aliases = PathMap[Path]()
+        for path in incoming.uncertain:
+            uncertain[path] = None
+        for path, target in incoming.matched.items():
+            if str(target) in claimed and path not in uncertain:
+                aliases[path] = target
+            else:
                 uncertain[path] = None
-        return UndoSelection(self.matched, list(uncertain))
+        return UndoSelection(self.matched, list(uncertain), aliases)
 
 
 def _actual(path: Path) -> str | None:
@@ -102,12 +107,10 @@ def restored_selection(
     )
     if not changes:
         return files, 0
-    eligible = (p for p in files if p not in changes and str(p) not in blocked)
-    other = match_selection(eligible, changes.values())
     seen: set[str] = set()
     updated: list[Path] = []
     for path in files:
-        target = changes.get(path) or other.matched.get(path)
+        target = changes.get(path) or sources.aliases.get(path)
         if target is None:
             updated.append(path)
             continue
