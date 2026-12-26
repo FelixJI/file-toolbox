@@ -185,7 +185,13 @@ def _entry_spelling(path: Path, cancel_check: Callable[[], bool] | None) -> str 
     parent = path.parent.resolve(strict=True)
     if cancel_check and cancel_check():
         return None
-    name = _windows_leaf(parent / path.name) if os.name == "nt" else path.name
+    return entry_in_directory(parent, path.name)
+
+
+def entry_in_directory(parent: Path, name: str) -> str:
+    """在已核实的父目录中还原实际叶名，不跟随末端链接。"""
+    if os.name == "nt":
+        name = _windows_leaf(parent / name)
     return path_spelling(str(parent / name))
 
 

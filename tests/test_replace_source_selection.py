@@ -768,3 +768,64 @@ def test_shared_month_switch_with_multiple_names(
         assert not left.exists()
         left = a / "旧原始" / source.name
     _assert_month_replacement(left, right, independent, first, result, history, steps, service)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("withdraw", [False, True])
+def test_month_change_cannot_admit_later_reports(tmp_path, monkeypatch, reverse, withdraw):
+    monkeypatch.chdir(tmp_path)
+    april, may = Path("四月"), Path("五月")
+    entry, replacement = Path("本月"), Path("下月")
+    for month in (april, may):
+        (month / "原始").mkdir(parents=True)
+        for name in ("甲.txt", "乙.txt"):
+            (month / "原始" / name).write_bytes(b"old A" if month == april else b"old B")
+    _directory_link(entry, april.absolute())
+    _directory_link(replacement, may.absolute())
+    files = [entry / "原始" / name for name in ("甲.txt", "乙.txt")]
+    if reverse:
+        files.reverse()
+    extra = Path("另选.txt")
+    extra.write_bytes(b"old C")
+    if withdraw:
+        files.append(extra)
+    original = Path.stat
+
+    def turn(path, *args, **kwargs):
+        if (
+            path.name == files[0].name
+            and not kwargs.get("follow_symlinks", True)
+            and replacement.exists()
+        ):
+            if not withdraw:
+                info = original(path, *args, **kwargs)
+            entry.rename("原入口")
+            replacement.rename(entry)
+            if not withdraw:
+                return info
+            (april / "原始").rename(april / "旧原始")
+        return original(path, *args, **kwargs)
+
+    history = Mock()
+    service = ContentReplaceService(history)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", turn)
+        if withdraw:
+            preview = service.preview_replace(files, _RULES)
+            assert [row["failed"] for row in preview.values()] == [True, True, False]
+            assert all("变化" in preview[p]["status"] for p in files[:2])
+            versions = PathMap((p, row.get("source_stat")) for p, row in preview.items())
+            result = service.execute_replace(list(preview), _RULES, preview_stats=versions)
+        else:
+            result = service.execute_replace(files, _RULES)
+    assert not replacement.exists()
+    for path in files[:2]:
+        assert (may / "原始" / path.name).read_bytes() == b"old B"
+        assert (april / ("旧原始" if withdraw else "原始") / path.name).read_bytes() == b"old A"
+    assert extra.read_bytes() == (b"old-new C" if withdraw else b"old C")
+    assert result[:2] == (int(withdraw), int(withdraw))
+    assert len(result[2]) == 2 and all("变化" in error for error in result[2])
+    assert history.add_record.call_args.args[1]["files"] == list(map(str, files))
+    assert [p.read_bytes() for p in service._backup_dir.iterdir()] == (
+        [b"old C"] if withdraw else []
+    )

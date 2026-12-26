@@ -1,5 +1,6 @@
 """批量替换先确认本批原件，再分配写入。入口改指不能使未选择的新件成为目标。"""
 
+import contextlib
 import os
 import stat
 from collections.abc import Callable, Mapping
@@ -10,12 +11,14 @@ from pathlib import Path
 
 from file_toolbox.common.file_utils import (
     ResolvedSpellings,
+    entry_in_directory,
     path_spelling,
     resolve_selection,
     resolved_entry,
     verify_file_version,
 )
 from file_toolbox.common.path_map import PathMap
+from file_toolbox.core.batch_replace.types import PreviewBlock, PreviewVersion
 
 
 @dataclass(eq=False)
@@ -29,6 +32,8 @@ class _Source:
     key: str | None = None
     replacement: stat_result | None = None
     error: str = ""
+    blocked: PreviewBlock | None = None
+    first_entry: str | None = None
 
     @property
     def changed(self) -> bool:
@@ -103,6 +108,7 @@ class _Folder:
     link_origin: Path | None = None
     directory: stat_result | None = None
     redirected: bool = False
+    direct: bool = False
 
 
 def _is_link(info: stat_result) -> bool:
@@ -271,14 +277,20 @@ class SourceSelection:
 
     def __init__(
         self,
-        versions: Mapping[Path, stat_result | None] | None,
+        versions: Mapping[Path, PreviewVersion] | None,
         cancel_check: Callable[[], bool] | None,
     ) -> None:
         self._guarded = bool(versions)
         self._cancel_check = cancel_check
         self._rows = PathMap[_Source]()
         self._groups = PathMap[list[stat_result]](
-            (path, [info] if info is not None else []) for path, info in (versions or {}).items()
+            (path, [info] if isinstance(info, stat_result) else [])
+            for path, info in (versions or {}).items()
+        )
+        self._blocked = PathMap(
+            (path, info)
+            for path, info in (versions or {}).items()
+            if isinstance(info, PreviewBlock)
         )
 
     def _cancelled(self) -> bool:
@@ -288,7 +300,23 @@ class SourceSelection:
         # 先登记上层位置。四月和五月都可能有“档案→原始”，月份一旦
         # 改指，不能用另一种拼写引入五月，也不能吞掉独立选择的五月件。
         folders = PathMap[_Folder]()
-        if len({str(path.parent.absolute()) for path in files}) <= 1:
+        if len(files) < 2:
+            return folders
+        if len({str(path.parent.absolute()) for path in files}) == 1:
+            # 单目录也须在读取首件前固定位置。首件可复用该目录，只需核对叶名。
+            parent = files[0].parent
+            # 当前工作目录已固定，沿用逐件登记顺序和原有的取消边界。
+            if str(parent.absolute()) == str(Path.cwd()):
+                return folders
+            if self._cancelled() or all(self._groups.get(p) or p in self._blocked for p in files):
+                return folders
+            try:
+                name = path_spelling(str(parent.resolve(strict=True)))
+            except OSError:
+                return folders
+            common = _Folder(name=name, direct=name == str(parent.absolute()))
+            for path in files:
+                folders[path.parent] = common
             return folders
         anchors = PathMap[Path | None]()
         cwd = _absolute(Path.cwd())
@@ -296,7 +324,7 @@ class SourceSelection:
         parents: set[str] = set()
         for path in files:
             folder = path.parent
-            if folder in folders or self._groups.get(path):
+            if folder in folders or self._groups.get(path) or path in self._blocked:
                 continue
             folders[folder] = _Folder()
             parent = _absolute(folder).parent
@@ -412,6 +440,9 @@ class SourceSelection:
         for path in files:
             if path in self._rows:
                 continue
+            if block := self._blocked.get(path):
+                self._rows[path] = _Source(path, None, error=block.value, blocked=block)
+                continue
             if known := self._groups.get(path):
                 self._rows[path] = _Source(path, known[0])
                 continue
@@ -444,6 +475,12 @@ class SourceSelection:
                 target=target,
                 directory=folder.directory if folder else None,
             )
+            if not self._rows and origin and info and target is None and folder and folder.direct:
+                if self._cancelled():
+                    return []
+                # 叶名不可用时仍交由完整路径解析复核。
+                with contextlib.suppress(OSError):
+                    row.first_entry = entry_in_directory(Path(origin), path.name)
             if info is None and folder and folder.redirected:
                 self._lost_source(row, source)
             self._rows[path] = row
@@ -458,14 +495,15 @@ class SourceSelection:
             row.key = path_spelling(os.path.realpath(source))
         except OSError:
             row.key = str(source)
-        row.error = "选定后目录已变化，无法核对原件，请重新预览"
+        row.blocked = PreviewBlock.DIRECTORY_CHANGED
+        row.error = row.blocked.value
 
     def _resolve(self, row: _Source, phase: int, late_lookup: Callable[[Path], str] | None) -> None:
         try:
             key = (
                 late_lookup(row.path)
                 if late_lookup
-                else resolve_selection(row.path, True, self._cancel_check)
+                else row.first_entry or resolve_selection(row.path, True, self._cancel_check)
             )
         except OSError as exc:
             if late_lookup:
@@ -508,7 +546,7 @@ class SourceSelection:
         if late_lookup:
             lookups.append(late_lookup)
         for phase, lookup in enumerate(lookups, start=2):
-            missing = [row for row in sources if row.key is None]
+            missing = [row for row in sources if row.key is None and not row.blocked]
             if not missing:
                 break
             for row in missing:
@@ -527,7 +565,11 @@ class SourceSelection:
         for row in sources:
             owner = owners.get(row, row)
             # 无法回到旧件时保留单独一行。不能把仍指向新件的原拼写拿来当旧件键。
-            key = owner if owner.changed else owner.key or str(owner.path.absolute())
+            key = (
+                owner
+                if owner.changed or owner.blocked and not owner.key
+                else owner.key or str(owner.path.absolute())
+            )
             kept = first.setdefault(key, row)
             if kept is not row:
                 if row.path in self._groups:
@@ -535,14 +577,17 @@ class SourceSelection:
                 kept.share_version(owner)
         return [(row.path, row.issue) for row in first.values()]
 
-    def selected(self, path: Path) -> stat_result | None:
-        return self._rows[path].selected
+    def selected(self, path: Path) -> PreviewVersion:
+        row = self._rows[path]
+        return row.blocked or row.selected
 
     def expected(self, path: Path) -> stat_result:
         versions = self._groups.get(path)
         if self._guarded and versions is None:
             raise OSError("文件不在已确认的预览中，请重新预览")
         row = self._rows[path]
+        if row.blocked:
+            raise OSError(row.blocked.value)
         if not versions:
             if row.selected is None:
                 raise OSError("无法确认源文件版本，请重新预览")

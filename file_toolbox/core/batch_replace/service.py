@@ -34,6 +34,7 @@ from file_toolbox.core.batch_replace.types import (
     REPLACE_PARAM_RULES,
     TEXT_FORMATS,
     WORD_FORMATS,
+    PreviewVersion,
     ReplaceOperationType,
     ReplacePreview,
     count_text_matches,
@@ -198,7 +199,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         cancel_check: Callable[[], bool] | None = None,
         keep_backup: bool = True,
         *,
-        preview_stats: Mapping[Path, stat_result | None] | None = None,
+        preview_stats: Mapping[Path, PreviewVersion] | None = None,
         on_upgraded: Callable[[Mapping[Path, Path]], None] | None = None,
         on_prepared: Callable[[list[Path]], None] | None = None,
     ) -> tuple[int, int, list[str]]:
@@ -228,7 +229,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         cancel_check: Callable[[], bool] | None = None,
         keep_backup: bool = True,
         *,
-        preview_stats: Mapping[Path, stat_result | None] | None = None,
+        preview_stats: Mapping[Path, PreviewVersion] | None = None,
         on_upgraded: Callable[[Mapping[Path, Path]], None] | None = None,
         on_prepared: Callable[[list[Path]], None] | None = None,
     ) -> tuple[int, int, list[str]]:

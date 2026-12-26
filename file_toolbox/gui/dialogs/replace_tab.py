@@ -1,7 +1,6 @@
 """内容替换 Tab:批量替换 Word/Excel/txt 文档内容(简单+正则),自动备份。"""
 
 from collections.abc import Mapping
-from os import stat_result
 from pathlib import Path
 
 from PySide6.QtGui import QCloseEvent
@@ -13,7 +12,12 @@ from PySide6.QtWidgets import (
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.path_map import PathMap
 from file_toolbox.core.batch_replace import ContentReplaceService, ReplaceOperationType
-from file_toolbox.core.batch_replace.types import LEGACY_UPGRADES, ReplacePreview
+from file_toolbox.core.batch_replace.types import (
+    LEGACY_UPGRADES,
+    PreviewBlock,
+    PreviewVersion,
+    ReplacePreview,
+)
 from file_toolbox.core.office_capability import (
     format_office_brief,
     format_statuses,
@@ -82,7 +86,7 @@ class ContentReplaceDialog(OperationDialog):
     # 的变更挂起为 _preview_pending,同样等真实 finished 后重跑。
     def _clear_preview(self) -> None:
         self._confirmation_note = ""
-        self._preview_stats = PathMap[stat_result | None]()
+        self._preview_stats = PathMap[PreviewVersion]()
         super()._clear_preview()
 
     def _do_refresh_preview(self) -> None:
@@ -180,7 +184,14 @@ class ContentReplaceDialog(OperationDialog):
                 )
                 self._confirmation_note = summary
                 if failed:
-                    self._confirmation_note += "执行时会重新尝试预览失败的文件。"
+                    if any(
+                        isinstance(row.get("source_stat"), PreviewBlock) for row in result.values()
+                    ):
+                        self._confirmation_note += (
+                            "目录已变化的文件将跳过，请重新预览。其余失败项会重试。"
+                        )
+                    else:
+                        self._confirmation_note += "执行时会重新尝试预览失败的文件。"
             elif failed:
                 summary += "请检查问题文件后刷新预览。"
             else:

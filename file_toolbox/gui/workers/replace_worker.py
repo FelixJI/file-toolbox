@@ -15,7 +15,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from copy import deepcopy
-from os import stat_result
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,7 +25,7 @@ from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.office_session import ComSession
 from file_toolbox.common.operation_errors import HistorySaveError
 from file_toolbox.common.path_map import PathMap
-from file_toolbox.core.batch_replace.types import OFFICE_FORMATS
+from file_toolbox.core.batch_replace.types import OFFICE_FORMATS, PreviewVersion
 
 if TYPE_CHECKING:
     from file_toolbox.core.batch_replace import ContentReplaceService
@@ -118,14 +117,14 @@ class ReplaceExecuteWorker(_ReplaceWorker):
         keep_new_format: bool = False,
         parent: QWidget | None = None,
         *,
-        preview_stats: Mapping[Path, stat_result | None] | None = None,
+        preview_stats: Mapping[Path, PreviewVersion] | None = None,
     ) -> None:
         super().__init__(parent)
         self._svc = svc
         self._files = list(files)
         self._operations = deepcopy(operations)
         self._keep_new_format = keep_new_format
-        self._preview_stats = PathMap[stat_result | None]((preview_stats or {}).items())
+        self._preview_stats = PathMap[PreviewVersion]((preview_stats or {}).items())
         self._processed = 0
         self.cancellation_uncertain = False
         self.all_inputs_written = False
