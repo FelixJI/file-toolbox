@@ -8,15 +8,17 @@ Ui_MarkdownConvertDialog(setupUi)构建,本类只做信号连接 + 业务编排
 """
 
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QThread
+from PySide6.QtCore import Qt, QThread
 from PySide6.QtGui import QCloseEvent, QColor
 from PySide6.QtWidgets import QFileDialog, QHeaderView, QMessageBox, QWidget
 
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.core.markdown_convert import (
     SUPPORTED_SUFFIXES,
+    ConversionItem,
     ConversionResult,
     MarkdownConvertService,
 )
@@ -25,6 +27,7 @@ from file_toolbox.gui.batch_mixin import FileImportMixin
 from file_toolbox.gui.file_models import FileTableModel, table_model
 from file_toolbox.gui.generated.ui_markdown_dialog import Ui_MarkdownConvertDialog
 from file_toolbox.gui.task_lifecycle import TaskLifecycle
+from file_toolbox.gui.workers.file_scan_worker import RejoinedSources
 from file_toolbox.gui.workers.markdown_worker import MarkdownConvertWorker
 
 _FAIL_COLOR = QColor(255, 242, 204)  # 浅黄(失败行)
@@ -40,6 +43,47 @@ _HINT_XLSX = (
     "“包含正文”模式额外生成正文工作表,表格仍独立工作表。"
 )
 _logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _Attempt:
+    """本次送入 worker 的顺序。补做时只替换上次未完成的行。"""
+
+    sources: tuple[str, ...]
+    previous: tuple[ConversionItem, ...]
+
+    def merge(
+        self, items: list[ConversionItem], change: RejoinedSources | None
+    ) -> tuple[ConversionItem, ...]:
+        sources = self.sources
+        previous = self.previous
+        if change is not None:
+            # 列表可能在后台确认目录恢复后变短。仅接收属于本次选择的完整变化。
+            original = tuple(str(item.source) for item in previous) if previous else sources
+            if tuple(map(str, change.original)) != original:
+                return ()
+            retained = set(map(str, change.kept))
+            sources = tuple(name for name in sources if name in retained)
+            previous = tuple(item for item in previous if str(item.source) in retained)
+        # 缺少逐项结果时不能凭上一批推断补做范围。
+        if sources != tuple(str(item.source) for item in items):
+            return ()
+        if not previous:
+            return tuple(items)
+        updates = iter(items)
+        return tuple(next(updates) if item.retryable else item for item in previous)
+
+
+def _source_labels(paths: list[Path]) -> list[str]:
+    """只收起所有来源共有的目录前缀，保留同名文件的区别；完整路径可悬停查看。"""
+    if not paths:
+        return []
+    depth = 0
+    for parts in zip(*(path.parts[:-1] for path in paths), strict=False):
+        if len(set(parts)) != 1:
+            break
+        depth += 1
+    return [str(Path(*path.parts[depth:])) for path in paths]
 
 
 class MarkdownConvertTab(QWidget, FileImportMixin):
@@ -60,8 +104,18 @@ class MarkdownConvertTab(QWidget, FileImportMixin):
         self._svc = MarkdownConvertService(history_store=self._history)
         self._files: list[Path] = []
         self._init_import(
-            self._files, self.ui.list_files, resolved=True, check_files=True, recheck_existing=True
+            self._files,
+            self.ui.list_files,
+            full_path=True,
+            resolved=True,
+            check_files=True,
+            recheck_existing=True,
         )
+        self.ui.list_files.setTextElideMode(Qt.TextElideMode.ElideLeft)
+        self.ui.table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self._results: tuple[ConversionItem, ...] = ()
+        self._attempt: _Attempt | None = None
+        self._confirming = False
         self._connect()
         self._sync_target_ui()
 
@@ -86,7 +140,14 @@ class MarkdownConvertTab(QWidget, FileImportMixin):
         self.ui.btn_clear.clicked.connect(self._clear)
         self.ui.btn_browse.clicked.connect(self._browse_outdir)
         self.ui.btn_convert.clicked.connect(self._convert)
+        self.ui.btn_retry.clicked.connect(self._retry)
+        self.ui.chk_pending.toggled.connect(self._filter_results)
         self.ui.btn_cancel.clicked.connect(self._cancel_run)
+        self._file_model.rowsInserted.connect(self._scope_changed)
+        self._file_model.modelReset.connect(self._scope_changed)
+        self.ui.edit_outdir.textChanged.connect(self._scope_changed)
+        self.ui.cmb_excel_mode.currentIndexChanged.connect(self._scope_changed)
+        self.ui.cmb_target.currentIndexChanged.connect(self._scope_changed)
         self.ui.cmb_target.currentIndexChanged.connect(self._sync_target_ui)
 
     # --- 文件管理 ---
@@ -126,6 +187,7 @@ class MarkdownConvertTab(QWidget, FileImportMixin):
 
     def _import_busy(self, busy: bool) -> None:
         self.ui.btn_cancel.setEnabled(busy)
+        self._sync_retry()
 
     def _clear(self) -> None:
         self._invalidate_import()
@@ -161,24 +223,77 @@ class MarkdownConvertTab(QWidget, FileImportMixin):
 
     # --- 转换 ---
 
+    def _scope_changed(self) -> None:
+        self.ui.chk_pending.setChecked(False)
+        if self._results:
+            self.ui.lbl_status.setText("输入或设置已更改，下方为上次结果。")
+        self._results = ()
+        self._attempt = None
+        self._sync_retry()
+
+    def _sync_retry(self) -> None:
+        count = sum(item.retryable for item in self._results)
+        self.ui.btn_convert.setText("重新转换全部" if self._results else "开始转换")
+        self.ui.btn_retry.setText(f"只补做 {count} 项" if count else "补做未完成项")
+        enabled = count > 0 and not self._task.busy and not self._confirming
+        self.ui.btn_retry.setEnabled(enabled)
+        self.ui.chk_pending.setEnabled(enabled)
+
+    def _filter_results(self) -> None:
+        if self._results:
+            self._populate_table(ConversionResult(list(self._results)))
+
+    def _retry(self) -> None:
+        if self._task.busy or self._confirming or not self.ui.btn_retry.isEnabled():
+            return
+        previous = self._results
+        pending = [item.source for item in previous if item.retryable]
+        if not pending:
+            return
+        cancelled = sum(item.cancelled for item in previous)
+        self._confirming = True
+        self._sync_retry()
+        try:
+            answer = QMessageBox.question(
+                self,
+                "补做未完成项",
+                f"只补做 {len(pending)} 项（失败 {len(pending) - cancelled} 项，取消未完成 {cancelled} 项）？\n"
+                "请先在原位置修好文件。已成功和按规则跳过的文件不会再处理，已有输出不会被覆盖。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+        finally:
+            self._confirming = False
+            self._sync_retry()
+        # 确认框有自己的事件循环，期间可能发生清空、补件、切换选项或关闭。
+        if answer != QMessageBox.StandardButton.Yes or previous is not self._results:
+            return
+        if not self._task.busy and self.ui.btn_retry.isEnabled():
+            self._start(pending, previous)
+
     def _convert(self) -> None:
+        if self._task.busy or self._confirming:
+            return
         if not self._files:
             QMessageBox.warning(self, "提示", "请先添加 Markdown 文件")
             return
-        # 避免重复启动(重复点击不泄漏多个 worker):任务未释放或延迟关闭中一律拒绝,
-        # 不以 isRunning() 为准——排队的 finished 尚未消费时同样不能开下一轮
-        if self._task.busy:
-            return
-        text = self.ui.edit_outdir.text().strip()
-        # 输出目录留空:各源文件旁输出(None 由 service 解释)
+        self._start(list(self._files), ())
+
+    def _start(self, files: list[Path], previous: tuple[ConversionItem, ...]) -> None:
+        self.ui.chk_pending.setChecked(False)
+        self._attempt = _Attempt(tuple(map(str, files)), previous)
+        self._results = ()
+        # 只有空框才表示各源文件旁输出。目录名末尾可能包含有效的全角空格。
+        text = self.ui.edit_outdir.text()
         output_dir = Path(text) if text else None
         worker = MarkdownConvertWorker(
             self._svc,
-            list(self._files),
+            files,
             output_dir,
             self._target(),
             self._excel_mode(),
             parent=self,
+            previous=previous,
         )
         worker.progress.connect(self._on_progress)
         worker.finished_ok.connect(self._on_convert_ok)
@@ -188,7 +303,7 @@ class MarkdownConvertTab(QWidget, FileImportMixin):
         self._business_generation = self._import_generation
         self._task.track(worker, "转换 Markdown", cancel_action=self._cancel_run)
         self._set_running(True)
-        self.ui.lbl_status.setText("转换中…")
+        self.ui.lbl_status.setText("补做中…" if previous else "转换中…")
         worker.start()
 
     def _set_running(self, running: bool) -> None:
@@ -205,6 +320,7 @@ class MarkdownConvertTab(QWidget, FileImportMixin):
         ):
             w.setEnabled(not running)
         self.ui.btn_cancel.setEnabled(running)
+        self._sync_retry()
 
     def _cancel_run(self) -> None:
         if not self._cancel_active():
@@ -221,58 +337,80 @@ class MarkdownConvertTab(QWidget, FileImportMixin):
     def _on_convert_ok(self, result: ConversionResult) -> None:
         if not self._task.accepts(self.sender()):
             return
-        summary = self._summarize(result) + self._sync_rechecked_sources()
+        # 同步复核清单会重置列表模型。先保留本次计划，用户主动更改过的计划则已失效。
+        attempt = self._attempt
+        worker = self.sender()
+        change = worker.rejoined if isinstance(worker, MarkdownConvertWorker) else None
+        notice = self._sync_rechecked_sources()
+        covered = isinstance(worker, MarkdownConvertWorker) and worker.already_handled
+        summary = (
+            "待补来源均已处理，未新增文件。" if covered else self._summarize(result)
+        ) + notice
         self._task.report_result(
             self.sender(),
             summary,
-            success=result.success,
+            success=result.success or covered,
             cancelled=result.cancelled,
             partial=any(i.output is None and not i.skipped for i in result.items),
         )
         if not self._accept_business_result():
             return
         self.ui.btn_cancel.setEnabled(False)
-        self._populate_table(result)
+        self._results = attempt.merge(result.items, change) if attempt is not None else ()
+        if attempt is not None and attempt.previous:
+            summary = "本次补做 · " + summary
+        self._populate_table(ConversionResult(list(self._results)) if self._results else result)
         self.ui.lbl_status.setText(summary)
-        outputs = [item.output for item in result.items if item.output is not None]
         if self._task.close_pending:
             return
+        if any(item.retryable for item in self._results):
+            summary += "\n勾选“只看未完成”核对来源，修好原文件后即可补做。"
         if result.cancelled:
-            details = "\n".join(str(p) for p in outputs)
             QMessageBox.warning(
-                self, "转换已取消", summary + "\n" + details + "\n源文件均未被修改。"
+                self, "转换已取消", summary + "\n源文件未修改，已完成的输出保留在结果表中。"
             )
-        elif result.success:
+        elif result.success or covered:
             QMessageBox.information(self, "转换完成", summary)
+        elif result.items and all(item.skipped for item in result.items):
+            QMessageBox.information(self, "本批已跳过", summary)
         else:
-            QMessageBox.warning(self, "部分失败", summary)
+            QMessageBox.warning(self, "转换失败", summary)
 
     def _summarize(self, result: ConversionResult) -> str:
         """结果摘要:成功/跳过/失败计数;取消时前缀“已取消”。"""
         ok = sum(1 for i in result.items if i.output is not None and not i.skipped)
-        skipped = sum(1 for i in result.items if i.skipped)
-        failed = len(result.items) - ok - skipped
+        skipped = sum(1 for i in result.items if i.skipped and not i.cancelled)
+        pending = sum(i.cancelled for i in result.items)
+        failed = len(result.items) - ok - skipped - pending
         parts = [f"成功 {ok}"]
         if skipped:
             parts.append(f"跳过 {skipped}")
         if failed:
             parts.append(f"失败 {failed}")
+        if pending:
+            parts.append(f"未完成 {pending}")
         base = "、".join(parts)
         return f"已取消:{base}" if result.cancelled else f"转换完成:{base}"
 
     def _populate_table(self, result: ConversionResult) -> None:
-        """结果表格:每个源文件一行;失败行浅黄,跳过行状态“已跳过”。"""
-        rows: list[tuple[list[str], bool]] = []
-        for item in result.items:
-            if item.skipped:
-                rows.append(([item.source.name, "已跳过", "—", item.error], False))
-            elif item.output is not None:
-                rows.append(([item.source.name, "成功", str(item.output), ""], False))
+        """逐项显示真实去向，失败和取消未完成项标黄。"""
+        sources = [item.source for item in result.items]
+        paths: list[Path] = []
+        rows: list[tuple[list[str], QColor | None]] = []
+        only_pending = self.ui.chk_pending.isChecked()
+        for label, item in zip(_source_labels(sources), result.items, strict=True):
+            if only_pending and not item.retryable:
+                continue
+            paths.append(item.source)
+            if item.output is not None:
+                rows.append(([label, "成功", str(item.output), ""], None))
+            elif item.cancelled:
+                rows.append(([label, "未完成", "—", item.error], _FAIL_COLOR))
+            elif item.skipped:
+                rows.append(([label, "已跳过", "—", item.error], None))
             else:
-                rows.append(([item.source.name, "失败", "—", item.error], True))
-        table_model(self.ui.table).replace_rows(
-            [(values, _FAIL_COLOR if failed else None) for values, failed in rows]
-        )
+                rows.append(([label, "失败", "—", item.error], _FAIL_COLOR))
+        table_model(self.ui.table).replace_rows(rows, paths=paths)
 
     def _on_history_warning(self, msg: str) -> None:
         self._task.report_warning(self.sender(), msg)
@@ -284,6 +422,8 @@ class MarkdownConvertTab(QWidget, FileImportMixin):
         if not self._accept_business_result():
             return
         self.ui.btn_cancel.setEnabled(False)
+        if self._attempt is not None and self._attempt.previous:
+            msg += "\n未收到完整结果，请先核对输出目录，再选择需要处理的文件。"
         self.ui.lbl_status.setText("转换失败")
         if not self._task.close_pending:
             QMessageBox.critical(self, "转换失败", msg)
@@ -292,6 +432,7 @@ class MarkdownConvertTab(QWidget, FileImportMixin):
         """结果不释放线程;只消费当前 worker 的真实 finished,恢复按钮/续接关闭。"""
         if not self._task.finish(self.sender()):
             return
+        self._attempt = None
         self._set_running(False)
         # _set_running 会无条件恢复模式控件;Word 目标下须重新禁用 Excel 模式
         self._sync_target_ui()
@@ -300,6 +441,8 @@ class MarkdownConvertTab(QWidget, FileImportMixin):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """协作取消后异步等待 finished,保留窗口及正在写入的线程。"""
+        if self._confirming:
+            self._scope_changed()
         if self._task.defer_close(event):
             self.ui.lbl_status.setText("正在等待转换安全结束,完成后自动关闭…")
             return

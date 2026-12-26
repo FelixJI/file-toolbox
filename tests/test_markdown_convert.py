@@ -284,6 +284,7 @@ def test_cancel_at_commit_boundary_keeps_no_partial_output(tmp_path, monkeypatch
     assert len(saved) == 1
     assert result.items[0].skipped and "未写出输出" in result.items[0].error
     assert result.items[1].skipped and "未处理" in result.items[1].error
+    assert all(item.cancelled and item.retryable for item in result.items)
     assert not any(tmp_path.glob("*.xlsx"))  # 提交前取消不落半成品
 
 
@@ -387,3 +388,26 @@ def test_history_failure_wrapped_but_result_preserved(tmp_path):
         assert (tmp_path / "a.xlsx").is_file()
     finally:
         store.add_record = original  # type: ignore[method-assign]
+
+
+def test_retry_only_unfinished_sources_after_mixed_cancel(tmp_path):
+    files = [
+        _md(tmp_path, "正文.md", "只有正文"),
+        _md(tmp_path, "损坏.md", "待修复"),
+        _md(tmp_path, "完成.md", MD_FULL),
+        _md(tmp_path, "末件.md", MD_FULL),
+    ]
+    files[1].write_bytes(b"\xff\x81")
+    result = MarkdownConvertService().convert(
+        files, None, target="xlsx", cancel_check=lambda: files[2].with_suffix(".xlsx").exists()
+    )
+    assert result.cancelled
+    skipped, failed, done, pending = result.items
+    assert skipped.skipped and not skipped.cancelled
+    assert pending.cancelled and pending.skipped
+    assert failed.error and not failed.cancelled and not failed.skipped
+    assert done.output == files[2].with_suffix(".xlsx")
+    # 用户可见的错误和提示不参与补做范围判定。
+    pending.error = skipped.error
+    failed.error = "已跳过"
+    assert [item.source for item in result.items if item.retryable] == [files[1], files[3]]

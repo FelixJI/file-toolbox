@@ -138,11 +138,12 @@ def expand_files(
     directory: Path | None,
     recursive: bool,
     *,
+    include: Callable[[Path], bool] | None = None,
     on_duplicate: Callable[[Path, Path], None] | None = None,
     follow_file_links: bool = True,
     unresolved: set[str] | None = None,
 ) -> list[Path]:
-    """扩展文件列表:合并显式 files 与 directory(可选递归),去重并保持顺序。"""
+    """合并文件与目录。先按入口筛选，再保留每个来源的首个可处理路径。"""
     result: list[Path] = list(files)
     if directory:
         if recursive:
@@ -156,9 +157,10 @@ def expand_files(
             )
         else:
             result.extend(p for p in directory.iterdir() if p.is_file())
+    candidates = filter(include, result) if include is not None else result
     return list(
         unique_paths(
-            result,
+            candidates,
             on_duplicate=on_duplicate,
             follow_file_links=follow_file_links,
             unresolved=unresolved,
