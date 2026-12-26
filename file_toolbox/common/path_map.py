@@ -30,3 +30,7 @@ class PathMap[T](MutableMapping[Path, T]):
 
     def __len__(self) -> int:
         return len(self._entries)
+
+    def clear(self) -> None:
+        # MutableMapping 默认循环 popitem，每次从头扫描，清空大批导入时会阻塞页面。
+        self._entries.clear()

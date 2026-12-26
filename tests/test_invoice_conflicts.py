@@ -502,3 +502,25 @@ def test_corrected_group_does_not_reuse_old_conflict_or_mark():
     assert not any(i.review_reason for i in marked)
     kept, _ = dedupe_invoices([right], DEDUPE)
     assert not kept[0].is_duplicate
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_similar_windows_folders_label_pending_invoices_and_errors(tmp_path, reverse):
+    folders = ["İ", "i\u0307"]
+    sources = [
+        _xml(tmp_path / d / "甲.xml", total=value)
+        for d, value in zip(folders, ("1130.00", "2260.00"), strict=True)
+    ]
+    broken = [tmp_path / d / "坏件.xml" for d in folders]
+    for path in broken:
+        path.write_text("损坏", encoding="utf-8")
+    inputs = [*sources, *broken]
+    if reverse:
+        inputs.reverse()
+        folders.reverse()
+    result = InvoiceService().parse_files(inputs, dedupe_strategy=MARK)
+    assert [i.source_file for i in result.pending] == [f"{d}/甲.xml" for d in folders]
+    assert [i.file for i in result.failed] == [f"{d}/坏件.xml" for d in folders]
+    reason = result.pending[0].review_reason
+    assert "İ/甲.xml=1130.00" in reason and "i\u0307/甲.xml=2260.00" in reason
+    assert str(tmp_path) not in reason

@@ -671,3 +671,55 @@ def test_upgrade_refresh_tracks_only_published_paths_and_keeps_other_inputs(work
     assert [cell(page.ui.table_preview, i, 0) for i in (0, 1)] == [modern.name, second.name]
     assert any("目标文件已存在" in body for _, body in messages)
     assert conflict.read_bytes() == b"original"
+
+
+def test_format_upgrade_drops_rejoined_alias_before_legacy_path_disappears(workspace, monkeypatch):
+    open_page, _ = workspace
+    page, _ = open_page(ContentReplaceDialog, ("甲", True), ("乙", True))
+    source, other = Path("月报.xls"), Path("保留.xls")
+    source.write_bytes(b"old")
+    other.write_bytes(b"other")
+    Path("入口").mkdir()
+    alias = Path("入口") / ".." / source
+    modern = alias.with_suffix(".xlsx")
+    existing = other.with_suffix(".xlsx")
+    existing.write_bytes(b"keep")
+    initial = [alias, source, other]
+
+    # 仅模拟首次离线预览，执行阶段入口已经指向月报。
+    def preview(paths, *_args, **_kwargs):
+        return {
+            p: {
+                "status": "准备就绪",
+                "match_count": 1,
+                "estimated": True,
+                "source_stat": None if paths == initial and p == alias else p.stat(),
+            }
+            for p in paths
+        }
+
+    def upgrade(paths, *_args, **_kwargs):
+        assert paths == [alias, other]
+        alias.rename(modern)
+        return {
+            "success_count": 1,
+            "total_replacements": 1,
+            "errors": ["保留.xls 目标已存在"],
+            "upgraded": {alias: modern},
+        }
+
+    monkeypatch.setattr(page._svc, "preview_replace", preview)
+    monkeypatch.setattr(page._svc._excel_handler, "batch_replace", upgrade)
+    page.selected_files = initial
+    page.ui.chk_keep_new_format.setChecked(True)
+    page.ui.btn_simple_replace.click()
+    wait_page(page)
+    page.ui.btn_execute.click()
+    wait_page(page)
+    assert page.selected_files == [modern, other]
+    assert existing.read_bytes() == b"keep"
+    source.write_bytes(b"another report")
+    page.ui.btn_refresh_preview.click()
+    wait_page(page)
+    assert list(page._preview_stats) == [modern, other]
+    assert source.read_bytes() == b"another report"

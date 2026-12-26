@@ -1,6 +1,7 @@
 """文件扫描及元数据分批交付；没有 QWidget/模型跨线程写入。"""
 
 import logging
+import os
 import stat
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -11,7 +12,15 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QWidget
 
-from file_toolbox.common.file_utils import format_file_size, is_pdf_staging_dir
+from file_toolbox.common.file_utils import (
+    DuplicateInputs,
+    InputPaths,
+    format_file_size,
+    is_pdf_staging_dir,
+    resolve_selection,
+    unique_paths,
+)
+from file_toolbox.common.source_labels import source_labels
 
 
 @dataclass(frozen=True)
@@ -30,6 +39,51 @@ class ScannedFile:
             modified = "未知"
             error = f"修改时间不可用: {exc}"
         return cls(path, format_file_size(info.st_size), modified, error)
+
+
+@dataclass(frozen=True)
+class RejoinedSources:
+    """在当前列表中仍匹配原批次时，才可用复核后的首选来源替换它。"""
+
+    original: list[Path]
+    kept: list[Path]
+    example: tuple[Path, Path]
+
+    def notice(self) -> str:
+        duplicate, first = self.example
+        labels = source_labels(self.example)
+        count = len(self.original) - len(self.kept)
+        detail = f"保留 {labels[first]}，忽略 {labels[duplicate]}"
+        if count > 1:
+            detail = "例如" + detail
+        return f"跳过 {count} 个重复输入（{detail}）"
+
+
+class SourceWorker(QThread):
+    """合表、文档转换和 PDF 排序在读取前再核对跨批次恢复的别名。"""
+
+    def __init__(self, files: list[Path], parent: QWidget | None) -> None:
+        super().__init__(parent)
+        self._files = list(files)
+        self._unresolved: set[str] = set()
+        self.rejoined: RejoinedSources | None = None
+
+    def _recheck_sources(self, cancel_check: Callable[[], bool] | None = None) -> None:
+        if len(self._files) < 2:
+            return
+        duplicates = DuplicateInputs()
+        kept = list(
+            unique_paths(
+                self._files,
+                cancel_check,
+                on_duplicate=duplicates.record,
+                unresolved=self._unresolved,
+            )
+        )
+        example = next(iter(duplicates), None)
+        if example is not None and not (cancel_check and cancel_check()):
+            self.rejoined = RejoinedSources(self._files, kept, example)
+            self._files = kept
 
 
 class FileScanWorker(QThread):
@@ -60,6 +114,9 @@ class FileScanWorker(QThread):
         self.check_files = check_files
         self.metadata = metadata
         self.deduplicate = True
+        self.follow_file_links = True
+        self.recheck_existing = False
+        self.rejoined: RejoinedSources | None = None
         self.expand_folders = False
         self.cancel_requested = False
         self.cancellation_observed = False
@@ -86,7 +143,10 @@ class FileScanWorker(QThread):
                 if self._stopping():
                     return
                 try:
-                    if path.is_dir():
+                    is_folder = path.is_dir()
+                    if self._stopping():
+                        return
+                    if is_folder:
                         yield from path.iterdir()
                     else:
                         yield path
@@ -109,11 +169,11 @@ class FileScanWorker(QThread):
     def _directory_error(self, error: OSError) -> None:
         self._report_error(str(error))
 
-    def _key(self, path: Path) -> Path | None:
+    def _key(self, path: Path) -> str | None:
         if not self.resolved or not self.deduplicate:
-            return path
+            return os.path.normcase(path)
         try:
-            return path.resolve()
+            return resolve_selection(path, self.follow_file_links, self._stopping)
         except OSError as exc:
             self._report_error(f"{path}: {exc}")
             return None
@@ -141,26 +201,58 @@ class FileScanWorker(QThread):
     def run(self) -> None:
         pending: list[ScannedFile] = []
         try:
-            seen: set[Path] = set()
+            seen = InputPaths(self._stopping)
+            kept: list[Path] = []
+            example: tuple[Path, Path] | None = None
             for path in self.existing if self.deduplicate else ():
                 if self._stopping():
                     return
-                seen.add(self._key(path) or path)
-            for path in self._candidates():
+                key = self._key(path)
                 if self._stopping():
+                    return
+                first = seen.remember(path, key)
+                if self.recheck_existing:
+                    if first is None:
+                        kept.append(path)
+                    elif example is None:
+                        example = path, first
+            if self._stopping():
+                return
+            if example:
+                self.rejoined = RejoinedSources(self.existing, kept, example)
+            candidates = self._candidates()
+            while not self._stopping():
+                candidate = next(candidates, None)
+                if candidate is None or self._stopping():
                     break
-                if not self.supported(path):
+                path = candidate
+                if not self.supported(path) or self._stopping():
                     continue
                 key = self._key(path)
-                if key is None or key in seen:
+                if self._stopping():
+                    break
+                if key is None:
+                    # 改名和替换接受手选的失效路径，保留该行和错误，便于定位原件。
+                    if (
+                        self.check_files
+                        or self.folder is not None
+                        or self.expand_folders
+                        or not self.metadata
+                    ):
+                        continue
+                    item: ScannedFile | None = ScannedFile(path, error=self.last_error)
+                elif seen.remember_duplicate(path, key) or self._stopping():
                     continue
-                item = self._read_file(path)
+                else:
+                    item = self._read_file(path)
                 if self._stopping():
                     break
                 if item is None:
                     continue
-                if self.deduplicate:
-                    seen.add(key)
+                if self.deduplicate and seen.remember(path, key) is not None:
+                    continue
+                if self._stopping():
+                    break
                 pending.append(item)
                 if len(pending) == 64:
                     self._deliver(pending)

@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from file_toolbox.common.history import JsonHistoryStore
+from file_toolbox.common.path_map import PathMap
 from file_toolbox.core.batch_pdf import PDFGeneratorService
 from file_toolbox.core.batch_pdf.constants import (
     DPI_DEFAULT,
@@ -108,7 +109,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
         self.ui = Ui_PDFGeneratorDialog()
         self.ui.setupUi(self)
         self._pdf_preview_pending = False
-        self._pdf_metadata_rows: dict[Path, int] = {}
+        self._pdf_metadata_rows = PathMap[int]()
         self._sort_outputs: dict[int, tuple[Path, PdfFileVersion | None]] = {}
         self._sort_selection_revision = 0
         self._sort_batch = object()
@@ -577,7 +578,9 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
             True,
             self,
         )
-        self._pdf_metadata_rows = {path: row for row, path in enumerate(self.selected_files)}
+        self._pdf_metadata_rows = PathMap(
+            (path, row) for row, path in enumerate(self.selected_files)
+        )
         worker.batch.connect(self._on_pdf_metadata)
         worker.failed.connect(self._on_import_error)
         worker.finished.connect(self._on_pdf_metadata_finished)
@@ -592,7 +595,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
             or self._task.close_pending
         ):
             return
-        self._file_metadata.update({i.path: i for i in batch})
+        self._file_metadata.update((i.path, i) for i in batch)
         model = table_model(self.ui.table_files)
         changed = []
         for item in batch:
@@ -601,7 +604,7 @@ class PDFGeneratorDialog(QDialog, BatchDialogMixin):
                 row is not None
                 and row < len(model.rows)
                 and row < len(self.selected_files)
-                and self.selected_files[row] == item.path
+                and self.selected_files[row].parts == item.path.parts
             ):
                 model.rows[row][0][2] = item.size
                 changed.append(row)

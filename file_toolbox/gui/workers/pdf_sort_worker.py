@@ -15,16 +15,17 @@ from collections.abc import Mapping
 from functools import partial
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QWidget
 
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.operation_errors import HistorySaveError
-from file_toolbox.core.pdf_sort import PdfSortService, SortOptions
+from file_toolbox.core.pdf_sort import SORTED_MARKER, PdfSortService, SortOptions
 from file_toolbox.core.pdf_sort.types import FilePlan, PdfFileVersion
+from file_toolbox.gui.workers.file_scan_worker import SourceWorker
 
 
-class PdfSortPreviewWorker(QThread):
+class PdfSortPreviewWorker(SourceWorker):
     """只读预览，沿用排序页的 TaskLifecycle；绝不调用执行接口。"""
 
     progress = Signal(int, int, str)
@@ -39,16 +40,20 @@ class PdfSortPreviewWorker(QThread):
         versions: Mapping[Path, PdfFileVersion],
         parent: QWidget,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(files, parent)
         self._svc = svc
-        self._files = files
         self._options = options
         self._versions = versions
 
     def run(self) -> None:
         try:
+            self._recheck_sources()
             plans, failed = self._svc.plan_pages(
-                self._files, self._options, self.progress.emit, expected_versions=self._versions
+                self._files,
+                self._options,
+                self.progress.emit,
+                expected_versions=self._versions,
+                unresolved=self._unresolved,
             )
         except Exception as error:
             self.failed.emit(str(error))
@@ -56,7 +61,7 @@ class PdfSortPreviewWorker(QThread):
             self.finished_ok.emit(plans, failed)
 
 
-class PdfSortWorker(QThread, LoggableMixin):
+class PdfSortWorker(SourceWorker, LoggableMixin):
     """PDF 排序后台线程。
 
     用法(主线程):
@@ -83,9 +88,8 @@ class PdfSortWorker(QThread, LoggableMixin):
         expected_versions: Mapping[Path, PdfFileVersion] | None = None,
         approved_plans: Mapping[Path, FilePlan] | None = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(files, parent)
         self._svc = svc
-        self._files = list(files)
         self._output = output
         self._options = options
         self._cancel = False
@@ -102,7 +106,15 @@ class PdfSortWorker(QThread, LoggableMixin):
     def run(self) -> None:  # noqa: D401 (QThread 命名)
         """worker 入口(在后台线程执行)。"""
         try:
+            self._recheck_sources(self._cancel_check)
             self.logger.info("PDF 排序 worker 开始 files=%d", len(self._files))
+            output = self._output
+            if self.rejoined:
+                if self._expected_versions is not None or self._approved_plans is not None:
+                    raise ValueError("输入已变为重复来源，请重新预览后排序。")
+                # 选择多份时传入的是目录。去重为一份后仍须写到该目录内。
+                if len(self._files) == 1 and output is not None:
+                    output = output / f"{self._files[0].stem}{SORTED_MARKER}.pdf"
             sort = self._svc.sort
             if self._expected_versions is not None or self._approved_plans is not None:
                 sort = partial(
@@ -113,9 +125,10 @@ class PdfSortWorker(QThread, LoggableMixin):
             result = sort(
                 self._files,
                 self._options,
-                output=self._output,
+                output=output,
                 progress_callback=lambda c, t, m: self.progress.emit(c, t, m),
                 cancel_check=self._cancel_check,
+                unresolved=self._unresolved,
             )
             self.logger.info(
                 "PDF 排序 worker 完成 files=%d cancelled=%s",

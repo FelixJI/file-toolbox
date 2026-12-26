@@ -4,7 +4,7 @@ import contextlib
 import gc
 import shutil
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
 from os import stat_result
 from pathlib import Path
@@ -12,22 +12,29 @@ from tempfile import TemporaryDirectory
 from typing import Any, ClassVar
 
 from file_toolbox.common.base_operation import BaseOperationService
-from file_toolbox.common.file_utils import format_file_size, unique_paths, verify_file_version
+from file_toolbox.common.file_utils import (
+    format_file_size,
+    resolved_input,
+    verify_file_version,
+)
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.op_schema import regex_replacement_error, validate_params
 from file_toolbox.common.operation_errors import preserve_history_result
+from file_toolbox.common.path_map import PathMap
 from file_toolbox.common.paths import get_backup_dir
 from file_toolbox.core.batch_replace.file_converter import FileConverterService
 from file_toolbox.core.batch_replace.handlers.excel_handler import ExcelHandler
 from file_toolbox.core.batch_replace.handlers.text_handler import TextHandler
 from file_toolbox.core.batch_replace.handlers.word_handler import WordHandler
+from file_toolbox.core.batch_replace.selection import SourceSelection
 from file_toolbox.core.batch_replace.types import (
     EXCEL_FORMATS,
     OFFICE_FORMATS,
     REPLACE_PARAM_RULES,
     TEXT_FORMATS,
     WORD_FORMATS,
+    PreviewVersion,
     ReplaceOperationType,
     ReplacePreview,
     count_text_matches,
@@ -108,15 +115,21 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         files: list[Path],
         operations: list[dict[str, Any]],
         cancel_check: Callable[[], bool] | None = None,
-    ) -> dict[Path, ReplacePreview]:
+    ) -> PathMap[ReplacePreview]:
         """逐个预览，失败与无匹配分开报告。预览不修改源文件。"""
         with self._operation():
             error = self._rules_error(files, operations) if operations else ""
-            result: dict[Path, ReplacePreview] = {}
+            result = PathMap[ReplacePreview]()
             office = False
             try:
-                for path in unique_paths(files, cancel_check):
-                    result[path] = self._preview_file(path, operations, error)
+                # 读正文之前先确定整批来源，避免预览前一项时补回的入口重复计数。
+                observed = SourceSelection(None, cancel_check)
+                for path, issue in observed.select(files):
+                    if cancel_check and cancel_check():
+                        break
+                    if issue and not error and observed.selected(path) is None:
+                        issue = self._source_error(path) or issue
+                    result[path] = self._preview_file(path, operations, error or issue, observed)
                     office |= result[path]["estimated"]
             finally:
                 if office:
@@ -125,7 +138,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
             return result
 
     def _preview_file(
-        self, path: Path, operations: list[dict[str, Any]], error: str
+        self, path: Path, operations: list[dict[str, Any]], error: str, observed: SourceSelection
     ) -> ReplacePreview:
         row = ReplacePreview(
             match_count=0,
@@ -136,6 +149,8 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
             estimated=path.suffix.lower() in OFFICE_FORMATS,
             unchanged=False,
         )
+        if selected := observed.selected(path):
+            row["source_stat"] = selected
         try:
             if error:
                 row["status"] = f"❌ {error}"
@@ -143,6 +158,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
             error = self._source_error(path)
             try:
                 info = path.stat()
+                verify_file_version(observed.expected(path), info, "选定后文件已变化，请重新预览")
                 row["file_size"] = format_file_size(info.st_size)
             except OSError:
                 if not error:
@@ -183,8 +199,9 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         cancel_check: Callable[[], bool] | None = None,
         keep_backup: bool = True,
         *,
-        preview_stats: dict[Path, stat_result] | None = None,
-        on_upgraded: Callable[[dict[Path, Path]], None] | None = None,
+        preview_stats: Mapping[Path, PreviewVersion] | None = None,
+        on_upgraded: Callable[[Mapping[Path, Path]], None] | None = None,
+        on_prepared: Callable[[list[Path]], None] | None = None,
     ) -> tuple[int, int, list[str]]:
         """只处理每个输入一次，返回成功文件数、替换次数和逐项错误。"""
         with self._operation():
@@ -198,6 +215,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
                     keep_backup,
                     preview_stats=preview_stats,
                     on_upgraded=on_upgraded,
+                    on_prepared=on_prepared,
                 )
             finally:
                 self.converter.cleanup_temp_files()
@@ -211,8 +229,9 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         cancel_check: Callable[[], bool] | None = None,
         keep_backup: bool = True,
         *,
-        preview_stats: dict[Path, stat_result] | None = None,
-        on_upgraded: Callable[[dict[Path, Path]], None] | None = None,
+        preview_stats: Mapping[Path, PreviewVersion] | None = None,
+        on_upgraded: Callable[[Mapping[Path, Path]], None] | None = None,
+        on_prepared: Callable[[list[Path]], None] | None = None,
     ) -> tuple[int, int, list[str]]:
         if not files:
             return 0, 0, ["文件列表为空"]
@@ -224,7 +243,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         if error_msg:
             return 0, 0, [error_msg]
 
-        observed = preview_stats or {}
+        observed = SourceSelection(preview_stats, cancel_check)
         success_count = 0
         total_replacements = 0
         errors: list[str] = []
@@ -232,11 +251,21 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         def is_cancelled() -> bool:
             return bool(cancel_check and cancel_check())
 
-        # 在访问文件和进入各批次前响应取消。预览、备份、进度和历史使用同一组输入。
-        files = list(unique_paths(files, cancel_check))
-        if not files:
+        def late_lookup(path: Path) -> str:
+            # 两次解析仍离线的路径，在检查写入条件时也可能刚好接回。
+            if error := self._source_error(path):
+                raise OSError(error)
+            if is_cancelled():
+                raise InterruptedError("已取消")
+            try:
+                return resolved_input(path)
+            except OSError as exc:
+                raise OSError(f"无法确认文件路径: {exc}") from exc
+
+        inputs = observed.select(files, late_lookup)
+        if not inputs:
             return 0, 0, []  # 首项之前已取消，不生成空历史。
-        total_files = len(files)
+        files = []
         processed = 0
 
         def progress(done: int) -> None:
@@ -249,12 +278,12 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         docx_files: list[Path] = []
         xlsx_files: list[Path] = []
         text_files: list[Path] = []
-        for file_path in files:
+        for file_path, issue in inputs:
             if is_cancelled():
                 return 0, 0, errors
-            if error := self._source_error(file_path):
+            files.append(file_path)
+            if error := issue or self._source_error(file_path):
                 errors.append(f"{file_path}: {error}")
-                progress(processed + 1)
                 continue
             suffix = file_path.suffix.lower()
             if suffix in WORD_FORMATS:
@@ -263,6 +292,12 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
                 xlsx_files.append(file_path)
             else:
                 text_files.append(file_path)
+
+        total_files = len(files)
+        if on_prepared is not None:
+            on_prepared(list(files))
+        for done in range(1, len(errors) + 1):
+            progress(done)
 
         def prepare_write(path: Path) -> bool:
             if is_cancelled():
@@ -282,7 +317,7 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
                     file_path,
                     operations,
                     before_commit=prepare_write,
-                    preview_stat=observed.get(file_path),
+                    preview_stat=observed.expected(file_path),
                 )
                 if count is None:
                     break
@@ -300,13 +335,13 @@ class ContentReplaceService(BaseOperationService, LoggableMixin):
         ):
             if not group or is_cancelled():
                 continue
-            ready: dict[Path, stat_result] = {}
+            ready = PathMap[stat_result]()
             for file_path in group:
                 try:
                     if is_cancelled():
                         break
                     before_backup = file_path.stat()
-                    verify_file_version(observed.get(file_path), before_backup)
+                    verify_file_version(observed.expected(file_path), before_backup)
                     if not prepare_write(file_path):
                         break
                     ready[file_path] = before_backup

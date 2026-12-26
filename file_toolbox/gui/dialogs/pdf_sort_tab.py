@@ -15,6 +15,7 @@ from PySide6.QtWidgets import QFileDialog, QMessageBox, QPushButton, QWidget
 
 from file_toolbox.common import settings
 from file_toolbox.common.history import JsonHistoryStore
+from file_toolbox.common.path_map import PathMap
 from file_toolbox.core.pdf_sort import (
     SORTED_MARKER,
     SUPPORTED_SUFFIXES,
@@ -46,18 +47,18 @@ class _PreviewInput:
     versions: tuple[PdfFileVersion | None, ...]
     options: SortOptions
 
-    def known_versions(self) -> dict[Path, PdfFileVersion]:
-        return {
-            path: version
+    def known_versions(self) -> PathMap[PdfFileVersion]:
+        return PathMap(
+            (path, version)
             for path, version in zip(self.files, self.versions, strict=True)
             if version is not None
-        }
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class _ApprovedPreview:
     inputs: _PreviewInput
-    plans: dict[Path, FilePlan]
+    plans: PathMap[FilePlan]
 
 
 class PdfSortTab(QWidget, FileImportMixin):
@@ -79,7 +80,9 @@ class PdfSortTab(QWidget, FileImportMixin):
         self._preview_displayed = False
         self._preview_request: _PreviewInput | None = None
         self._approved_preview: _ApprovedPreview | None = None
-        self._init_import(self._files, self.ui.list_files, resolved=True, check_files=True)
+        self._init_import(
+            self._files, self.ui.list_files, resolved=True, check_files=True, recheck_existing=True
+        )
         self._scan_cancel = QPushButton("取消扫描", self)
         layout = self.layout()
         assert layout is not None
@@ -134,7 +137,11 @@ class PdfSortTab(QWidget, FileImportMixin):
         return bool(self._files) and not self._same_handoff(path, batch)
 
     def _same_handoff(self, path: Path, batch: object) -> bool:
-        return self._handoff_batch is batch and self._files == [path]
+        return (
+            self._handoff_batch is batch
+            and len(self._files) == 1
+            and self._files[0].parts == path.parts
+        )
 
     def accept_handoff(self, path: Path, batch: object) -> None:
         """提交已由主窗口复核的输入；不扫描、不预览、不执行。"""
@@ -262,8 +269,18 @@ class PdfSortTab(QWidget, FileImportMixin):
             if not self._task.closing and self._business_generation == self._import_generation:
                 self.ui.lbl_status.setText("输入或选项已变更，请重新预览。")
             return
+        notice = self._sync_rechecked_sources()
+        if notice:
+            # 模型重置推进了交接版本。保留读取前的文件版本，不借用后来换入的文件。
+            versions = request.known_versions()
+            request = _PreviewInput(
+                self.handoff_revision,
+                tuple(self._files),
+                tuple(versions.get(path) for path in self._files),
+                request.options,
+            )
         usable = sum(plan.order is not None for plan in plans)
-        summary = f"预览：{usable}/{len(request.files)} 个 PDF 可排序，未写文件。"
+        summary = f"预览：{usable}/{len(request.files)} 个 PDF 可排序，未写文件。" + notice
         self._task.report_result(
             sender, summary, success=usable > 0, partial=usable < len(request.files)
         )
@@ -285,7 +302,7 @@ class PdfSortTab(QWidget, FileImportMixin):
         if not failed and usable == len(plans) == len(request.files):
             # 无失败时 plan_pages 与输入同序；用完整路径区分同名文件。
             self._approved_preview = _ApprovedPreview(
-                request, dict(zip(request.files, plans, strict=True))
+                request, PathMap(zip(request.files, plans, strict=True))
             )
         self.ui.lbl_status.setText(summary)
 
@@ -376,7 +393,7 @@ class PdfSortTab(QWidget, FileImportMixin):
     def _on_sort_ok(self, result: SortResult) -> None:
         if not self._task.accepts(self.sender()):
             return
-        summary = self._controller.summarize(result)
+        summary = self._controller.summarize(result) + self._sync_rechecked_sources()
         self._task.report_result(
             self.sender(),
             summary,

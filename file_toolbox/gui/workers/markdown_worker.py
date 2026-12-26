@@ -14,15 +14,16 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QWidget
 
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.operation_errors import OperationResultError
 from file_toolbox.core.markdown_convert import MarkdownConvertService
+from file_toolbox.gui.workers.file_scan_worker import SourceWorker
 
 
-class MarkdownConvertWorker(QThread, LoggableMixin):
+class MarkdownConvertWorker(SourceWorker, LoggableMixin):
     """Markdown 批量转换后台线程。
 
     用法(主线程):
@@ -46,9 +47,8 @@ class MarkdownConvertWorker(QThread, LoggableMixin):
         excel_mode: str,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(files, parent)
         self._svc = svc
-        self._files = list(files)
         self._output_dir = output_dir
         self._target = target
         self._excel_mode = excel_mode
@@ -64,6 +64,7 @@ class MarkdownConvertWorker(QThread, LoggableMixin):
     def run(self) -> None:  # noqa: D401 (QThread 命名)
         """worker 入口(在后台线程执行)。"""
         try:
+            self._recheck_sources(self._cancel_check)
             self.logger.info(
                 "Markdown 转换 worker 开始 files=%d target=%s mode=%s",
                 len(self._files),
@@ -77,6 +78,7 @@ class MarkdownConvertWorker(QThread, LoggableMixin):
                 excel_mode=self._excel_mode,
                 progress_callback=lambda c, t, m: self.progress.emit(c, t, m),
                 cancel_check=self._cancel_check,
+                unresolved=self._unresolved,
             )
             self.logger.info(
                 "Markdown 转换 worker 完成 files=%d cancelled=%s",

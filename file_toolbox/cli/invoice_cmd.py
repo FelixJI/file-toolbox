@@ -24,7 +24,8 @@ def invoice(
     yes: bool = typer.Option(False, "--yes", help="跳过预览直接导出(默认仅预览)"),
 ) -> None:
     """识别电子发票(PDF/OFD/XML),导出 Excel 或 JSON。"""
-    all_files = expand_files(files or [], directory, recursive)
+    unresolved: set[str] = set()
+    all_files = expand_files(files or [], directory, recursive, unresolved=unresolved)
     if not all_files:
         typer.secho("错误:未选择任何文件", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
@@ -48,7 +49,7 @@ def invoice(
         raise typer.Exit(1)
 
     svc = InvoiceService(history_store=JsonHistoryStore() if yes else None)
-    result = svc.parse_files(all_files, dedupe_strategy=dedupe)
+    result = svc.parse_files(all_files, dedupe_strategy=dedupe, unresolved=unresolved)
     marked = sum(1 for inv in result.invoices if inv.is_duplicate)
 
     # 预览输出:写入前区分 可导出 / 已标记或拟移除 / 待核对 / 解析失败

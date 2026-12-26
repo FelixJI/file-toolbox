@@ -264,15 +264,24 @@ def test_cancel_before_any_file(tmp_path):
 def test_cancel_at_commit_boundary_keeps_no_partial_output(tmp_path, monkeypatch):
     a = _md(tmp_path, "a.md", "| a |\n|---|\n| 1 |\n")
     b = _md(tmp_path, "b.md", "| a |\n|---|\n| 2 |\n")
-    calls = {"count": 0}
+    from openpyxl import Workbook
+
+    saved = []
+    save = Workbook.save
+
+    def save_then_cancel(workbook, output):
+        save(workbook, output)
+        saved.append(output)
+
+    monkeypatch.setattr(Workbook, "save", save_then_cancel)
 
     def cancel() -> bool:
-        calls["count"] += 1
-        return calls["count"] > 1  # 第 1 次在文件间放行,第 2 次在提交前取消
+        return bool(saved)
 
     result = MarkdownConvertService().convert([a, b], None, target="xlsx", cancel_check=cancel)
 
     assert result.cancelled and not result.success
+    assert len(saved) == 1
     assert result.items[0].skipped and "未写出输出" in result.items[0].error
     assert result.items[1].skipped and "未处理" in result.items[1].error
     assert not any(tmp_path.glob("*.xlsx"))  # 提交前取消不落半成品

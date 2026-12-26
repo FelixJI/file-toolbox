@@ -889,10 +889,10 @@ def test_recursive_import_reports_an_unreadable_branch_and_skips_invalid_aliases
         on_error(PermissionError("子目录不可读"))
         yield child, [], [keep.name]
 
-    def resolve(path):
+    def resolve(path, **kwargs):
         if path == invalid:
             raise OSError("别名失效")
-        return original_resolve(path)
+        return original_resolve(path, **kwargs)
 
     monkeypatch.setattr(Path, "resolve", resolve)
     monkeypatch.setattr(Path, "walk", walk)
@@ -1065,3 +1065,588 @@ def test_rename_distinct_folder_swap_during_confirmation_does_not_write(
     assert not page._task.busy
     assert [p.read_text() for p in files] == ["alpha", "beta"]
     assert not page._history.get_records("rename")
+
+
+def test_drop_rename_imports_both_distinct_sources_but_only_first_alias(
+    isolated, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    first, second = _similar_names(tmp_path)
+    relative = first.relative_to(tmp_path)
+    page = FileRenamerDialog()
+    page.operations = [{"type": "add_prefix", "params": {"text": "done-"}}]
+    page._import_dropped([relative, first.parent, second, second])
+    wait_page(page)
+    assert list(map(str, page.selected_files)) == [str(relative), str(second)]
+    assert page.ui.table_preview.model().rowCount() == 2
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
+    page._execute()
+    wait_page(page)
+    assert [p.with_name("done-复函.txt").read_text() for p in (first, second)] == ["alpha", "beta"]
+    (record,) = page._history.get_records("rename")
+    assert page._svc.undo_record(record["id"]).count == 2
+    assert [first.read_text(), second.read_text()] == ["alpha", "beta"]
+    page.close()
+
+
+def test_drop_replace_retains_each_preview_version_through_worker(isolated, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    first, second = _similar_names(tmp_path)
+    page = ContentReplaceDialog()
+    page.operations = [{"type": "simple_replace", "params": {"find": "a", "replace": "aa"}}]
+    page._import_dropped([first, second, first.relative_to(tmp_path)])
+    wait_page(page)
+    assert list(map(str, page.selected_files)) == [str(first), str(second)]
+    assert page.ui.table_preview.model().rowCount() == 2
+    assert [first.read_text(), second.read_text()] == ["alpha", "beta"]
+    first.write_text("changed-after-preview")
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
+    page._execute()
+    wait_page(page)
+    assert [first.read_text(), second.read_text()] == ["changed-after-preview", "betaa"]
+    assert [p.read_bytes() for p in page._svc._backup_dir.iterdir()] == [b"beta"]
+    page.close()
+
+
+def test_import_recovered_existing_file_is_not_appended(isolated, tmp_path, monkeypatch):
+    page = MarkdownConvertTab()
+    source = tmp_path / "Summary.md"
+    source.write_text("one")
+    page._file_model.replace_paths([source])
+    original = Path.resolve
+    calls = 0
+
+    def resolve(path, *args, **kwargs):
+        nonlocal calls
+        if path == source:
+            calls += 1
+            if calls == 1:
+                raise OSError("原件暂时离线")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    page._add_paths([source])
+    wait_page(page)
+    assert page._files == [source]
+    assert "原件暂时离线" in page.ui.lbl_status.text()
+    page.close()
+
+
+def test_import_missing_manual_source_retains_error_row(isolated, tmp_path):
+    parent = QWidget()
+    missing = tmp_path / "待补收据.txt"
+    worker = FileScanWorker(
+        6, [missing], None, False, lambda p: True, [], True, False, True, parent
+    )
+    rows, errors = [], []
+    worker.batch.connect(lambda generation, batch: rows.extend(batch))
+    worker.failed.connect(lambda generation, error: errors.append(error))
+    worker.run()
+    assert [item.path for item in rows] == [missing]
+    assert rows[0].error and len(errors) == 1 and str(missing) in errors[0]
+    parent.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 目录恢复后的大小写别名")
+def test_rename_restored_alias_only_takes_one_number(isolated, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog
+
+    source = tmp_path / "Combo.txt"
+    alias = tmp_path / "COMBO.txt"
+    second = tmp_path / "第二件.txt"
+    page = FileRenamerDialog()
+    page._history = JsonHistoryStore(tmp_path / "history")
+    page._svc = FileRenameService(page._history)
+    page.operations = [{"type": "add_prefix", "params": {"text": "复核-"}}]
+
+    def select(files):
+        monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *a: (list(map(str, files)), ""))
+        page.ui.btn_select_files.click()
+        wait_page(page)
+
+    try:
+        select([alias, source])
+        assert len(page._preview_plan) == 2 and not page._ready_count
+        source.write_text("alpha")
+        second.write_text("beta")
+        select([second])
+        assert page._ready_count == 2 and len(page._preview_plan) == 2
+        assert list(map(str, page.selected_files)) == [str(alias), str(second)]
+        assert "重复" in page.ui.preview_hint.text()
+        page.operations = [{"type": "add_number", "params": {"start": 1, "digits": 3}}]
+        page.ui.btn_refresh_preview.click()
+        wait_page(page)
+        assert page._ready_count == 2 and "002" in page._preview_plan[second].target.name
+        monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
+        page._execute()
+        wait_page(page)
+        assert [p.read_text() for p in page.selected_files] == ["alpha", "beta"]
+        (record,) = page._history.get_records("rename")
+        assert len(record["data"]["rename_map"]) == 2
+        undone = page._svc.undo_record(record["id"])
+        assert undone.count == 2 and not undone.messages
+        assert source.read_text() == "alpha" and second.read_text() == "beta"
+        assert sorted(p.name for p in tmp_path.glob("*.txt")) == ["Combo.txt", "第二件.txt"]
+    finally:
+        page.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 真实磁盘名和目录别名")
+def test_rename_preview_reuses_confirmed_leaf_names(isolated, tmp_path, monkeypatch):
+    from file_toolbox.gui.workers.file_scan_worker import ScannedFile
+
+    files = []
+    for name in ("甲", "乙"):
+        folder = tmp_path / name
+        folder.mkdir()
+        for i in range(12):
+            path = folder / f"流水-{i}.txt"
+            path.write_text(name)
+            files.append(path)
+    metadata = {p: ScannedFile.from_stat(p, p.stat()) for p in files}
+    parent = QWidget()
+    worker = RenamePreviewWorker(
+        FileRenameService(),
+        files,
+        [{"type": "add_number", "params": {"digits": 2}}],
+        metadata,
+        parent,
+    )
+    original = Path.resolve
+    lookups = []
+
+    def counted(path, *args, **kwargs):
+        lookups.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", counted)
+    results = []
+    worker.preview_ok.connect(lambda plan, rows: results.append((plan, rows)))
+    worker.run()
+    ((plan, rows),) = results
+    assert len(plan) == len(rows) == len(files)
+    assert [str(p) for p in plan] == list(map(str, files))
+    assert all(entry.state == rename_execution.PlanState.READY for entry in plan.values())
+    assert rows[0][0][0] == "甲/流水-0.txt" and rows[12][0][0] == "乙/流水-0.txt"
+    assert len(lookups) <= 2 and all(p in (tmp_path / "甲", tmp_path / "乙") for p in lookups)
+    parent.close()
+
+
+def test_replace_confirms_only_the_files_in_the_refreshed_preview(isolated, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    alias, other = Path("甲.txt"), Path("乙.txt")
+    alias.write_bytes(b"old")
+    other.write_bytes(b"old ok")
+    failed = Path("补件.txt")
+    page = ContentReplaceDialog()
+    page.operations = [{"type": "simple_replace", "params": {"find": "old", "replace": "new"}}]
+    # 初选时两条入口尚未能合并，刷新预览时重新可读。
+    page.selected_files = [alias, alias.absolute(), other, failed]
+    asked = []
+
+    def confirm(parent, title, body, *args):
+        asked.append(body)
+        alias.write_bytes(b"old changed")
+        failed.write_bytes(b"old recovered")
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    try:
+        page.ui.btn_refresh_preview.click()
+        wait_page(page)
+        assert page.ui.table_preview.model().rowCount() == 3
+        assert list(map(str, page.selected_files)) == list(map(str, [alias, other, failed]))
+        assert "重复" in page.ui.preview_hint.text()
+        page.ui.btn_execute.click()
+        wait_page(page)
+        (body,) = asked
+        assert "预览 3 个" in body and "对 3 个文件" in body and "重新尝试" in body
+        assert alias.read_bytes() == b"old changed"
+        assert other.read_bytes() == b"new ok" and failed.read_bytes() == b"new recovered"
+        assert sorted(p.read_bytes() for p in page._svc._backup_dir.iterdir()) == [
+            b"old ok",
+            b"old recovered",
+        ]
+    finally:
+        page.close()
+
+
+@pytest.mark.parametrize("append", [None, "new", "again"])
+def test_merged_workbook_counts_rejoined_sources_once(isolated, tmp_path, make_xlsx, append):
+    from contextlib import closing
+
+    from openpyxl import load_workbook
+
+    from file_toolbox.core.excel_merge import DEFAULT_OUTPUT_NAME
+
+    first = make_xlsx("甲.xlsx", {"流水": [[740]]})
+    second = make_xlsx("乙.xlsx", {"流水": [[230]]})
+    (tmp_path / "入口").mkdir()
+    alias = tmp_path / "入口" / ".." / first.name
+    out = tmp_path / "待核"
+    page = ExcelMergeTab()
+    page.ui.edit_outdir.setText(str(out))
+    # 等价于导入时两个目录不连通，执行前第一个入口恢复指向甲。
+    page._file_model.replace_paths([alias, first, second])
+    amounts = [740, 230]
+    expected = [alias, second]
+    if append:
+        extra = first
+        if append == "new":
+            extra = make_xlsx("丙.xlsx", {"流水": [[30]]})
+            amounts.append(30)
+            expected.append(extra)
+        page._add_paths([extra])
+        wait_page(page)
+        assert page._files == expected
+        assert "重复" in page.ui.lbl_status.text()
+    page.ui.btn_merge.click()
+    wait_page(page)
+    with closing(load_workbook(out / DEFAULT_OUTPUT_NAME, read_only=True)) as workbook:
+        assert [sheet["A1"].value for sheet in workbook.worksheets] == amounts
+    assert page._files == expected
+    (record,) = page._history.get_records("excel_merge")
+    assert record["data"]["file_count"] == len(expected)
+    if not append:
+        assert "重复" in page.ui.lbl_status.text()
+    page.close()
+
+
+def test_conversion_rechecks_rejoined_sources_before_writing(isolated, tmp_path):
+    src = tmp_path / "流水.md"
+    src.write_text("|单位|金额|\n|---|---|\n|甲|0007|\n", encoding="utf-8")
+    (tmp_path / "入口").mkdir()
+    alias = tmp_path / "入口" / ".." / src.name
+    out = tmp_path / "交付"
+    page = MarkdownConvertTab()
+    page.ui.cmb_target.setCurrentIndex(1)
+    page.ui.edit_outdir.setText(str(out))
+    page._file_model.replace_paths([alias, src])
+    page.ui.btn_convert.click()
+    wait_page(page)
+    assert list(out.iterdir()) == [out / "流水.xlsx"]
+    assert page._files == [alias]
+    assert "重复" in page.ui.lbl_status.text()
+    page.close()
+
+
+@pytest.mark.parametrize("handoff", [True, False])
+def test_sort_rejoined_sources_keeps_chosen_folder_and_first_plan(
+    isolated, tmp_path, make_text_pdf, handoff
+):
+    src = make_text_pdf("流水.pdf", ["No: 7", "No: 2"])
+    (tmp_path / "入口").mkdir()
+    alias = tmp_path / "入口" / ".." / src.name
+    out = tmp_path / "本月交付"
+    page = PdfSortTab()
+    page.ui.edit_pattern.setText(r"No: (\d+)")
+    page.ui.edit_outdir.setText(str(out))
+    if handoff:
+        page.accept_handoff(alias, object())
+        page._file_model.append_paths([src])
+        assert not page.ui.btn_sort.isEnabled()
+        page.ui.btn_preview.click()
+        wait_page(page)
+        assert page.ui.table.model().rowCount() == 2
+        assert page._approved_preview.inputs.files == (alias,)
+        assert "重复" in page.ui.lbl_status.text()
+        assert not out.exists()
+    else:
+        page._file_model.replace_paths([alias, src])
+    page.ui.btn_sort.click()
+    wait_page(page)
+    assert page._files == [alias]
+    assert list(out.iterdir()) == [out / "流水_排序.pdf"]
+    assert not out.with_suffix(".pdf").exists()
+    if handoff:
+        assert not page.ui.btn_sort.isEnabled()
+    page.close()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_rename_link_entry_cannot_hide_the_regular_file(isolated, tmp_path, monkeypatch, reverse):
+    import stat
+
+    from file_toolbox.common.file_utils import expand_files
+
+    source = tmp_path / "原件.txt"
+    link = tmp_path / "入口.txt"
+    source.write_bytes(b"original")
+    # 在不允许创建 Windows 文件链接的机器也验证链接的解析与 lstat 契约。
+    link.write_bytes(b"link")
+    resolve, inspect = Path.resolve, Path.stat
+
+    def linked(path, *args, **kwargs):
+        if path == link:
+            if kwargs.get("follow_symlinks", True):
+                return inspect(source, *args, **kwargs)
+            info = inspect(link, *args, **kwargs)
+            return os.stat_result((stat.S_IFLNK | 0o777, *info[1:]))
+        return inspect(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", linked)
+    monkeypatch.setattr(
+        Path, "resolve", lambda p, *a, **k: source if p == link else resolve(p, *a, **k)
+    )
+    files = [source, link] if reverse else [link, source]
+    assert expand_files(files, None, False) == files[:1]
+    page = FileRenamerDialog()
+    page.operations = [{"type": "add_prefix", "params": {"text": "已核-"}}]
+    page._import_dropped([*files, source])
+    wait_page(page)
+    assert page.selected_files == files
+    assert page._preview_plan[source].target == tmp_path / "已核-原件.txt"
+    assert page._preview_plan[link].state == rename_execution.PlanState.INVALID
+    assert page._ready_count == 1
+    assert link.read_bytes() == b"link" and source.read_bytes() == b"original"
+    page.close()
+
+
+@pytest.mark.parametrize("recursive", [False, True])
+def test_cancel_in_final_existing_selection_does_not_open_the_new_folder(
+    isolated, tmp_path, monkeypatch, recursive
+):
+    host = QWidget()
+    missing = tmp_path / "断开.txt"
+    worker = FileScanWorker(
+        1, [], tmp_path, recursive, lambda _: True, [missing], True, True, True, host
+    )
+    worker.recheck_existing = True
+    opened = []
+    realpath = os.path.realpath
+
+    def cancel(path, *args, **kwargs):
+        value = realpath(path, *args, **kwargs)
+        if str(path) == str(missing) and not kwargs.get("strict", False):
+            worker.cancel()
+        return value
+
+    def track(path, **kwargs):
+        opened.append(path)
+        return iter(())
+
+    monkeypatch.setattr(os.path, "realpath", cancel)
+    monkeypatch.setattr(Path, "walk" if recursive else "iterdir", track)
+    worker.run()
+    assert worker.cancellation_observed and not worker.scanned_count
+    assert not opened
+    host.close()
+
+
+@pytest.mark.parametrize("timing", ["during_check", "after_check", "disconnected"])
+@pytest.mark.parametrize("rule", ["add_number", "add_prefix"])
+def test_rename_second_plan_reflects_the_final_input_check(
+    isolated, tmp_path, monkeypatch, timing, rule
+):
+    monkeypatch.chdir(tmp_path)
+    late, regular, other = Path("补交.txt"), Path("甲.txt"), Path("乙.txt")
+    regular.write_bytes(b"740")
+    other.write_bytes(b"230")
+    first = [late, regular, other]
+    expected = list(first)
+    if timing == "after_check":
+        # 选择时尚未核对别名。复查会合并乙，不能把随后到达的补交文件算进去。
+        first.append(other.absolute())
+    else:
+        # 一份始终缺失的材料要求复核全批，复核前后文件总数不变。
+        expected.append(Path("待收.txt"))
+        first = list(expected)
+        if timing == "disconnected":
+            late.write_bytes(b"012")
+
+    service = FileRenameService()
+    original = service.plan_operations
+    passes = []
+
+    def change_between_passes(files, *args, **kwargs):
+        passes.append(list(files))
+        if len(passes) == 2 and timing == "after_check":
+            late.write_bytes(b"012")
+        plan = original(files, *args, **kwargs)
+        if len(passes) == 1:
+            if timing == "disconnected":
+                late.rename("已取走.txt")
+            if timing == "during_check":
+                late.write_bytes(b"012")
+        return plan
+
+    monkeypatch.setattr(service, "plan_operations", change_between_passes)
+    parent = QWidget()
+    params = {"digits": 3} if rule == "add_number" else {"text": "已核-"}
+    worker = RenamePreviewWorker(service, first, [{"type": rule, "params": params}], {}, parent)
+    results = []
+    worker.preview_ok.connect(lambda plan, rows: results.append((plan, rows)))
+    worker.run()
+    ((plan, rows),) = results
+    assert list(plan) == worker.sources == expected
+    assert len(rows) == len(expected)
+    ready = [path for path in plan if plan[path].state == rename_execution.PlanState.READY]
+    assert ready == ([late, regular, other] if timing == "during_check" else [regular, other])
+    if timing != "during_check":
+        assert plan[late].state == rename_execution.PlanState.INVALID
+    assert plan[regular].target.name == ("甲[002].txt" if rule == "add_number" else "已核-甲.txt")
+    assert plan[other].target.name == ("乙[003].txt" if rule == "add_number" else "已核-乙.txt")
+    assert regular.read_bytes() == b"740" and other.read_bytes() == b"230"
+    parent.close()
+
+
+def test_rename_preview_rechecks_a_same_name_folder_lost_after_the_first_read(
+    isolated, tmp_path, monkeypatch
+):
+    first, second = tmp_path / "先交", tmp_path / "后交"
+    first.mkdir()
+    second.mkdir()
+    left, right = first / "复函.txt", second / "复函.txt"
+    left.write_bytes(b"740")
+    right.write_bytes(b"230")
+    service = FileRenameService()
+    original = service.plan_operations
+    offline = tmp_path / "离线"
+
+    def disconnect(*args, **kwargs):
+        plan = original(*args, **kwargs)
+        if not offline.exists():
+            first.rename(offline)
+        return plan
+
+    monkeypatch.setattr(service, "plan_operations", disconnect)
+    parent = QWidget()
+    worker = RenamePreviewWorker(
+        service, [left, right], [{"type": "add_number", "params": {"digits": 3}}], {}, parent
+    )
+    results = []
+    worker.preview_ok.connect(lambda plan, rows: results.append(plan))
+    worker.run()
+    (plan,) = results
+    assert plan[left].state == rename_execution.PlanState.INVALID
+    assert plan[right].state == rename_execution.PlanState.READY
+    assert plan[right].target == second / "复函[002].txt"
+    assert (offline / left.name).read_bytes() == b"740" and right.read_bytes() == b"230"
+    parent.close()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("follow_links", [False, True])
+def test_scan_repeated_alias_going_offline_keeps_only_genuine_error_rows(
+    isolated, tmp_path, monkeypatch, existing, follow_links
+):
+    parent = QWidget()
+    first, second = tmp_path / "甲.txt", tmp_path / "乙.txt"
+    first.write_bytes(b"740")
+    second.write_bytes(b"230")
+    alias = tmp_path / "入口" / first.name
+    missing = tmp_path / "待收.txt"
+    files = [alias, alias, second, missing]
+    worker = FileScanWorker(
+        1,
+        files if existing else [first, *files],
+        None,
+        False,
+        lambda p: True,
+        [first] if existing else [],
+        True,
+        False,
+        True,
+        parent,
+    )
+    worker.follow_file_links = follow_links
+    original = worker._key
+    seen = False
+
+    def disconnect(path):
+        nonlocal seen
+        if path == alias and not seen:
+            seen = True
+            return original(first)
+        return original(path)
+
+    monkeypatch.setattr(worker, "_key", disconnect)
+    rows = []
+    worker.batch.connect(lambda generation, batch: rows.extend(batch))
+    worker.run()
+    assert [row.path for row in rows] == (
+        [second, missing] if existing else [first, second, missing]
+    )
+    assert [row.path for row in rows if row.error] == [missing]
+    assert [row.path.read_bytes() for row in rows if not row.error] == (
+        [b"230"] if existing else [b"740", b"230"]
+    )
+    parent.close()
+
+
+@pytest.mark.parametrize(
+    ("sources", "scanned", "expected"),
+    [
+        ("ab", {0}, "ab"),
+        ("aAb", {0, 1}, "ab"),
+        ("aAb", {1}, "ab"),
+        ("aAb", {0}, "aab"),
+        ("aAb", set(), "aab"),
+        ("ab", set(), "ab"),
+    ],
+)
+def test_invoice_recheck_keeps_readable_aliases_and_explicit_repeats(
+    isolated, tmp_path, monkeypatch, sources, scanned, expected
+):
+    from test_invoice_conflicts import _xml
+
+    from file_toolbox.common import file_utils
+
+    numbers = {"a": "99990000000000000001", "b": "99990000000000000002"}
+    folder = tmp_path / "入口"
+    folder.mkdir()
+    original = _xml(tmp_path / "收件.xml", numbers["a"])
+    alias = folder / ".." / original.name
+    paths = {"a": alias, "A": original, "b": _xml(tmp_path / "乙.xml", numbers["b"])}
+    tab = InvoiceTab()
+    tab.ui.cmb_dedupe.setCurrentIndex(0)
+    tab._file_model.replace_paths([paths[key] for key in sources])
+    tab._scanned_rows = scanned.copy()
+    resolve = file_utils.resolved_input
+
+    def deny_one_spelling(path):
+        if str(path) == str(alias):
+            raise PermissionError("仅首个入口无法规范化")
+        return resolve(path)
+
+    monkeypatch.setattr(file_utils, "resolved_input", deny_one_spelling)
+    tab.ui.btn_parse.click()
+    wait_page(tab)
+    assert tab._result and not tab._result.failed
+    assert [inv.invoice_number for inv in tab._result.invoices] == [numbers[c] for c in expected]
+    assert str(tab._files[0]) == str(alias) and tab._result_batch.file_count == len(expected)
+    tab.close()
+
+
+@pytest.mark.parametrize("folder", [True, False])
+def test_invoice_selection_count_distinguishes_prior_results_from_new_inputs(
+    isolated, tmp_path, folder
+):
+    from test_invoice_conflicts import _xml
+
+    tab = InvoiceTab()
+
+    def add(name, number):
+        source = _xml(tmp_path / name / "票.xml", number)
+        if folder:
+            tab._queue_import([], tab._is_source, source.parent, False)
+        else:
+            tab._queue_import([source], lambda _: True, unchecked=True)
+        wait_page(tab)
+
+    add("甲", "99990000000000000001")
+    assert "已选择 1 个文件" in tab.ui.lbl_status.text()
+    tab.ui.btn_parse.click()
+    wait_page(tab)
+    first = tab._result
+    add("乙", "99990000000000000002")
+    status = tab.ui.lbl_status.text()
+    assert "已选择 2 个文件" in status and "上次" in status and "重新解析" in status
+    assert tab._result is first and tab.ui.btn_export.isEnabled()
+    tab.ui.btn_parse.click()
+    wait_page(tab)
+    assert [inv.invoice_number for inv in tab._result.invoices] == [
+        "99990000000000000001",
+        "99990000000000000002",
+    ]
+    tab.close()

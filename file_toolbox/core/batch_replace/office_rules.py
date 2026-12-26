@@ -13,6 +13,7 @@ from file_toolbox.common.office_session import (
     disable_screen_updating,
     dispose_office_app,
 )
+from file_toolbox.common.path_map import PathMap
 from file_toolbox.core.batch_replace.types import OfficeBatchResult
 from file_toolbox.core.office_capability import record_office_session_success
 
@@ -68,7 +69,7 @@ class OfficeFile:
         self._result["success_count"] += 1
         self._result["total_replacements"] += count
         if target is not None:
-            self._result.setdefault("upgraded", {})[self.path] = target
+            self._result.setdefault("upgraded", PathMap[Path]())[self.path] = target
 
     def save(self, count: int) -> None:
         assert self._document is not None

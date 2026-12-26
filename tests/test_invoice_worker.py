@@ -36,7 +36,13 @@ class _FakeService:
         self.parse_calls = []
 
     def parse_files(
-        self, files, dedupe_strategy="keep_all", progress_callback=None, cancel_check=None
+        self,
+        files,
+        dedupe_strategy="keep_all",
+        progress_callback=None,
+        cancel_check=None,
+        *,
+        unresolved=None,
     ):
         self.parse_calls.append((files, dedupe_strategy, cancel_check))
         if self._error:

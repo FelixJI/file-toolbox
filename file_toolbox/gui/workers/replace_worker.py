@@ -13,8 +13,8 @@ Office 引用由 handler 在创建线程释放；service.close 仅清理本服�
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
-from os import stat_result
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -24,7 +24,8 @@ from PySide6.QtWidgets import QWidget
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.office_session import ComSession
 from file_toolbox.common.operation_errors import HistorySaveError
-from file_toolbox.core.batch_replace.types import OFFICE_FORMATS
+from file_toolbox.common.path_map import PathMap
+from file_toolbox.core.batch_replace.types import OFFICE_FORMATS, PreviewVersion
 
 if TYPE_CHECKING:
     from file_toolbox.core.batch_replace import ContentReplaceService
@@ -58,7 +59,7 @@ class ReplacePreviewWorker(_ReplaceWorker):
     """预览(统计匹配,不改文件)后台线程。
 
     信号(跨线程安全投递回主线程):
-      preview_ok(object) — dict[Path, ReplacePreview]，与 service.preview_replace 同形
+      preview_ok(object) — Mapping[Path, ReplacePreview]，与 service.preview_replace 同形
       failed(str)        — 错误信息(中文友好)
     """
 
@@ -103,6 +104,7 @@ class ReplaceExecuteWorker(_ReplaceWorker):
     """
 
     progress = Signal(int, int)
+    inputs_merged = Signal(object, object)
     paths_upgraded = Signal(object)  # 仅包含本批次实际完成升级的旧路径和新路径
     execute_ok = Signal(int, int, list)
     warning = Signal(str)
@@ -115,17 +117,23 @@ class ReplaceExecuteWorker(_ReplaceWorker):
         keep_new_format: bool = False,
         parent: QWidget | None = None,
         *,
-        preview_stats: dict[Path, stat_result] | None = None,
+        preview_stats: Mapping[Path, PreviewVersion] | None = None,
     ) -> None:
         super().__init__(parent)
         self._svc = svc
         self._files = list(files)
         self._operations = deepcopy(operations)
         self._keep_new_format = keep_new_format
-        self._preview_stats = dict(preview_stats or {})
+        self._preview_stats = PathMap[PreviewVersion]((preview_stats or {}).items())
         self._processed = 0
         self.cancellation_uncertain = False
         self.all_inputs_written = False
+
+    def _on_prepared(self, sources: list[Path]) -> None:
+        # 补回的别名可能在预览和确认之间合并。保存后即使取消，也用这次实际清单。
+        if len(sources) != len(self._files):
+            self.inputs_merged.emit(self._files, sources)
+        self._files = sources
 
     def _progress(self, current: int, total: int) -> None:
         self._processed = max(self._processed, current)
@@ -159,6 +167,7 @@ class ReplaceExecuteWorker(_ReplaceWorker):
                         keep_new_format=self._keep_new_format,
                         preview_stats=self._preview_stats,
                         on_upgraded=self.paths_upgraded.emit,
+                        on_prepared=self._on_prepared,
                         progress_callback=self._progress,
                         cancel_check=self._cancel_check,
                     )

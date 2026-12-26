@@ -31,9 +31,10 @@ class JsonHistoryStore:
     def __init__(self, history_dir: Path | None = None):
         # 延迟导入避免在模块加载时强制创建目录
         if history_dir is None:
-            from file_toolbox.common.paths import get_history_dir
+            from file_toolbox.common.paths import history_path
 
-            history_dir = get_history_dir()
+            # 此处固定当前数据根，实际创建目录留给历史事务。
+            history_dir = history_path()
         self._dir = Path(history_dir)
 
     def _file(self, tool: str) -> Path:

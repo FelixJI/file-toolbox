@@ -59,7 +59,9 @@ class MarkdownConvertTab(QWidget, FileImportMixin):
         self._history = JsonHistoryStore()
         self._svc = MarkdownConvertService(history_store=self._history)
         self._files: list[Path] = []
-        self._init_import(self._files, self.ui.list_files, resolved=True, check_files=True)
+        self._init_import(
+            self._files, self.ui.list_files, resolved=True, check_files=True, recheck_existing=True
+        )
         self._connect()
         self._sync_target_ui()
 
@@ -219,7 +221,7 @@ class MarkdownConvertTab(QWidget, FileImportMixin):
     def _on_convert_ok(self, result: ConversionResult) -> None:
         if not self._task.accepts(self.sender()):
             return
-        summary = self._summarize(result)
+        summary = self._summarize(result) + self._sync_rechecked_sources()
         self._task.report_result(
             self.sender(),
             summary,

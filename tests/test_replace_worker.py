@@ -242,3 +242,44 @@ def test_history_and_com_cleanup_failures_preserve_one_success_and_two_warnings(
     worker.run()
     assert len(events) == 3 and events[0] == (1, 3, [])
     assert "记录只读" in events[1] and "断开连接" in events[2]
+
+
+@pytest.mark.parametrize("cancel,warning", [(True, False), (True, True), (False, True)])
+def test_rejoined_office_input_counts_saved_file_before_close_and_cancellation(
+    app, tmp_path, monkeypatch, cancel, warning
+):
+    from file_toolbox.common.history import JsonHistoryStore
+    from file_toolbox.common.path_map import PathMap
+    from file_toolbox.core.batch_replace import ContentReplaceService
+
+    monkeypatch.chdir(tmp_path)
+    src = Path("月报.xlsx")
+    src.write_bytes(b"old")
+    link = Path("入口") / ".." / src
+    initial = PathMap([(link, None), (src, src.stat())])
+    Path("入口").mkdir()
+    rules = [{"type": "simple_replace", "params": {"find": "old", "replace": "old-new"}}]
+    history = JsonHistoryStore(tmp_path / "history")
+    service = ContentReplaceService(history)
+    worker = ReplaceExecuteWorker(service, [link, src], rules, preview_stats=initial)
+    errors = ["关闭文档失败"] if warning else []
+    progress, results = [], []
+
+    def write_once(paths, *args, source_stats):
+        assert paths == [link]
+        link.write_bytes(b"old-new")
+        if cancel:
+            worker.cancel()
+        return {"success_count": 1, "total_replacements": 1, "errors": errors}
+
+    monkeypatch.setattr(service._excel_handler, "batch_replace", write_once)
+    worker.progress.connect(lambda n, total: progress.append((n, total)))
+    worker.execute_ok.connect(lambda *result: results.append(result))
+    worker.run()
+    assert results == [(1, 1, errors)] and progress == [(1, 1)]
+    assert worker.all_inputs_written
+    assert not worker.cancellation_observed and not worker.cancellation_uncertain
+    assert src.read_bytes() == b"old-new"
+    assert [f.read_bytes() for f in service._backup_dir.iterdir()] == [b"old"]
+    (record,) = history.get_records("replace")
+    assert record["data"]["files"] == [str(link)]

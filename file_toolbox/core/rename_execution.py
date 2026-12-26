@@ -72,7 +72,10 @@ def _same_parent(source: Path, target: Path) -> bool:
 
 
 def conflicting_paths(
-    paths: Iterable[Path], cancel_check: Callable[[], bool] | None = None
+    paths: Iterable[Path],
+    cancel_check: Callable[[], bool] | None = None,
+    *,
+    require_existing_parent: bool = False,
 ) -> dict[str, str] | None:
     """只对同名候选核对实际父目录。返回各输入拼写的冲突原因，取消时返回 None。"""
     groups: dict[str, list[Path]] = {}
@@ -95,7 +98,9 @@ def conflicting_paths(
             key = str(parent)
             if key not in folders:
                 try:
-                    folders[key] = path_spelling(str(parent.resolve()))
+                    folders[key] = path_spelling(
+                        str(parent.resolve(strict=require_existing_parent))
+                    )
                 except (OSError, ValueError, RuntimeError) as exc:
                     conflicts[str(path)] = f"无法核对同名目标的目录（{exc}）"
                     continue
@@ -119,12 +124,19 @@ def plan_sources(
     sources: Iterable[Path],
     destination: Callable[[int, Path], tuple[Path, Path | None]],
     cancel_check: Callable[[], bool] | None = None,
+    *,
+    unresolved: set[str] | None = None,
 ) -> PathMap[PlanEntry]:
     """先确认普通文件，再计算目标和实际可改名行之间的冲突。"""
     result = PathMap[PlanEntry]()
     for index, source in enumerate(sources):
         if cancel_check and cancel_check():
             return PathMap()
+        if unresolved and str(source) in unresolved:
+            result[source] = PlanEntry(
+                source, PlanState.INVALID, "选定时无法确认源文件，请核对后再试"
+            )
+            continue
         # 预览信息、普通文件检查和执行前版本复核共用此读数。不借用链接所指文件名。
         try:
             info = source.stat(follow_symlinks=False)

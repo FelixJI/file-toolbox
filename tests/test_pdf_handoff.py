@@ -882,3 +882,63 @@ def test_immediate_reimport_keeps_each_source_path_before_and_after_generation(
     wait_page(source)
     assert all(cell(table, i, 3) == "成功" for i in range(2))
     check_sources()
+
+
+def test_same_batch_switch_between_similar_paths_requires_confirmation(
+    window, monkeypatch, make_text_pdf, tmp_path
+):
+    parents = ("İ", "i\u0307")
+    sources = []
+    for folder, pages in zip(
+        parents, [["No: 9", "No: 2"], ["No: 7", "No: 1", "No: 4"]], strict=True
+    ):
+        (tmp_path / folder).mkdir()
+        sources.append(make_text_pdf(f"{folder}/附件.pdf", pages))
+    page = _generate(window, monkeypatch, *sources)
+    outputs = [source.with_name("附件_1.pdf") for source in sources]
+    _pick(page, 0).click()
+    target = window._pdf_sort_tab
+    assert list(map(str, target._files)) == [str(outputs[0])]
+    assert window.navigate_to("pdf")
+    _pick(page, 0).click()
+    QMessageBox.question.assert_not_called()
+    assert window.navigate_to("pdf")
+    _pick(page, 1).click()
+    QMessageBox.question.assert_called_once()
+    assert list(map(str, target._files)) == [str(outputs[0])]
+    assert window._current_tool_id == "pdf"
+    QMessageBox.question.return_value = QMessageBox.StandardButton.Yes
+    _pick(page, 1).click()
+    assert list(map(str, target._files)) == [str(outputs[1])]
+    assert not target.ui.btn_sort.isEnabled()
+
+
+@pytest.mark.parametrize("handoff", [True, False])
+def test_pdf_import_keeps_versions_and_page_plans_per_folder(
+    window, tmp_path, make_text_pdf, handoff
+):
+    (tmp_path / "İ").mkdir()
+    (tmp_path / "i\u0307").mkdir()
+    first = make_text_pdf("İ/附件.pdf", ["No: 9", "No: 2"])
+    second = make_text_pdf("i\u0307/附件.pdf", ["No: 7", "No: 1", "No: 4"])
+    assert window.navigate_to("pdf_sort")
+    target = window._pdf_sort_tab
+    if handoff:
+        target.accept_handoff(first, object())
+    target._add_paths([second] if handoff else [first, second])
+    wait_page(target)
+    assert list(map(str, target._files)) == list(map(str, [first, second]))
+    target.ui.edit_pattern.setText(_PATTERN)
+    destination = tmp_path / "结果"
+    target.ui.edit_outdir.setText(str(destination))
+    target.ui.btn_preview.click()
+    wait_page(target)
+    assert target.ui.table.model().rowCount() == 5 and not destination.exists()
+    assert target.ui.btn_sort.isEnabled()
+    target.ui.btn_sort.click()
+    wait_page(target)
+    actual = []
+    for output in destination.glob("*.pdf"):
+        with output.open("rb") as stream:
+            actual.append([p.extract_text().strip() for p in PdfReader(stream).pages])
+    assert sorted(actual) == [["No: 1", "No: 4", "No: 7"], ["No: 2", "No: 9"]]

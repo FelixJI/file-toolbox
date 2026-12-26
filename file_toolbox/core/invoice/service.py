@@ -5,12 +5,14 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 
+from file_toolbox.common.file_utils import check_batch_sources
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.operation_errors import (
     HistorySaveError,
     OperationResultError,
     preserve_history_result,
 )
+from file_toolbox.common.source_labels import source_labels as _source_labels
 from file_toolbox.core.invoice.dedupe import (
     DEDUPE,
     KEEP_ALL,
@@ -72,35 +74,6 @@ def plan_exports(output_path: Path, fmt: str, json_path: Path | None = None) -> 
     return _available(excel, report)
 
 
-def _source_labels(files: list[Path]) -> dict[Path, str]:
-    """来源标签默认只取文件名;不同目录的同名文件用最少的尾部目录区分,不输出绝对路径。"""
-    by_name: dict[str, list[Path]] = {}
-    for fp in dict.fromkeys(Path(f) for f in files):
-        by_name.setdefault(fp.name, []).append(fp)
-    labels: dict[Path, str] = {}
-    for paths in by_name.values():
-        if len(paths) < 2:
-            labels[paths[0]] = paths[0].name
-            continue
-        # 尾部完全相同才需要区分盘符或共享根。调换导入顺序不能改变来源标签。
-        tails: dict[tuple[str, ...], list[Path]] = {}
-        for path in paths:
-            parts = path.parts[1:] if path.anchor else path.parts
-            tails.setdefault(parts, []).append(path)
-        depth = 1
-        while depth < max(map(len, tails)) and len({tail[-depth:] for tail in tails}) < len(tails):
-            depth += 1
-        for tail, sources in tails.items():
-            label = "/".join(tail[-depth:])
-            for path in sources:
-                if len(sources) == 1:
-                    labels[path] = label
-                else:
-                    root = path.anchor.replace("\\", "/") or "相对路径"
-                    labels[path] = f"[{root}] {label}"
-    return labels
-
-
 class InvoiceService:
     """发票识别编排服务:解析文件 -> 去重 -> 导出。"""
 
@@ -119,6 +92,8 @@ class InvoiceService:
         dedupe_strategy: str = KEEP_ALL,
         progress_callback: Callable[[int, int], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        *,
+        unresolved: set[str] | None = None,
     ) -> ParseResult:
         """解析文件列表,应用去重,返回 ParseResult。
 
@@ -138,11 +113,14 @@ class InvoiceService:
         failed: list[FailedFile] = []
         labels = _source_labels(files)
         total = len(files)
+        unavailable = check_batch_sources(files, cancel_check, unresolved)
         for idx, fp in enumerate(files):
-            if cancel_check is not None and cancel_check():
+            if unavailable is None or (cancel_check is not None and cancel_check()):
                 break
             path = Path(fp)
             try:
+                if issue := unavailable.get(str(path)):
+                    raise OSError(issue)
                 inv = parse_invoice(path, source_file=labels[path])
                 invoices.append(inv)
             except UnsupportedFormatError as e:

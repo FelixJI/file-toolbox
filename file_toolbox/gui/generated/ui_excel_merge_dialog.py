@@ -9,6 +9,7 @@
 ## 也不会自动接管(要改走 .ui 生成链路须先更新 regen_ui.py 登记)。
 ## 本文件与仓库普通代码一样遵守 Ruff/mypy 规则,由人工维护。
 ################################################################################
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -123,11 +124,11 @@ class Ui_ExcelMergeDialog:
         self.btn_merge.setObjectName("btn_merge")
         btn_row.addWidget(self.btn_merge)
 
-        btn_row.addStretch(1)
-
         self.lbl_status = QLabel("就绪", ExcelMergeDialog)
         self.lbl_status.setObjectName("lbl_status")
-        btn_row.addWidget(self.lbl_status)
+        self.lbl_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.lbl_status.setWordWrap(True)
+        btn_row.addWidget(self.lbl_status, 1)
 
         layout.addLayout(btn_row)
 

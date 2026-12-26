@@ -55,7 +55,8 @@ def pdf_sort(
     if directory is not None and not directory.is_dir():
         typer.secho(f"错误:--dir 不是目录: {directory}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
-    all_files = expand_files(files or [], directory, recursive)
+    unresolved: set[str] = set()
+    all_files = expand_files(files or [], directory, recursive, unresolved=unresolved)
     sources = [p for p in all_files if p.suffix.lower() in SUPPORTED_SUFFIXES]
     skipped = len(all_files) - len(sources)
     if skipped:
@@ -94,7 +95,7 @@ def pdf_sort(
 
     if not yes:
         try:
-            plans, failed = svc.plan_pages(sources, options)
+            plans, failed = svc.plan_pages(sources, options, unresolved=unresolved)
         except ValueError as e:
             typer.secho(f"错误:{e}", fg=typer.colors.RED, err=True)
             raise typer.Exit(1) from e
@@ -116,7 +117,9 @@ def pdf_sort(
         return
 
     try:
-        result, history_failed = run_reported(lambda: svc.sort(sources, options, output=output))
+        result, history_failed = run_reported(
+            lambda: svc.sort(sources, options, output=output, unresolved=unresolved)
+        )
     except ValueError as e:
         typer.secho(f"错误:{e}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1) from e

@@ -3,6 +3,7 @@
 """
 
 import re
+from collections.abc import MutableMapping
 from enum import Enum
 from os import stat_result
 from pathlib import Path
@@ -17,6 +18,15 @@ OFFICE_FORMATS = WORD_FORMATS | EXCEL_FORMATS
 LEGACY_UPGRADES = {".doc": ".docx", ".xls": ".xlsx"}
 
 
+class PreviewBlock(Enum):
+    """已知改指且原件不可核实，不能像普通缺件那样重试。"""
+
+    DIRECTORY_CHANGED = "选定后目录已变化，无法核对原件，请重新预览"
+
+
+type PreviewVersion = stat_result | PreviewBlock | None
+
+
 class ReplacePreview(TypedDict):
     """单文件预览。状态文字用于展示，调用方按 failed 判定成败。"""
 
@@ -28,14 +38,14 @@ class ReplacePreview(TypedDict):
     estimated: bool
     unchanged: bool
     converted_path: NotRequired[Path]
-    source_stat: NotRequired[stat_result]
+    source_stat: NotRequired[stat_result | PreviewBlock]
 
 
 class OfficeBatchResult(TypedDict):
     success_count: int
     total_replacements: int
     errors: list[str]
-    upgraded: NotRequired[dict[Path, Path]]
+    upgraded: NotRequired[MutableMapping[Path, Path]]
 
 
 class ReplaceOperationType(Enum):

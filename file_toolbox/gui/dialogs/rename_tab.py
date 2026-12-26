@@ -29,10 +29,11 @@ class FileRenamerDialog(OperationDialog):
     """文件重命名对话框(作为 Tab 嵌入)。"""
 
     ui: Ui_FileRenamerDialog
+    _follow_file_links = False
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._init_batch_dialog()
+        self._init_batch_dialog(resolved=True)
         self.ui = Ui_FileRenamerDialog()
         self.ui.setupUi(self)
         self._preview_plan: Mapping[Path, PlanEntry] = {}
@@ -142,18 +143,27 @@ class FileRenamerDialog(OperationDialog):
         self.ui.btn_cancel.setEnabled(False)
         if not apply:
             return
+        removed = 0
+        if isinstance(sender, RenamePreviewWorker) and self._requested_snapshot is not None:
+            removed = len(self.selected_files) - len(sender.sources)
+            if removed and not self._sync_preview_files(list(sender.sources)):
+                return
         self._preview_snapshot = self._requested_snapshot
         self._ready_count = ready
         unchanged = len(rows) - ready - invalid
         parts = [f"可重命名 {ready} 个"]
         if unchanged:
             parts.append(f"无变化 {unchanged} 个")
+        if removed:
+            parts.append(f"已保留首次选择，合并 {removed} 个重复项")
         if invalid:
             parts.append(f"冲突或错误 {invalid} 个")
         self.ui.preview_hint.setText("   ·   ".join(parts))
         self._preview_plan = plan
         if isinstance(self.worker, RenamePreviewWorker):
-            self._file_metadata.update(self.worker.metadata)
+            self._file_metadata.update(
+                (path, self.worker.metadata[path]) for path in plan if path in self.worker.metadata
+            )
         self._show_preview(rows, list(plan), issues)
 
     def _execute(self) -> None:

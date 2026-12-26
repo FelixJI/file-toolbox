@@ -26,6 +26,7 @@ from importlib.util import find_spec as _find_spec
 from pathlib import Path
 from typing import IO, TYPE_CHECKING
 
+from file_toolbox.common.file_utils import check_batch_sources
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.operation_errors import preserve_history_result
@@ -117,6 +118,8 @@ class MarkdownConvertService(LoggableMixin):
         excel_mode: str = EXCEL_MODE_TABLES,
         progress_callback: ProgressCallback | None = None,
         cancel_check: CancelCheck | None = None,
+        *,
+        unresolved: set[str] | None = None,
     ) -> ConversionResult:
         """把 files 逐个转换为 docx/xlsx 并写出。
 
@@ -142,8 +145,9 @@ class MarkdownConvertService(LoggableMixin):
         items: list[ConversionItem] = []
         cancelled = False
         total = len(files)
+        unavailable = check_batch_sources(files, cancel_check, unresolved)
         for index, path in enumerate(files, start=1):
-            if cancel_check is not None and cancel_check():
+            if unavailable is None or (cancel_check is not None and cancel_check()):
                 cancelled = True
                 self.logger.info("Markdown 转换被取消,已处理 %d/%d 个文件", index - 1, total)
                 for pending in files[index - 1 :]:
@@ -153,6 +157,9 @@ class MarkdownConvertService(LoggableMixin):
                 break
             if progress_callback is not None:
                 progress_callback(index, total, f"转换 {path.name}")
+            if issue := unavailable.get(str(path)):
+                items.append(ConversionItem(source=path, error=issue))
+                continue
             try:
                 item = self._convert_one(path, output_dir, target, excel_mode, pandoc, cancel_check)
             except _ConversionCancelled:
