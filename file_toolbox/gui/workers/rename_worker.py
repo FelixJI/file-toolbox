@@ -15,6 +15,7 @@ from file_toolbox.common.path_map import PathMap
 from file_toolbox.common.source_labels import source_labels
 from file_toolbox.core.batch_rename import FileRenameService
 from file_toolbox.core.rename_execution import PlanEntry, PlanState, conflicting_paths
+from file_toolbox.core.rename_retry import RenameRemainder
 from file_toolbox.gui.workers.file_scan_worker import ScannedFile
 
 _PREVIEW_STATES = {
@@ -36,6 +37,7 @@ class RenamePreviewWorker(QThread):
         operations: list[dict[str, object]],
         metadata: Mapping[Path, ScannedFile],
         parent: QWidget,
+        remainder: RenameRemainder | None = None,
         *,
         reselect: set[str] | None = None,
     ) -> None:
@@ -46,6 +48,8 @@ class RenamePreviewWorker(QThread):
         self.operations = deepcopy(operations)
         self.metadata = PathMap(metadata.items())
         self._reselect = set(reselect or ())
+        self.remainder = remainder
+        self.changed: list[Path] = []
         self.cancellation_observed = False
 
     def cancel(self) -> None:
@@ -72,7 +76,15 @@ class RenamePreviewWorker(QThread):
         # 来源目录刚刚断开时，宽松解析会把缺失的入口当成另一个独立目录。
         return bool(conflicting_paths(names, self._cancel_check, require_existing_parent=True))
 
-    def _plan(self) -> Mapping[Path, PlanEntry] | None:
+    def _plan(self) -> PathMap[PlanEntry] | None:
+        if self.remainder is not None:
+            return self.svc.plan_operations(
+                self.files,
+                self.operations,
+                self._cancel_check,
+                remainder=self.remainder,
+                unresolved=self._reselect,
+            )
         # 常规预览复用首次读取。无法对应到撤销记录的行须先排除，不能再用旧名查询新件。
         initial = None
         if not self._reselect:
@@ -105,11 +117,6 @@ class RenamePreviewWorker(QThread):
         plan = self.svc.plan_operations(
             self.sources, self.operations, self._cancel_check, unresolved=unresolved
         )
-        for path in plan:
-            if str(path) in self._reselect:
-                plan[path] = PlanEntry(
-                    path, PlanState.INVALID, "撤销时入口无法核实，请移除后重新选择"
-                )
         return plan
 
     def run(self) -> None:
@@ -121,6 +128,11 @@ class RenamePreviewWorker(QThread):
             plan = self._plan()
             if plan is None or self._cancel_check():
                 return
+            for path in plan:
+                if str(path) in self._reselect:
+                    plan[path] = PlanEntry(
+                        path, PlanState.INVALID, "撤销时入口无法核实，请移除后重新选择"
+                    )
             labels = source_labels(entry.disk_source or path for path, entry in plan.items())
             rows: list[tuple[list[str], None]] = []
             for path, entry in plan.items():
@@ -135,6 +147,13 @@ class RenamePreviewWorker(QThread):
                 status = _PREVIEW_STATES[entry.state]
                 if entry.detail:
                     status += f"（{entry.detail}）"
+                if (
+                    self.remainder is not None
+                    and entry.state == PlanState.READY
+                    and self.remainder.pending[path].source_changed(info)
+                ):
+                    status = "来源已变化，请核对"
+                    self.changed.append(path)
                 rows.append(
                     (
                         [

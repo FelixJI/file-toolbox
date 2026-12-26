@@ -41,3 +41,7 @@ class Ui_FileRenamerDialog(OperationWorkspace):
         self.btn_save_template = button("btn_save_template", "保存模板")
         self.options.addWidget(self.btn_load_template)
         self.options.addWidget(self.btn_save_template)
+        self.btn_replan = button("btn_replan", "重新规划整批")
+        self.btn_replan.setToolTip("结束当前补做，按现在的文件和规则重新预览，包含已完成的文件")
+        self.btn_replan.hide()
+        self.options.addWidget(self.btn_replan)
