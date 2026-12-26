@@ -17,7 +17,12 @@ from pathlib import Path
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QWidget
 
-from file_toolbox.common.file_utils import DuplicateInputs, unique_paths
+from file_toolbox.common.file_utils import (
+    DuplicateInputs,
+    ResolvedSpellings,
+    path_spelling,
+    unique_inputs,
+)
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.operation_errors import OperationResultError
 from file_toolbox.core.markdown_convert import (
@@ -72,18 +77,30 @@ class MarkdownConvertWorker(SourceWorker, LoggableMixin):
 
     def _prepare_retry(self) -> None:
         """用已完成和规则跳过项先认领来源，只重试仍独立的未完成项。"""
-        completed = [item.source for item in self._previous if not item.retryable]
+        spellings = ResolvedSpellings(self._cancel_check)
+        completed: dict[str, Path] = {}
+        for item in self._previous:
+            if self._cancel_check():
+                return
+            if not item.retryable:
+                # 旧结果没有解析信息时只保留原路径，不能跟随已改指的入口。
+                origin = item.resolved_source or path_spelling(str(item.source.absolute()))
+                completed.setdefault(spellings.key(origin), item.source)
+
         duplicates = DuplicateInputs()
         pending = {str(path) for path in self._files}
-        retained = {
-            str(path)
-            for path in unique_paths(
-                [*completed, *self._files],
-                self._cancel_check,
-                on_duplicate=duplicates.record,
-                unresolved=self._unresolved,
-            )
-        }
+        retained: set[str] = set()
+        for path, key in unique_inputs(
+            self._files, self._cancel_check, on_duplicate=duplicates.record
+        ):
+            if self._cancel_check():
+                return
+            if key is None:
+                self._unresolved.add(str(path))
+            elif (first := completed.get(spellings.key(key, register=False))) is not None:
+                duplicates.record(path, first)
+                continue
+            retained.add(str(path))
         if self._cancel_check() or pending <= retained:
             return
         # 已有两份成品时，即使来源后来合并，也要保留各自的交付记录。

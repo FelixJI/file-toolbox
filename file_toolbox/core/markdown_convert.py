@@ -26,7 +26,7 @@ from importlib.util import find_spec as _find_spec
 from pathlib import Path
 from typing import IO, TYPE_CHECKING
 
-from file_toolbox.common.file_utils import check_batch_sources
+from file_toolbox.common.file_utils import check_batch_sources, resolve_selection
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.common.loggable import LoggableMixin
 from file_toolbox.common.operation_errors import preserve_history_result
@@ -82,6 +82,8 @@ class ConversionItem:
     error: str = ""
     skipped: bool = False
     cancelled: bool = False
+    # 补做时按读取原件时的实际路径判重，显示和交付仍沿用选择的入口。
+    resolved_source: str | None = field(default=None, repr=False, compare=False)
 
     @property
     def retryable(self) -> bool:
@@ -217,6 +219,11 @@ class MarkdownConvertService(LoggableMixin):
                 source=path,
                 error=f"不支持的格式 {path.suffix or '(无后缀)'},仅支持 {'/'.join(SUPPORTED_SUFFIXES)}",
             )
+        try:
+            origin = resolve_selection(path, True, cancel_check)
+        except OSError:
+            # 可读取但无法规范化的单件仍可转换。此时不推断与其他目录同源。
+            origin = None
         text = self._read_source(path)
         destination = markdown_destination(path, output_dir, target)
         if target == TARGET_DOCX:
@@ -226,12 +233,15 @@ class MarkdownConvertService(LoggableMixin):
             blocks, tables = _parse_markdown(text)
             if excel_mode == EXCEL_MODE_TABLES and not tables:
                 return ConversionItem(
-                    source=path, skipped=True, error="没有表格,已跳过(tables 模式仅提取表格)"
+                    source=path,
+                    skipped=True,
+                    error="没有表格,已跳过(tables 模式仅提取表格)",
+                    resolved_source=origin,
                 )
             output = self._write_xlsx(
                 destination, blocks, tables, excel_mode, cancel_check, numbers
             )
-        return ConversionItem(source=path, output=output)
+        return ConversionItem(source=path, output=output, resolved_source=origin)
 
     def _read_source(self, path: Path) -> str:
         """按 utf-8-sig 读取(BOM 兼容);原文件只读不动。"""

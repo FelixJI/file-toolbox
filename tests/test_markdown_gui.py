@@ -808,3 +808,61 @@ def test_retry_only_rejoined_alias_keeps_first_delivery_and_adds_no_history(
     assert tab.ui.table.model().rowCount() == 1
     assert cell(tab.ui.table, 0, 2) == str(earlier.output)
     assert not tab._history.get_records("markdown_convert")
+
+
+@pytest.mark.parametrize("recovered", ["same", "independent"])
+def test_retry_compares_delivery_origin_when_previous_entry_moves(
+    tab, app, tmp_path, monkeypatch, recovered
+):
+    from contextlib import closing
+
+    from openpyxl import load_workbook
+
+    from file_toolbox.common import file_utils
+
+    prior, pending, original, other = [
+        tmp_path / name / "日报.md" for name in ("断开", "入口", "月报", "补交")
+    ]
+    for path in (prior, pending, original, other):
+        path.parent.mkdir()
+        value = (
+            "610" if path == other or (path == pending and recovered == "independent") else "740"
+        )
+        path.write_text(f"|数额|\n|---|\n|{value}|\n", encoding="utf-8")
+    resolve = file_utils.resolved_input
+    retry = False
+
+    def resolve_entry(path):
+        # 首轮仅断开可访问。补做时同一联接改回原名，或旧入口改指独立的补交材料。
+        if path == pending:
+            if not retry:
+                raise FileNotFoundError("待补入口离线")
+            return resolve(original if recovered == "same" else other)
+        if path == prior:
+            if retry and recovered == "same":
+                raise FileNotFoundError("交付入口离线")
+            return resolve(other if retry else original)
+        return resolve(path)
+
+    monkeypatch.setattr(file_utils, "resolved_input", resolve_entry)
+    tab._file_model.replace_paths([pending, prior])
+    out = tmp_path / "交付"
+    tab.ui.cmb_target.setCurrentIndex(1)
+    tab.ui.edit_outdir.setText(str(out))
+    tab.ui.btn_convert.click()
+    _wait_worker_done(tab, app)
+    first = out / "日报.xlsx"
+    assert list(out.iterdir()) == [first] and tab.ui.btn_retry.isEnabled()
+    saved = first.read_bytes()
+    retry = True
+    monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
+    tab.ui.btn_retry.click()
+    _wait_worker_done(tab, app)
+    expected = ["740"] if recovered == "same" else ["740", "610"]
+    assert first.read_bytes() == saved and not tab.ui.btn_retry.isEnabled()
+    outputs = sorted(out.iterdir())
+    assert len(outputs) == len(expected)
+    assert len(tab._history.get_records("markdown_convert")) == len(expected)
+    for target, payment in zip(outputs, expected, strict=True):
+        with closing(load_workbook(target, read_only=True)) as book:
+            assert book.active["A2"].value == payment
