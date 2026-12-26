@@ -5,6 +5,7 @@ from pathlib import Path
 import typer
 
 from file_toolbox.cli.resources import close_on_exit, run_reported
+from file_toolbox.common.file_utils import ResolvedSpellings, path_spelling
 from file_toolbox.common.history import JsonHistoryStore
 from file_toolbox.core.batch_pdf import PDFGeneratorService
 from file_toolbox.core.batch_pdf.constants import (
@@ -16,6 +17,7 @@ from file_toolbox.core.batch_pdf.constants import (
     PRINT_MODE_SINGLE,
 )
 from file_toolbox.core.batch_pdf.service import available_pdf_path
+from file_toolbox.core.output_file import OutputPreview
 
 
 def pdf(
@@ -62,10 +64,12 @@ def pdf(
         if merge:
             destination = available_pdf_path(files[0].parent / merge_name)
             typer.echo(f"  预计合并到 {destination}")
-    seen: dict[Path, int] = {}
-    reserved: set[Path] = set()
+    seen: dict[str, int] = {}
+    inputs = ResolvedSpellings()
+    preview = OutputPreview()
     for index, source in enumerate(files, start=1):
-        first = seen.setdefault(source.resolve(), index)
+        key = inputs.key(path_spelling(str(source.resolve())))
+        first = seen.setdefault(key, index)
         if first != index:
             typer.secho(
                 f"  第 {index} 项与第 {first} 项重复，仍按输入顺序处理：{source}",
@@ -75,8 +79,7 @@ def pdf(
             if merge:
                 typer.echo(f"  {source}")
             else:
-                target = available_pdf_path(source.with_suffix(".pdf"), reserved)
-                reserved.add(target.resolve())
+                target = preview.reserve(source.with_suffix(".pdf"))
                 typer.echo(f"  {source} -> {target}")
     if not yes:
         typer.echo("(预览不运行转换。加 --yes 生成 PDF，同名自动编号，以完成时的路径为准)")
